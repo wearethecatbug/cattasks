@@ -691,6 +691,15 @@ test("CatTasks Chaos Tyranid frames preserve local PetStrip behavior across them
 
   async function settle() {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    // Theme, route, and resize rebuilds can start real creature-sheet fetches
+    // after their layout frames.  Let those requests finish before the next
+    // transition (or context teardown) so a legitimate abort stays visible.
+    await page.waitForLoadState("networkidle");
+  }
+
+  async function setViewportSize(viewport) {
+    await page.setViewportSize(viewport);
+    await settle();
   }
 
   async function selectTheme(theme) {
@@ -793,7 +802,7 @@ test("CatTasks Chaos Tyranid frames preserve local PetStrip behavior across them
 
     const chaosThemes = ["tzeentch", "khorne", "nurgle", "slaanesh"];
     for (const width of [430, 1440]) {
-      await page.setViewportSize({width, height: 900});
+      await setViewportSize({width, height: 900});
       for (const theme of [...chaosThemes, "light", "dark"]) {
         await selectTheme(theme);
         for (const view of ["task", "all"]) {
@@ -805,7 +814,7 @@ test("CatTasks Chaos Tyranid frames preserve local PetStrip behavior across them
       }
     }
     for (const theme of chaosThemes) {
-      await page.setViewportSize({width: 320, height: 800});
+      await setViewportSize({width: 320, height: 800});
       await selectTheme(theme);
       for (const view of ["task", "all"]) {
         await selectView(view);
@@ -813,7 +822,7 @@ test("CatTasks Chaos Tyranid frames preserve local PetStrip behavior across them
       }
     }
 
-    await page.setViewportSize({width: 430, height: 900});
+    await setViewportSize({width: 430, height: 900});
     await selectTheme("tzeentch");
     await selectView("task");
     await verifyMotionToggle();
@@ -828,6 +837,7 @@ test("CatTasks Chaos Tyranid frames preserve local PetStrip behavior across them
     await dropAt(page, strip, 0.72);
     assert.equal((await foodPositions(strip)).length, beforePointer + 1, "pointer feeding remains available after sleep");
     await strip.getByRole("status").filter({hasText: /Food appeared/i}).waitFor({state: "attached"});
+    await settle();
     assertCleanDiagnostics(diagnostics);
   } finally {
     await context.close();
