@@ -562,6 +562,23 @@ async function installAmbientFramebufferProbe(page, captureAfterFrame = false, i
           return {x: body.left, y: body.top, width: bodyWidth, height: bodyHeight, pixels: body.points.length, shape: [...occupancy]};
         });
       };
+      const nurgleGreen = () => components((r, g, b, a) => {
+        if (a <= 42) return false;
+        const red = r * 255 / a, green = g * 255 / a, blue = b * 255 / a;
+        return green > red * 1.16 && green > blue * .92 && green > 68;
+      });
+      if (includeNurgleBodyProbe) {
+        // The Nurgle contracts use only this motif and the public silhouettes.
+        // Skip unrelated whole-frame classifiers so slow GPU uploads retain time.
+        window.__cattasksAmbientFramebuffer = {
+          bufferWidth: width,
+          bufferHeight: height,
+          nurgleGreen: nurgleGreen(),
+          nurgleBodies: nurgleBodies(),
+          nurglePage: document.querySelector("[data-cattasks-page]")?.getAttribute("data-cattasks-page") ?? null,
+        };
+        return true;
+      }
       const butterfly = components((r, g, b, a) => {
         if (a <= 80) return false;
         const red = r * 255 / a, green = g * 255 / a, blue = b * 255 / a;
@@ -627,11 +644,7 @@ async function installAmbientFramebufferProbe(page, captureAfterFrame = false, i
           const red = r * 255 / a, green = g * 255 / a, blue = b * 255 / a;
           return red >= 215 && green >= 230 && blue >= 235 && blue >= green && green >= red;
         }),
-        ...(includeMotifProbe ? {nurgleGreen: components((r, g, b, a) => {
-          if (a <= 42) return false;
-          const red = r * 255 / a, green = g * 255 / a, blue = b * 255 / a;
-          return green > red * 1.16 && green > blue * .92 && green > 68;
-        }),
+        ...(includeMotifProbe ? {nurgleGreen: nurgleGreen(),
         nurglePaleWing: components((r, g, b, a) => {
           if (a <= 42) return false;
           const red = r * 255 / a, green = g * 255 / a, blue = b * 255 / a;
@@ -674,7 +687,6 @@ async function installAmbientFramebufferProbe(page, captureAfterFrame = false, i
         firefly: centroid(warm),
         fireflyCores: components(fireflyCore).map(withGlow),
         ...(includeMotifProbe ? {fireflyHalos: brightestWarmCenters()} : {}),
-        ...(includeNurgleBodyProbe ? {nurgleBodies: nurgleBodies()} : {}),
       };
       return true;
     };
@@ -2235,7 +2247,8 @@ function nurgleBodyTracks(samples) {
 }
 
 function nurgleShapeDifference(left, right) {
-  return left.shape.reduce((difference, count, index) => difference + Math.abs(count / left.pixels - right.shape[index] / right.pixels), 0) / 2;
+  // Cross-multiply integer occupancy counts so an exact 15% difference cannot round up.
+  return left.shape.reduce((difference, count, index) => difference + Math.abs(count * right.pixels - right.shape[index] * left.pixels), 0) / (2 * left.pixels * right.pixels);
 }
 
 // This clears fixed-pose subpixel drift while remaining below the observed
@@ -2263,31 +2276,55 @@ function assertAnimatedNurgleBodies(samples, label) {
   }
 }
 
-async function waitForAnimatedNurgleBodies(page, label) {
-  const deadline = Date.now() + 12_000;
-  const samples = [];
-  while (Date.now() < deadline) {
-    samples.push(...await motifSamples(page, 4, 280));
-    if (animatedNurgleBodyTracks(samples)) return samples;
-    await page.waitForTimeout(180);
-  }
-  assert.fail(`${label} reaches several public frames with an animated two-body Nurgle composition`);
-}
-
 async function nurgleGpuUploads(page, route) {
   return page.evaluate(route => window.__cattasksNurgleGpuUploads
     .filter(upload => upload.page === route)
     .map(upload => upload.path), route);
 }
 
-async function waitForNurgleGpuUploads(page, route, label) {
-  const deadline = Date.now() + 20_000;
-  while (true) {
+function nurgleRouteEvidence(samples) {
+  const tracks = nurgleBodyTracks(samples);
+  const maximumDifference = track => track.reduce((maximum, body, index) => Math.max(
+    maximum,
+    ...track.slice(0, index).map(previous => nurgleShapeDifference(previous, body)),
+  ), 0);
+  return {
+    frames: samples.length,
+    captures: samples.map(sample => ({
+      bodyCount: sample.nurgleBodies?.length ?? 0,
+      extents: (sample.nurgleBodies ?? []).map(body => `${body.width}x${body.height}`),
+    })),
+    tracks: tracks.length ? tracks.map(track => ({
+      frames: track.length,
+      extents: track.map(body => `${body.width}x${body.height}`),
+      maximumDifference: maximumDifference(track),
+    })) : "unavailable without two stable body tracks",
+  };
+}
+
+async function observeNurgleRoute(page, {route, label, deadline, responses}) {
+  const samples = [], rejectedPages = [];
+  let bodiesReady = false;
+  while (Date.now() < deadline) {
+    if (!bodiesReady) {
+      const frame = await renderedAmbientFrame(page, 280);
+      if (frame.nurglePage === route) samples.push(frame);
+      else rejectedPages.push(frame.nurglePage);
+      bodiesReady = animatedNurgleBodyTracks(samples);
+    }
+
     const uploads = await nurgleGpuUploads(page, route);
-    if (nurgleActionPaths.every(path => uploads.includes(path))) return uploads;
-    if (Date.now() >= deadline) assert.fail(`${label} uploads every authored Puzan and Mokhovik action through the live AmbientCanvas GPU boundary while the public dashboard reports ${route}`);
-    await page.waitForTimeout(80);
+    const assetsReady = !responses || [...nurgleV2Assets.keys()].every(path => responses.has(path));
+    const uploadsReady = nurgleActionPaths.every(path => uploads.includes(path));
+    if (Date.now() >= deadline) break;
+    if (bodiesReady && assetsReady && uploadsReady) return samples;
+
+    await page.waitForTimeout(bodiesReady ? 100 : 280);
   }
+  const uploads = await nurgleGpuUploads(page, route);
+  const missingAssets = responses ? [...nurgleV2Assets.keys()].filter(path => !responses.has(path)) : [];
+  const missingUploads = nurgleActionPaths.filter(path => !uploads.includes(path));
+  assert.fail(`${label} reaches independent two-body Nurgle motion with complete route evidence before its absolute deadline ${JSON.stringify({route, rejectedPages, missingAssets, missingUploads, ...nurgleRouteEvidence(samples)})}`);
 }
 
 function observeNurgleResponses(page) {
@@ -2316,6 +2353,10 @@ async function waitForObservedNurglePaths(page, observed, paths, label) {
 }
 
 test("Nurgle Motion loads the approved Mokhovik and Puzan v2 sheets across real Task and All tasks", {timeout: 75_000}, async () => {
+  const startedAt = Date.now();
+  // 40s Task / 72s All tasks absolute cutoffs reserve the final 3s of 75s for closeout.
+  const taskDeadline = startedAt + 40_000;
+  const allTasksDeadline = startedAt + 72_000;
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1920, height: 900}, reducedMotion: "no-preference"});
   const page = await context.newPage();
@@ -2332,7 +2373,15 @@ test("Nurgle Motion loads the approved Mokhovik and Puzan v2 sheets across real 
     await chooseTheme(page, "Nurgle");
     await expectAmbient(page, "nurgle", "running");
 
-    await waitForObservedNurglePaths(page, observed.responses, [...nurgleV2Assets.keys()], "Nurgle Motion");
+    // Each route's public body frames, GPU uploads and required Task responses
+    // advance together.  Slow image decode must not consume the only motion
+    // window, and frames from the later route cannot satisfy Task evidence.
+    const taskFrames = await observeNurgleRoute(page, {
+      route: "task",
+      label: "1920px Nurgle Task",
+      deadline: taskDeadline,
+      responses: observed.responses,
+    });
     for (const [path, response] of observed.responses) {
       assert.equal(response.status(), 200, `Nurgle Motion serves ${path} to the real browser`);
       const body = await response.body();
@@ -2344,21 +2393,29 @@ test("Nurgle Motion loads the approved Mokhovik and Puzan v2 sheets across real 
     }
     assert.deepEqual(assets, nurgleV2Assets, "Nurgle Motion receives exactly the approved Mokhovik and Puzan v2 flight/turn sheets");
 
-    const taskFrames = await waitForAnimatedNurgleBodies(page, "1920px Nurgle Task");
     assertApprovedMotif(taskFrames, "Nurgle", "1920px Nurgle Task");
     assertAnimatedNurgleBodies(taskFrames, "1920px Nurgle Task");
-    await waitForNurgleGpuUploads(page, "task", "1920px Nurgle Task");
+    assert.ok(Date.now() < taskDeadline, "1920px Nurgle Task completes its route verification before the absolute deadline");
     await page.getByRole("button", {name: "All tasks", exact: true}).click();
     await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
     await expectAmbient(page, "nurgle", "running");
-    const allTasksFrames = await waitForAnimatedNurgleBodies(page, "1920px Nurgle All tasks");
+    await page.waitForFunction(
+      () => document.querySelector("[data-cattasks-page]")?.getAttribute("data-cattasks-page") === "all-tasks",
+      undefined,
+      {timeout: Math.max(1, allTasksDeadline - Date.now())},
+    );
+    const allTasksFrames = await observeNurgleRoute(page, {
+      route: "all-tasks",
+      label: "1920px Nurgle All tasks",
+      deadline: allTasksDeadline,
+    });
     assertApprovedMotif(allTasksFrames, "Nurgle", "1920px Nurgle All tasks");
     assertAnimatedNurgleBodies(allTasksFrames, "1920px Nurgle All tasks");
-    await waitForNurgleGpuUploads(page, "all-tasks", "1920px Nurgle All tasks");
 
     const surface = await ambientSurface(page);
     assert.equal(surface.canvasCount, 1, "Nurgle navigation preserves one real ambient canvas rather than leaving a ghost layer");
     assertDiagnostics(diagnostics);
+    assert.ok(Date.now() < allTasksDeadline, "1920px Nurgle All tasks completes its route verification before the absolute deadline");
   } finally {
     observed.dispose();
     await context.close();
