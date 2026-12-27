@@ -246,6 +246,50 @@ test("CatTasks keeps drafts per catalog identity through catalogue and arrow nav
   }
 });
 
+test("Task 06 Find the First Non-Repeating Character remains fully readable at 320 by 568", {timeout: 30_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 320, height: 568}});
+  const page = await context.newPage();
+  const diagnostics = {console: [], page: [], failed: [], responses: [], requests: [], http: null, overflow: null};
+  const taskSixCatalog = {version: 1, tasks: [
+    ...Array.from({length: 5}, (_, index) => ({id: `narrow-${index + 1}`, title: `Narrow fixture ${index + 1}`, description: "Inert fixture.", entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["fixture"], expected: "fixture"}]})),
+    {id: "first-non-repeating", title: "Find the First Non-Repeating Character", description: "Inert task 06 reader fixture.", entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["fixture"], expected: "fixture"}]},
+  ]};
+  try {
+    page.on("console", message => { if (message.type() === "error") diagnostics.console.push(message.text()); });
+    page.on("pageerror", error => diagnostics.page.push(error.message));
+    page.on("requestfailed", request => diagnostics.failed.push(request.url()));
+    page.on("response", response => { if (response.status() >= 400) diagnostics.responses.push(`${response.status()} ${response.url()}`); });
+    page.on("request", request => diagnostics.requests.push(`${request.method()} ${request.url()}`));
+    await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(taskSixCatalog)}));
+    diagnostics.http = (await page.goto(baseUrl, {waitUntil: "domcontentloaded"}))?.status() ?? null;
+    assert.equal(diagnostics.http, 200, "the isolated task workspace loads");
+    await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
+    const appearance = page.getByRole("button", {name: /Choose theme.*current:/i});
+    await appearance.click();
+    await page.getByRole("group", {name: "Themes", exact: true}).getByRole("button", {name: "Tzeentch", exact: true}).click();
+    // Theme selection closes the chooser; reopen it before selecting the
+    // independently controlled header construction.
+    await appearance.click();
+    const constructions = page.getByRole("group", {name: "Header construction", exact: true});
+    await constructions.getByRole("button", {name: "Armor", exact: true}).click();
+    assert.equal(await constructions.getByRole("button", {name: "Armor", exact: true}).getAttribute("aria-pressed"), "true", "the real Tzeentch Armor construction is active before measuring Task 06");
+    await appearance.click();
+    await constructions.waitFor({state: "hidden"});
+    for (let index = 0; index < 5; index += 1) await page.getByRole("button", {name: "Select next task", exact: true}).click();
+    const heading = page.getByRole("heading", {name: "Find the First Non-Repeating Character", exact: true});
+    await heading.waitFor({state: "visible"});
+    assert.equal(await page.getByText("TASK 06", {exact: true}).count(), 1, "the real Task 06 title occupies the sixth public position");
+    const reading = await heading.evaluate(node => ({text: node.textContent, scrollWidth: node.scrollWidth, clientWidth: node.clientWidth, scrollHeight: node.scrollHeight, clientHeight: node.clientHeight}));
+    assert.equal(reading.text, "Find the First Non-Repeating Character", "the complete Task 06 title remains semantic text");
+    const horizontalOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+    diagnostics.overflow = {...reading, horizontalOverflow};
+    assert.ok(reading.scrollWidth <= reading.clientWidth + 1, "Task 06 has no horizontal title scroll area");
+    assert.ok(reading.scrollHeight <= reading.clientHeight + 1, "Task 06 has no clipped title scroll area");
+    assert.equal(horizontalOverflow, false, "Task 06 adds no narrow viewport horizontal overflow");
+  } finally { writeBrowserDiagnostics("task-six-narrow-tzeentch-armor", diagnostics); await context.close(); await browser.close(); }
+});
+
 test("CatTasks shows a retryable catalog failure without claiming that it is still loading", {timeout: 30_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext();

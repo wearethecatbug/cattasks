@@ -71,9 +71,22 @@ export default function AllTasks({className, onBack, isOpen = true}: AllTasksPro
     const taskListRef = useRef<HTMLElement>(null);
     const filtersToggleRef = useRef<HTMLButtonElement>(null);
     const filtersRef = useRef<HTMLElement>(null);
+    const returnSnapshotRef = useRef<{action: HTMLButtonElement; x: number; y: number} | null>(null);
 
     useEffect(() => {
-        if (isOpen && !window.matchMedia('(max-width: 639px)').matches) {
+        if (!isOpen) return;
+        const returnSnapshot = returnSnapshotRef.current;
+        returnSnapshotRef.current = null;
+        if (returnSnapshot?.action.isConnected) {
+            const frame = requestAnimationFrame(() => {
+                returnSnapshot.action.focus({preventScroll: true});
+                // The hidden catalogue remains mounted while navigation resets its document offset.
+                window.scrollTo(returnSnapshot.x, returnSnapshot.y);
+                const {top, bottom} = returnSnapshot.action.getBoundingClientRect();
+                if (top < 0 || bottom > window.innerHeight) returnSnapshot.action.scrollIntoView({block: 'nearest'});
+            });
+            return () => cancelAnimationFrame(frame);
+        } else if (isOpen && !window.matchMedia('(max-width: 639px)').matches) {
             searchRef.current?.focus();
         }
     }, [isOpen]);
@@ -139,8 +152,10 @@ export default function AllTasks({className, onBack, isOpen = true}: AllTasksPro
         const normalizedQuery = query.trim().toLocaleLowerCase();
         return catalogueRows.filter(row => {
             const matchesQuery = normalizedQuery === '' ||
+                String(row.ordinal).padStart(2, '0').toLocaleLowerCase().includes(normalizedQuery) ||
                 row.title.toLocaleLowerCase().includes(normalizedQuery) ||
-                row.description.toLocaleLowerCase().includes(normalizedQuery);
+                row.description.toLocaleLowerCase().includes(normalizedQuery) ||
+                row.topic.toLocaleLowerCase().includes(normalizedQuery);
             const matchesTopic = topic === 'All topics' || row.topic === topic;
             const matchesStatus = status === 'All statuses' || row.status === status;
             const matchesDifficulty = row.difficulty === 'Unrated'
@@ -227,7 +242,7 @@ export default function AllTasks({className, onBack, isOpen = true}: AllTasksPro
                     </span>
                 </label>
                 <div className={styles.catalogueManagementMeta}>
-                    <p className={styles.taskNumberContext}>Task number</p>
+                    <p className={styles.taskNumberContext}>Task number, title, topic, description</p>
                     <CustomTaskControls className={styles.catalogueCustomControls} useV3Controls={useV3Controls}/>
                 </div>
             </section>
@@ -329,7 +344,7 @@ export default function AllTasks({className, onBack, isOpen = true}: AllTasksPro
                         </label>
                     ))}
                 </fieldset>
-                {(theme === 'slaanesh' || theme === 'tzeentch') && activeFilterSummary.length > 0 && <div className={styles.filterSummary} role="status">
+                {activeFilterSummary.length > 0 && (visibleRows.length > 0 || selectedDifficulties.size === 0) && <div className={styles.filterSummary} role="status">
                     <span>Active filters: {activeFilterSummary.join('; ')}</span>
                     <button type="button" onClick={resetFilters}>Reset filters</button>
                 </div>}
@@ -355,7 +370,10 @@ export default function AllTasks({className, onBack, isOpen = true}: AllTasksPro
                             <button type="button" onClick={selectAllDifficulties}>Select all</button>
                         </div>
                     ) : visibleRows.length === 0 ? (
-                        <div className={styles.message} role="status">No tasks match these filters.</div>
+                        <div className={styles.message} role="status">
+                            <p>No tasks match these filters.</p>
+                            <button type="button" onClick={resetFilters}>Reset filters</button>
+                        </div>
                     ) : (
                         <div className={styles.rows}>
                             {groupedRows.map(group => <section className={styles.difficultyGroup} key={group.difficulty} aria-labelledby={`difficulty-${group.difficulty}`}>
@@ -378,7 +396,10 @@ export default function AllTasks({className, onBack, isOpen = true}: AllTasksPro
                                     <span className={styles.status}><span>{row.status}</span>{row.isCurrent && <span className={styles.currentMarker}>Current task</span>}</span>
                                 </div>
                                 <span className={styles.rowDifficulty}>{row.difficulty}</span>
-                                <button type="button" className={styles.openIcon} onClick={() => openTask(row.id)} aria-label={`Open ${row.title}`}>
+                                <button type="button" className={styles.openIcon} onClick={event => {
+                                    returnSnapshotRef.current = {action: event.currentTarget, x: window.scrollX, y: window.scrollY};
+                                    openTask(row.id);
+                                }} aria-label={`Open ${row.title}`}>
                                     <span aria-hidden="true">›</span>
                                 </button>
                             </li>

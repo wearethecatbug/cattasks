@@ -6,6 +6,7 @@ const playwright = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 // intercepted resource is an inert catalogue: this file never presses Test or
 // Run and never executes fixture code.
 const baseUrl = process.env.CATTASKS_BASE_URL || "http://127.0.0.1:43950";
+const constructionStorageKey = "cattasks-header-construction";
 const widths = [320, 360, 430, 622, 623, 700, 834, 933, 1040, 1160, 1280, 1440, 1600];
 const themes = ["Khorne", "Nurgle"];
 const constructions = ["Industrial", "Gothic", "Armor"];
@@ -23,6 +24,10 @@ const catalog = {version: 1, tasks: [
   {id: "long", title: longTitle, description: "Inert fixture.", entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["fixture"], expected: "fixture"}]},
   {id: "literal-title", title: "<b>Markup</b> & literal", description: "Inert literal-title fixture.", entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["fixture"], expected: "fixture"}]},
   ...Array.from({length: 15}, (_, index) => ({id: `scroll-${index}`, title: `Scroll fixture ${index + 1}`, description: "Inert scroll fixture.", entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["fixture"], expected: "fixture"}]})),
+]};
+const armorReferenceCatalog = {version: 1, tasks: [
+  ...Array.from({length: 6}, (_, index) => ({id: `armor-${index + 1}`, title: `Armor fixture ${index + 1}`, description: "Inert fixture.", entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["fixture"], expected: "fixture"}]})),
+  {id: "two-sum", title: "Two Sum", description: "Inert reference-title fixture.", entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["fixture"], expected: "fixture"}]},
 ]};
 const invalidCatalog = {...catalog, tasks: [{...catalog.tasks[0], title: ""}]};
 const titleCatalog = {version: 1, tasks: [
@@ -312,6 +317,52 @@ test("v146 constructions keep Task and All tasks measured across every published
   } finally { await context.close(); await browser.close(); }
 });
 
+test("Tzeentch Armor keeps the task 07 reference navigation geometry and destination at the four contract widths", {timeout: 120_000, concurrency: false}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1800, height: 1100}});
+  const page = await context.newPage();
+  try {
+    const diagnostics = await prepare(page, armorReferenceCatalog);
+    await chooseTheme(page, "Tzeentch");
+    await chooseConstructionWithKeyboard(page, "Armor");
+    await closeChooser(page);
+    for (let index = 0; index < 6; index += 1) await page.getByRole("button", {name: "Select next task", exact: true}).click();
+    await page.getByRole("heading", {name: "Two Sum", exact: true}).waitFor({state: "visible"});
+    assert.equal(await page.getByText("TASK 07", {exact: true}).count(), 1, "the matched inert fixture reaches the task 07 reference position");
+    for (const [width, height, targetSize, chevron, returnGlyph] of [[430, 844, 44, 18, 16], [834, 844, 48.6, 25, 16], [900, 900, 48.6, 24.5, 16], [1600, 900, 48, 24, 22]]) {
+      await page.setViewportSize({width: 1800, height});
+      await setOwningContainerWidth(page, width);
+      const control = page.getByRole("button", {name: "All tasks", exact: true});
+      const box = await control.boundingBox();
+      const previous = page.getByRole("button", {name: "Select previous task", exact: true});
+      const next = page.getByRole("button", {name: "Select next task", exact: true});
+      const previousBox = await previous.boundingBox();
+      const nextBox = await next.boundingBox();
+      const previousGlyph = await previous.locator("[aria-hidden='true']").first().boundingBox();
+      const nextGlyph = await next.locator("[aria-hidden='true']").first().boundingBox();
+      const returnGlyphBox = await control.locator("[aria-hidden='true']").first().boundingBox();
+      assert.ok(box && box.width >= 44 && box.height >= 44, `${width}px Armor exposes a 44px minimum All tasks target`);
+      assert.ok(previousBox && nextBox, `${width}px Armor exposes both native navigation targets`);
+      near(previousBox.width, targetSize, `${width}px Armor previous target matches the reference width`, 1);
+      near(previousBox.height, targetSize, `${width}px Armor previous target matches the reference height`, 1);
+      near(nextBox.width, targetSize, `${width}px Armor next target matches the reference width`, 1);
+      near(nextBox.height, targetSize, `${width}px Armor next target matches the reference height`, 1);
+      assert.ok(previousGlyph && nextGlyph && returnGlyphBox, `${width}px Armor exposes visible navigation glyph elements`);
+      near(Math.max(previousGlyph.width, previousGlyph.height), chevron, `${width}px Armor previous chevron matches the reference element bound`, 2);
+      near(Math.max(nextGlyph.width, nextGlyph.height), chevron, `${width}px Armor next chevron matches the reference element bound`, 2);
+      near(Math.max(returnGlyphBox.width, returnGlyphBox.height), returnGlyph, `${width}px Armor return glyph matches the reference element bound`, 2);
+      if (width === 430) { assert.equal((await control.innerText()).trim(), "Back", "430px Armor visibly abbreviates All tasks to Back"); assert.ok(box.width >= 92 && box.width <= 96, "430px Armor keeps Back close to its 94px reference target"); }
+      else assert.equal((await control.innerText()).trim(), "All tasks", `${width}px Armor keeps the wider All tasks label`);
+      await control.click();
+      await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
+      const back = page.getByRole("button", {name: "Back to task", exact: true});
+      await back.click();
+      await page.getByRole("heading", {name: "Two Sum", exact: true}).waitFor({state: "visible"});
+    }
+    assertDiagnostics(diagnostics);
+  } finally { await context.close(); await browser.close(); }
+});
+
 test("v146 constructions preserve continuity at 622→623 and real title/control geometry", {timeout: 120_000, concurrency: false}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1800, height: 1100}});
@@ -406,12 +457,26 @@ test("v146 catalogue header clears a pathological task title's fit and truncatio
     await catalogueHeading.waitFor({state: "visible"});
     const catalogueFit = await catalogueHeading.evaluate(node => {
       const style = getComputedStyle(node);
-      return {truncated: node.getAttribute("data-title-truncated"), overflow: style.overflow, lineClamp: style.webkitLineClamp, clientHeight: node.clientHeight, scrollHeight: node.scrollHeight, fontSize: Number.parseFloat(style.fontSize)};
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const textBounds = range.getBoundingClientRect();
+      const clippedByAncestor = [...document.querySelectorAll("*")]
+        .filter(ancestor => ancestor.contains(node))
+        .some(ancestor => {
+          const ancestorStyle = getComputedStyle(ancestor);
+          const bounds = ancestor.getBoundingClientRect();
+          const clipsX = ["hidden", "clip"].includes(ancestorStyle.overflowX)
+            && (textBounds.left < bounds.left || textBounds.right > bounds.right);
+          const clipsY = ["hidden", "clip"].includes(ancestorStyle.overflowY)
+            && (textBounds.top < bounds.top || textBounds.bottom > bounds.bottom);
+          return clipsX || clipsY;
+        });
+      return {truncated: node.getAttribute("data-title-truncated"), overflow: style.overflow, lineClamp: style.webkitLineClamp, clientHeight: node.clientHeight, scrollHeight: node.scrollHeight, clippedByAncestor, fontSize: Number.parseFloat(style.fontSize)};
     });
     assert.notEqual(catalogueFit.truncated, "true", "All tasks clears task-title truncation metadata");
-    assert.notEqual(catalogueFit.overflow, "hidden", "All tasks does not retain task-title crop overflow");
+    assert.ok(!["hidden", "clip"].includes(catalogueFit.overflow), "All tasks does not retain task-title crop overflow");
     assert.ok(catalogueFit.lineClamp === "" || catalogueFit.lineClamp === "none", "All tasks does not retain a task-title line clamp");
-    assert.ok(catalogueFit.scrollHeight <= catalogueFit.clientHeight + 1, "All tasks heading has no hidden overflow");
+    assert.equal(catalogueFit.clippedByAncestor, false, "All tasks heading's painted text is not clipped by an ancestor");
     assert.ok(catalogueFit.fontSize > 18, `All tasks restores its own fitted heading size (received ${catalogueFit.fontSize}px)`);
     assertDiagnostics(diagnostics);
   } finally { await context.close(); await browser.close(); }
@@ -548,4 +613,60 @@ test("v146 construction changes retain the real editor and selected task; unavai
     await context.close();
     await browser.close();
   }
+});
+
+test("construction defaults and reloads independently while difficulty labels stay centered inside live controls", {timeout: 120_000, concurrency: false}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const initial = await browser.newContext({viewport: {width: 1440, height: 932}, reducedMotion: "reduce"});
+  const malformed = await browser.newContext({viewport: {width: 1440, height: 932}, reducedMotion: "reduce"});
+  try {
+    const page = await initial.newPage();
+    const diagnostics = await prepare(page);
+    await chooseTheme(page, "Tzeentch");
+    assert.equal(await page.locator("header[data-warhammer-variant='tzeentch'][data-v146-construction='industrial']").count(), 1, "a missing construction preference defaults to Industrial once the v146 theme is selected");
+    await chooseConstructionWithKeyboard(page, "Gothic");
+    await closeChooser(page);
+    await page.reload({waitUntil: "domcontentloaded"});
+    await page.getByRole("button", {name: /Choose theme.*current:\s*Tzeentch/i}).waitFor({state: "visible"});
+    assert.equal(await page.locator("header[data-warhammer-variant='tzeentch'][data-v146-construction='gothic']").count(), 1, "the keyboard-selected construction survives reload without changing the selected theme");
+    await page.getByRole("button", {name: "All tasks", exact: true}).click();
+    await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
+    for (const construction of ["Gothic", "Industrial", "Armor"]) {
+      if (construction !== "Gothic") {
+        await chooseConstructionWithKeyboard(page, construction);
+        await closeChooser(page);
+      }
+      assert.equal(await page.locator(`header[data-warhammer-variant='tzeentch'][data-v146-construction='${construction.toLowerCase()}']`).count(), 1, `${construction} is selected through the public construction controls before measurement`);
+      for (const width of [390, 430, 461, 834, 876, 900, 945, 1366, 1440]) {
+        await page.setViewportSize({width, height: 932}); await settle(page);
+        const filters = page.getByRole("button", {name: "Filters", exact: true});
+        if (await filters.isVisible() && await filters.getAttribute("aria-expanded") === "false") await filters.click();
+        for (const label of ["Easy", "Medium", "Hard"]) {
+          const choice = page.locator("[aria-label='Task filters']").getByRole("button", {name: label, exact: true});
+          assert.equal(await choice.count(), 1, `${construction} ${width}px exposes one live ${label} difficulty control`);
+          const metrics = await choice.evaluate((button, label) => {
+            const box = button.getBoundingClientRect();
+            const walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) if (node.textContent.trim() === label) {
+              const range = document.createRange(); range.selectNodeContents(node);
+              const text = range.getBoundingClientRect();
+              return {box: {left: box.left, right: box.right, top: box.top, bottom: box.bottom}, text: {left: text.left, right: text.right, top: text.top, bottom: text.bottom}};
+            }
+            throw new Error(`missing visible ${label} text node`);
+          }, label);
+          assert.ok(metrics.text.left >= metrics.box.left - 1 && metrics.text.right <= metrics.box.right + 1, `${construction} ${width}px ${label} text stays inside its real difficulty control`);
+          assert.ok(Math.abs((metrics.text.top + metrics.text.bottom) / 2 - (metrics.box.top + metrics.box.bottom) / 2) <= 2, `${construction} ${width}px ${label} text is vertically centered in its real difficulty control`);
+        }
+        if (await filters.isVisible() && await filters.getAttribute("aria-expanded") === "true") await filters.click();
+      }
+    }
+    assertDiagnostics(diagnostics);
+
+    await malformed.addInitScript(key => localStorage.setItem(key, "unsupported"), constructionStorageKey);
+    const malformedPage = await malformed.newPage();
+    const malformedDiagnostics = await prepare(malformedPage);
+    await chooseTheme(malformedPage, "Tzeentch");
+    assert.equal(await malformedPage.locator("header[data-warhammer-variant='tzeentch'][data-v146-construction='industrial']").count(), 1, "a malformed construction preference uses Industrial rather than an invented style");
+    assertDiagnostics(malformedDiagnostics);
+  } finally { await initial.close(); await malformed.close(); await browser.close(); }
 });

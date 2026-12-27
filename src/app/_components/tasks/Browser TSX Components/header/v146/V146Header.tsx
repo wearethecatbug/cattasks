@@ -26,6 +26,17 @@ type Props = {
 };
 
 type Rect = readonly [number, number, number, number];
+
+type ArmorGlyphKind = 'back' | 'previous' | 'next';
+
+function ArmorControlGlyph({kind, size}: {kind: ArmorGlyphKind; size: number}) {
+    const path = kind === 'back'
+        ? 'M20 12H4m6-6-6 6 6 6'
+        : kind === 'previous'
+            ? 'm15 4-8 8 8 8'
+            : 'm9 4 8 8-8 8';
+    return <svg data-v146-armor-glyph="" aria-hidden="true" focusable="false" viewBox="0 0 24 24" style={{width: size, height: size, flex: `0 0 ${size}px`}}><path d={path}/></svg>;
+}
 type AmbientPaint = Readonly<{kind: 'gem' | 'rune' | 'clasp'; rect: Rect; phase: 'a' | 'b'}>;
 const rectStyle = (rect: Rect, offset: number): CSSProperties => ({position: 'absolute', zIndex: 3, left: rect[0], top: rect[1] + offset, width: rect[2], height: rect[3]});
 const supportRailStyle = (asset: string): CSSProperties => ({
@@ -79,8 +90,9 @@ export default function V146Header(props: Props) {
     const previous = hits.previous ?? rects.previous;
     const next = hits.next ?? rects.next;
     const back = hits.back ?? rects.back;
+    const useArmorTaskControls = props.mode === 'task' && props.construction === 'armor' && props.theme === 'tzeentch';
     const backLabel = props.mode === 'task'
-        ? 'All tasks'
+        ? (useArmorTaskControls && back && back[2] < 95 ? 'Back' : 'All tasks')
         : props.theme === 'tzeentch' && props.construction === 'industrial' && layout.width >= 700 ? 'Back to task' : 'Back';
     const appearance = props.mode === 'catalogue' && back
         ? [Math.min(layout.width - 56, back[0] + back[2] + 8), back[1], 44, 44] as Rect
@@ -114,7 +126,15 @@ export default function V146Header(props: Props) {
         return [{kind: 'gem', rect: [crest[0] + crest[2] * .43, crest[1] + crest[3] * .39, crest[2] * .14, crest[3] * .14], phase: 'a'}];
     })();
     const titleRect = industrialTaskText?.title.rect ?? labels.title?.rect ?? rects.title;
+    const armorGlyphSizes = {
+        back: rects.backArrow?.[2] ?? 16,
+        previous: rects.arrowPrevious?.[2] ?? 18,
+        next: rects.arrowNext?.[2] ?? 18,
+    };
     const numberRect = industrialTaskText?.number?.rect ?? labels.number?.rect;
+    const armorTaskNumberStyle: CSSProperties = useArmorTaskControls
+        ? {fontSize: labels.number?.fontSize ?? 13, lineHeight: 1, transform: 'translateY(-2px)'}
+        : {};
     const titleFontSize = industrialTaskText?.title.fontSize ?? labels.title?.fontSize ?? 22;
     const titleLineHeight = industrialTaskText && titleFontSize > 0
         ? industrialTaskText.title.lineHeight / titleFontSize
@@ -142,16 +162,24 @@ export default function V146Header(props: Props) {
             clearTitleFit();
             const preferredFontSize = Math.max(minimumFontSize, Number.parseFloat(getComputedStyle(heading).fontSize));
             const physicalTitleHeight = box.clientHeight + titlePhysicalAllowance;
-            const fitsInTwoLines = () => {
+            const fitsWithinLines = (lineCount: number) => {
                 const lineHeight = Number.parseFloat(getComputedStyle(heading).lineHeight);
                 return Number.isFinite(lineHeight)
-                    && heading.scrollHeight <= lineHeight * 2 + 1
+                    && heading.scrollHeight <= lineHeight * lineCount + 1
                     && heading.scrollHeight <= physicalTitleHeight;
             };
-            if (fitsInTwoLines()) return;
+            if (fitsWithinLines(2)) return;
             for (let size = preferredFontSize - .5; size >= minimumFontSize; size -= .5) {
                 heading.style.setProperty('--header-title-fitted-size', `${size}px`);
-                if (fitsInTwoLines()) return;
+                if (fitsWithinLines(2)) return;
+            }
+            if (props.construction === 'armor' && props.theme === 'tzeentch') {
+                // Only the measured Armor title overflow may use a third line;
+                // other constructions retain the established two-line 18px floor.
+                for (let size = minimumFontSize - .5; size >= 14; size -= .5) {
+                    heading.style.setProperty('--header-title-fitted-size', `${size}px`);
+                    if (fitsWithinLines(3)) return;
+                }
             }
             heading.style.setProperty('--header-title-fitted-size', `${minimumFontSize}px`);
             heading.dataset.titleTruncated = 'true';
@@ -173,7 +201,7 @@ export default function V146Header(props: Props) {
             observer.disconnect();
             clearTitleFit();
         };
-    }, [props.mode, props.title, titleFontSize, titlePhysicalAllowance]);
+    }, [props.construction, props.mode, props.theme, props.title, titleFontSize, titlePhysicalAllowance]);
     useLayoutEffect(() => {
         const header = headerRef.current;
         if (!header || props.construction !== 'armor') { setArmorClaspRect(undefined); return; }
@@ -192,11 +220,11 @@ export default function V146Header(props: Props) {
         <span data-khorne-rail="" data-warhammer-variant={props.theme} aria-hidden="true" style={supportRail}/>
         <div data-cattasks-decoration="" aria-hidden="true" style={{position: 'absolute', zIndex: 0, inset: 0, pointerEvents: 'none', transform: `translateY(${offset}px)`}} dangerouslySetInnerHTML={{__html: artwork}}/>
         {renderedPaints.map(({kind, rect, phase}, index) => <span key={`${kind}-${index}`} data-ambient-header-light="" data-ambient-paint={kind} aria-hidden="true" style={{position: 'absolute', zIndex: 2, pointerEvents: 'none', left: rect[0], top: rect[1] + (kind === 'clasp' ? 0 : offset), width: rect[2], height: rect[3], '--ambient-phase': `var(--cattasks-ambient-pulse-${phase}, 0)`} as CSSProperties}/>) }
-        {back && <button ref={props.backButtonRef} data-v146-back="" type="button" aria-label={props.mode === 'task' ? 'All tasks' : 'Back to task'} onClick={props.onBack} style={{...rectStyle(back, offset), ...(props.mode === 'catalogue' ? {zIndex: 4} : {}), '--tzeentch-back-paint-width': `${artworkBack?.[2] ?? back[2]}px`} as CSSProperties}><span aria-hidden="true">←</span><span>{backLabel}</span></button>}
+        {back && <button ref={props.backButtonRef} data-v146-back="" type="button" aria-label={props.mode === 'task' ? 'All tasks' : 'Back to task'} onClick={props.onBack} style={{...rectStyle(back, offset), ...(props.mode === 'catalogue' ? {zIndex: 4} : {}), '--tzeentch-back-paint-width': `${artworkBack?.[2] ?? back[2]}px`} as CSSProperties}>{useArmorTaskControls ? <ArmorControlGlyph kind="back" size={armorGlyphSizes.back}/> : <span aria-hidden="true">←</span>}<span>{backLabel}</span></button>}
         {props.appearanceHostRef && <div ref={props.appearanceHostRef} data-v146-appearance="" style={{...rectStyle(appearance, offset), zIndex: 4}}/>}
-        {props.mode === 'task' && previous && <button data-v146-nav="previous" type="button" aria-label="Select previous task" disabled={props.previousDisabled} aria-disabled={props.previousDisabled} onClick={props.onPrevious} style={rectStyle(previous, offset)}><span aria-hidden="true">‹</span></button>}
-        {props.mode === 'task' && next && <button data-v146-nav="next" type="button" aria-label="Select next task" disabled={props.nextDisabled} aria-disabled={props.nextDisabled} onClick={props.onNext} style={rectStyle(next, offset)}><span aria-hidden="true">›</span></button>}
+        {props.mode === 'task' && previous && <button data-v146-nav="previous" type="button" aria-label="Select previous task" disabled={props.previousDisabled} aria-disabled={props.previousDisabled} onClick={props.onPrevious} style={rectStyle(previous, offset)}>{useArmorTaskControls ? <ArmorControlGlyph kind="previous" size={armorGlyphSizes.previous}/> : <span aria-hidden="true">‹</span>}</button>}
+        {props.mode === 'task' && next && <button data-v146-nav="next" type="button" aria-label="Select next task" disabled={props.nextDisabled} aria-disabled={props.nextDisabled} onClick={props.onNext} style={rectStyle(next, offset)}>{useArmorTaskControls ? <ArmorControlGlyph kind="next" size={armorGlyphSizes.next}/> : <span aria-hidden="true">›</span>}</button>}
         {titleRect && <div ref={titleBoxRef} style={rectStyle(titleRect, offset)}><h1 ref={titleRef} title={props.mode === 'task' ? props.title : undefined} style={{position: 'absolute', top: '50%', right: 0, left: 0, transform: 'translateY(-50%)', margin: 0, textAlign: 'center', inlineSize: '100%', fontSize: `var(--header-title-fitted-size, ${titleFontSize}px)`, lineHeight: titleLineHeight, overflowWrap: 'anywhere'}}>{props.mode === 'task' ? props.title : 'All tasks'}</h1></div>}
-        {props.mode === 'task' && numberRect && <span data-v146-task-number="" aria-hidden="true" style={{...rectStyle(numberRect, offset), display: 'grid', placeItems: 'center'}}>TASK {String(props.taskNumber ?? 0).padStart(2, '0')}</span>}
+        {props.mode === 'task' && numberRect && <span data-v146-task-number="" aria-hidden="true" style={{...rectStyle(numberRect, offset), ...armorTaskNumberStyle, display: 'grid', placeItems: 'center'}}>TASK {String(props.taskNumber ?? 0).padStart(2, '0')}</span>}
     </header>;
 }

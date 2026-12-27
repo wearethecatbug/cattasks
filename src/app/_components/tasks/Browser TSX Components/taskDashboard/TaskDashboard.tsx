@@ -15,6 +15,7 @@ import {getWorkspaceHeaderEnvelope} from '@/app/_components/tasks/Browser TSX Co
 
 const THEME_STORAGE_KEY = 'cattasks-theme';
 const MOTION_STORAGE_KEY = 'cattasks-ambient-motion';
+const HEADER_CONSTRUCTION_STORAGE_KEY = 'cattasks-header-construction';
 const themePrepaintScript = `try{const theme=window.localStorage.getItem('cattasks-theme');const allowed=${JSON.stringify(catTasksThemes)};if(allowed.includes(theme))document.currentScript?.parentElement?.setAttribute('data-cattasks-theme',theme)}catch{}`;
 
 function KhorneFigure({figure, src}: {figure: string; src: string}) {
@@ -33,6 +34,17 @@ function readStoredTheme(): CatTasksTheme {
         return getCatTasksTheme(window.localStorage.getItem(THEME_STORAGE_KEY));
     } catch {
         return 'light';
+    }
+}
+
+function readStoredHeaderConstruction(): V146Construction {
+    try {
+        const construction = window.localStorage.getItem(HEADER_CONSTRUCTION_STORAGE_KEY);
+        return construction === 'gothic' || construction === 'armor' || construction === 'industrial'
+            ? construction
+            : 'industrial';
+    } catch {
+        return 'industrial';
     }
 }
 
@@ -59,8 +71,15 @@ export default function TaskDashboard() {
     }, []);
     useEffect(() => {
         setTheme(readStoredTheme());
+        setHeaderConstruction(readStoredHeaderConstruction());
         try { setMotionEnabled(window.localStorage.getItem(MOTION_STORAGE_KEY) !== 'false'); } catch {
             // Storage is optional: keep the accessible in-memory default enabled.
+        }
+    }, []);
+    const selectHeaderConstruction = useCallback((construction: V146Construction) => {
+        setHeaderConstruction(construction);
+        try { window.localStorage.setItem(HEADER_CONSTRUCTION_STORAGE_KEY, construction); } catch {
+            // The selected session construction remains live when storage is unavailable.
         }
     }, []);
     const selectMotion = useCallback((enabled: boolean) => {
@@ -222,7 +241,7 @@ export default function TaskDashboard() {
                             workspaceWidth={workspaceLayout.width || 320}
                         />
                     )}
-                    <ThemeToggle construction={headerConstruction} onConstructionChange={setHeaderConstruction} motionEnabled={motionEnabled} onMotionEnabledChange={selectMotion} host={usesIntegratedAppearance ? appearanceHost : null}/>
+                    <ThemeToggle construction={headerConstruction} onConstructionChange={selectHeaderConstruction} motionEnabled={motionEnabled} onMotionEnabledChange={selectMotion} host={usesIntegratedAppearance ? appearanceHost : null}/>
                     {/* Keep Monaco mounted while browsing so opening the catalogue cannot abort its worker. */}
                     <Main className={`${styles.mainContainer} ${isAllTasksOpen ? styles.hiddenMain : ''}`}/>
                     {hasVisitedAllTasks && <div className={styles.catalogueView} hidden={!isAllTasksOpen}><AllTasks onBack={returnToTask} isOpen={isAllTasksOpen}/></div>}

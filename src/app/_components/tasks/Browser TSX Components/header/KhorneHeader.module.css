@@ -126,6 +126,15 @@
 
 .dashboardShell :global([data-v146-header][data-v146-mode='task'][data-v146-construction='armor'][data-warhammer-variant='tzeentch']) [data-v146-back] { font-size: 20px; }
 .dashboardShell :global([data-v146-header][data-v146-mode='task'][data-v146-construction='armor'][data-warhammer-variant='tzeentch']) [data-v146-nav] { font: 600 30px/.8 Georgia, 'Times New Roman', serif; }
+.dashboardShell :global([data-v146-header][data-v146-mode='task'][data-v146-construction='armor'][data-warhammer-variant='tzeentch']) [data-v146-armor-glyph] {
+    display: block;
+    overflow: visible;
+    fill: none;
+    stroke: #f4e9d3;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-width: 2.3;
+}
 
 .dashboardShell :global([data-v146-header][data-v146-mode='task'][data-v146-construction='armor'][data-warhammer-variant='tzeentch']) :is([data-v146-back], [data-v146-nav]):hover:not(:disabled) {
     border-color: transparent;

@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const playwright = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const publishedCatalog = require("../public/task-catalog.v1.json");
 
 const baseUrl = process.env.CATTASKS_BASE_URL || "http://127.0.0.1:43850";
 const filterBracketAssets = [
@@ -545,15 +546,24 @@ test("Warhammer catalogue v3 controls keep real filtering state and scoped paint
 
         const currentRowPresentation = await currentRow.evaluate(row => {
           const style = getComputedStyle(row);
+          const action = row.querySelector("button");
           const labels = ["Arrays", "Strings", "Numbers", "Logic", "Uncategorized", "Not started", "In progress", "Completed"].map(text => {
             const node = [...row.querySelectorAll("span")].find(candidate => candidate.textContent?.trim() === text);
             if (!node) return null;
             const box = node.getBoundingClientRect();
             const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
-            return {text, visible: box.width > 0 && box.height > 0, hit: Boolean(hit && (node.contains(hit) || hit.contains(node)))};
+            return {text, visible: box.width > 0 && box.height > 0, hit: Boolean(hit && action?.contains(hit))};
           }).filter(Boolean);
+          const titleOrTopicHits = [row.querySelector("h3"), ...[...row.querySelectorAll("span")].filter(node => ["Arrays", "Strings", "Numbers", "Logic", "Uncategorized"].includes(node.textContent?.trim() ?? ""))]
+            .filter(Boolean)
+            .map(node => {
+              const box = node.getBoundingClientRect();
+              const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+              return {visible: box.width > 0 && box.height > 0, hitsAction: Boolean(hit && action?.contains(hit))};
+            });
           return {
             current: row.getAttribute("aria-current"),
+            action: {count: row.querySelectorAll("button").length, tag: action?.tagName, name: action?.getAttribute("aria-label")},
             leadingEdge: {width: parseFloat(style.borderLeftWidth), style: style.borderLeftStyle, color: style.borderLeftColor},
             surroundingBorderWidths: [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth].map(parseFloat),
             backgroundImage: style.backgroundImage,
@@ -572,6 +582,7 @@ test("Warhammer catalogue v3 controls keep real filtering state and scoped paint
               };
             }).filter(ornament => ornament.content !== "none" && ornament.display !== "none" && ornament.position !== "static" && ornament.pointerEvents === "none" && Number.parseFloat(ornament.left) <= 8 && ornament.width > 0 && ornament.height > 0 && (ornament.color !== "rgba(0, 0, 0, 0)" || ornament.image !== "none")),
             labels,
+            titleOrTopicHits,
           };
         });
         assert.equal(currentRowPresentation.current, "true", "the quietly emphasized row remains the semantic current task");
@@ -581,6 +592,10 @@ test("Warhammer catalogue v3 controls keep real filtering state and scoped paint
         assert.ok(currentRowPresentation.surroundingBorderWidths.every(width => width <= 1) && currentRowPresentation.backgroundImage === "none" && currentRowPresentation.paintedLeadingOrnaments.every(ornament => ornament.width <= 16), "the current-row emphasis is a quiet leading accent rather than a heavy painted wrap");
         assert.ok(currentRowPresentation.labels.some(label => ["Arrays", "Strings", "Numbers", "Logic", "Uncategorized"].includes(label.text) && label.visible && label.hit), "the current row retains readable hit-testable topic text");
         assert.ok(currentRowPresentation.labels.some(label => ["Not started", "In progress", "Completed"].includes(label.text) && label.visible && label.hit), "the current row retains readable hit-testable status text");
+        assert.equal(currentRowPresentation.action.count, 1, "the V3 current row exposes one native action across its visible row content");
+        assert.equal(currentRowPresentation.action.tag, "BUTTON", "the V3 row action stays a native button");
+        assert.match(currentRowPresentation.action.name ?? "", /^Open\s+.+/, "the V3 row action retains its task-specific accessible name");
+        assert.ok(currentRowPresentation.titleOrTopicHits.length >= 2 && currentRowPresentation.titleOrTopicHits.every(sample => sample.visible && sample.hitsAction), "the V3 row title and topic visibly hit the row's one native action");
 
         const openArrow = await open.evaluate(button => {
           const box = button.getBoundingClientRect();
@@ -681,6 +696,9 @@ test("All tasks remains a left header link through compact resizing and returns 
     await allTasks.waitFor({state: "visible"});
     await previous.waitFor({state: "visible"});
     await next.waitFor({state: "visible"});
+    await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
+    await page.waitForFunction(() => Boolean(window.monaco?.editor.getModels().length));
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Описание задачи");
 
     const desktop = await page.evaluate(() => {
       const link = document.querySelector("button[aria-label='All tasks']");
@@ -690,7 +708,16 @@ test("All tasks remains a left header link through compact resizing and returns 
       return {bounds: [bounds.left, bounds.top, bounds.right, bounds.bottom], previous: previous.getBoundingClientRect().left, next: next.getBoundingClientRect().right};
     });
     assert.ok(desktop.bounds[2] < desktop.previous, "All tasks is visually separate to the left of the centered navigation");
-    await focusWithKeyboard(page, allTasks, "All tasks in the Light Capybara header");
+    for (let tab = 0; tab < 40; tab += 1) {
+      await page.keyboard.press("Shift+Tab");
+      if (await allTasks.evaluate(node => node === document.activeElement)) {
+        const focus = await allTasks.evaluate(node => ({focusVisible: node.matches(":focus-visible"), outlineStyle: getComputedStyle(node).outlineStyle}));
+        assert.equal(focus.focusVisible, true, "All tasks in the Light Capybara header receives actual keyboard :focus-visible state");
+        assert.notEqual(focus.outlineStyle, "none", "All tasks in the Light Capybara header exposes a visible keyboard focus outline");
+        break;
+      }
+      if (tab === 39) assert.fail("All tasks in the Light Capybara header is not reachable by reverse sequential keyboard navigation");
+    }
 
     for (const width of [1536, 1250, 1100, 1000, 981, 980, 780, 390, 780, 1000, 1250, 1536]) {
       await page.setViewportSize({width, height: 900});
@@ -750,7 +777,7 @@ test("compact catalogue keeps management reachable while collapsed and retains r
 
         const filters = page.getByRole("button", {name: "Filters", exact: true});
         const search = page.getByRole("searchbox", {name: "Search tasks", exact: true});
-        const ordinalContext = page.getByText("Task number", {exact: true});
+        const ordinalContext = page.getByText("Task number, title, topic, description", {exact: true});
         const newTask = page.getByRole("button", {name: "New task", exact: true});
         const importTasks = page.locator("label").filter({hasText: "Import tasks JSON"}).first();
         const exportTasks = page.getByRole("button", {name: /Export tasks|Export recovery JSON/, exact: false});
@@ -854,7 +881,7 @@ test("Tzeentch Industrial catalogue compacts its live management row and vertica
     assert.ok(Math.abs(actualWorkspaceWidth - 834) <= 2, "the scenario measures the actual 834px workspace rather than only its outer viewport");
 
     const search = page.getByRole("searchbox", {name: "Search tasks", exact: true});
-    const taskNumber = page.getByText("Task number", {exact: true});
+    const taskNumber = page.getByText("Task number, title, topic, description", {exact: true});
     const newTask = page.getByRole("button", {name: "New task", exact: true});
     const importTasks = page.locator("label").filter({hasText: "Import tasks JSON"}).first();
     const exportTasks = page.getByRole("button", {name: /Export tasks|Export recovery JSON/, exact: false});
@@ -1041,7 +1068,7 @@ test("all six theme catalogues reflow only the 841 through 859px workspace band"
           const newTask = page.getByRole("button", {name: "New task", exact: true});
           const importTasks = page.locator("label").filter({hasText: "Import tasks JSON"}).first();
           const exportTasks = page.getByRole("button", {name: /Export tasks|Export recovery JSON/, exact: false});
-          const taskNumber = page.getByText("Task number", {exact: true});
+          const taskNumber = page.getByText("Task number, title, topic, description", {exact: true});
           const topics = page.getByRole("group", {name: "Topics", exact: true});
           const rows = catalogueRows(page);
 
@@ -1086,6 +1113,153 @@ test("all six theme catalogues reflow only the 841 through 859px workspace band"
       }
     }
   } finally {
+    await browser.close();
+  }
+});
+
+test("catalogue keeps the published Two Sum projection and a single keyboard-safe row action", {timeout: 90_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1440, height: 900}});
+  const page = await context.newPage();
+  const diagnostics = await prepare(page, route => route.fulfill({contentType: "application/json", body: JSON.stringify(publishedCatalog)}));
+
+  try {
+    const publishedTwoSum = publishedCatalog.tasks.find(task => task.id === "ct-js-07");
+    assert.equal(publishedCatalog.tasks.length, 50, "the intercepted route uses the complete local published catalogue");
+    assert.ok(publishedTwoSum?.description.includes("first discovered pair"), "the intercepted local ct-js-07 fixture retains the published Two Sum description");
+    const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
+    assert.equal(response.status(), 200, "the catalogue scenario starts from the locally served published fixture");
+    await page.getByRole("button", {name: "All tasks", exact: true}).click();
+    await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
+    assert.equal(await page.getByText("Task number, title, topic, description", {exact: true}).count(), 1, "the visible search caption truthfully names every published search field");
+
+    const search = page.getByRole("searchbox", {name: "Search tasks", exact: true});
+    await search.fill("07");
+    const twoSumRow = catalogueRows(page).filter({has: page.getByRole("heading", {name: "Two Sum", exact: true})});
+    await twoSumRow.waitFor({state: "visible"});
+    assert.equal(await twoSumRow.getByText("Arrays", {exact: true}).count(), 1, "the actual Two Sum record projects its published Arrays topic");
+    assert.deepEqual(await twoSumRow.locator("[data-task-ordinal]").allTextContents(), ["07"], "the catalogue displays the public ordinal, not the ct-js-07 identifier");
+    assert.equal(await page.getByText("1–1 of 1 tasks", {exact: true}).count(), 1, "an ordinal search has a truthful result caption");
+    await search.fill("first discovered pair");
+    await twoSumRow.waitFor({state: "visible"});
+    assert.equal(await page.getByText("1–1 of 1 tasks", {exact: true}).count(), 1, "the published description remains searchable with a truthful result caption");
+    await search.fill("Arrays");
+    await twoSumRow.waitFor({state: "visible"});
+    const arraysCaption = page.getByText(/^1–8 of \d+ tasks$/, {exact: true});
+    assert.equal(await arraysCaption.count(), 1, "the topic search provides one public paginated result caption");
+    const arraysCount = Number((await arraysCaption.textContent()).match(/of (\d+) tasks$/)?.[1]);
+    assert.ok(arraysCount >= 20 && arraysCount < publishedCatalog.tasks.length, "the Arrays search keeps Two Sum among multiple matching published rows");
+    assert.equal(await twoSumRow.getByText("Not started", {exact: true}).count(), 1, "an untouched published task projects the public Not started status");
+
+    await search.fill("no published task uses this phrase");
+    await page.getByText("No tasks match these filters.", {exact: true}).waitFor({state: "visible"});
+    await page.getByRole("button", {name: "Reset filters", exact: true}).click();
+    await page.getByText("1–8 of 50 tasks", {exact: true}).waitFor({state: "visible"});
+    assert.equal(await search.inputValue(), "", "Reset filters clears the no-match query and returns to the first result page");
+
+    await search.fill("Two Sum");
+    await page.getByRole("radio", {name: "Arrays", exact: true}).check();
+    await page.getByRole("radio", {name: "Not started", exact: true}).check();
+    const easy = page.getByRole("group", {name: "Difficulty", exact: true}).getByRole("button", {name: "Easy", exact: true});
+    if (await easy.getAttribute("aria-pressed") !== "true") await easy.click();
+    await twoSumRow.waitFor({state: "visible"});
+    assert.equal(await page.getByText("1–1 of 1 tasks", {exact: true}).count(), 1, "difficulty, topic, status, and search combine without changing the truthful count");
+
+    const rowAction = twoSumRow.getByRole("button", {name: "Open Two Sum", exact: true});
+    assert.equal(await twoSumRow.getByRole("button").count(), 1, "a catalogue row exposes one native, non-nested task action");
+    assert.equal(await rowAction.evaluate(node => node.tagName), "BUTTON", "the exact Open Two Sum accessible action remains native");
+    assert.equal(await rowAction.locator("button").count(), 0, "the native row action does not nest another button");
+    await twoSumRow.click({position: {x: 12, y: 12}});
+    await taskDescription(page, "Given number array numbers").waitFor({state: "visible"});
+    assert.equal(await taskDescription(page, "Given number array numbers").count(), 1, "a pointer activation opens the selected task once");
+
+    await page.getByRole("button", {name: "All tasks", exact: true}).click();
+    await rowAction.waitFor({state: "visible"});
+    assert.equal(await search.inputValue(), "Two Sum", "returning from a row action retains the active search");
+    assert.equal(await page.getByRole("radio", {name: "Arrays", exact: true}).isChecked(), true, "returning from a row action retains the active topic");
+    assert.equal(await page.getByRole("radio", {name: "Not started", exact: true}).isChecked(), true, "returning from a row action retains the active status");
+    assert.equal(await rowAction.evaluate(node => node === document.activeElement), true, "returning from a row action restores useful focus to that action");
+    await rowAction.press("Enter");
+    await taskDescription(page, "Given number array numbers").waitFor({state: "visible"});
+
+    await page.getByRole("button", {name: "All tasks", exact: true}).click();
+    await rowAction.waitFor({state: "visible"});
+    await rowAction.press("Space");
+    await taskDescription(page, "Given number array numbers").waitFor({state: "visible"});
+
+    await page.getByRole("button", {name: "All tasks", exact: true}).click();
+    await page.getByRole("button", {name: "Reset filters", exact: true}).click();
+    await page.getByText("1–8 of 50 tasks", {exact: true}).waitFor({state: "visible"});
+    assert.equal(await search.inputValue(), "", "the compact-layout sample starts with the default clear query");
+
+    for (const [width, height] of [[1440, 844], [390, 844]]) {
+      await page.setViewportSize({width, height});
+      await page.getByRole("button", {name: "Next page", exact: true}).click();
+      await page.getByText("9–16 of 50 tasks", {exact: true}).waitFor({state: "visible"});
+
+      const middlePageTwoAction = catalogueRowAction(catalogueRows(page).nth(4));
+      const actionName = await middlePageTwoAction.getAttribute("aria-label");
+      assert.ok(actionName, `${width}x${height} page two exposes a named fifth row action`);
+      await middlePageTwoAction.focus();
+      assert.equal(await middlePageTwoAction.evaluate(node => node === document.activeElement), true, `${width}x${height} focuses the page-two action before recording scroll`);
+      const beforeOpen = await middlePageTwoAction.evaluate(async node => {
+        node.scrollIntoView({block: "center", inline: "nearest"});
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+        return {scrollY: window.scrollY, viewportHeight: window.innerHeight, top: node.getBoundingClientRect().top, bottom: node.getBoundingClientRect().bottom};
+      });
+      assert.ok(beforeOpen.scrollY > 0, `${width}x${height} records a meaningful nonzero catalogue scroll offset on page two`);
+      assert.ok(beforeOpen.top < beforeOpen.viewportHeight && beforeOpen.bottom > 0, `${width}x${height} centers the focused page-two action in the visible viewport before opening it`);
+      assert.equal(await middlePageTwoAction.evaluate(node => node === document.activeElement), true, `${width}x${height} retains action focus after the scroll settles`);
+
+      await middlePageTwoAction.press("Enter");
+      await page.getByRole("button", {name: "All tasks", exact: true}).waitFor({state: "visible"});
+      await page.getByRole("button", {name: "All tasks", exact: true}).click();
+      await page.getByText("9–16 of 50 tasks", {exact: true}).waitFor({state: "visible"});
+
+      const returnedAction = page.getByRole("button", {name: actionName, exact: true});
+      const returnedRow = returnedAction.locator("xpath=ancestor::li[1]");
+      await returnedAction.waitFor({state: "visible"});
+      await page.waitForFunction(name => document.activeElement?.getAttribute("aria-label") === name, actionName);
+      const afterOpen = await returnedAction.evaluate(async () => {
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+        return window.scrollY;
+      });
+      assert.equal(await returnedRow.getAttribute("aria-current"), "true", `${width}x${height} returns to the same current page-two task`);
+      assert.equal(await returnedAction.evaluate(node => node === document.activeElement), true, `${width}x${height} restores focus to the same page-two action`);
+      assert.ok(Math.abs(afterOpen - beforeOpen.scrollY) <= 8, `${width}x${height} restores the recorded page-two scroll offset without a visible jump`);
+
+      await page.getByRole("button", {name: "Previous page", exact: true}).click();
+      await page.getByText("1–8 of 50 tasks", {exact: true}).waitFor({state: "visible"});
+      await page.evaluate(() => window.scrollTo({top: 0, behavior: "instant"}));
+      await page.waitForFunction(() => window.scrollY === 0);
+    }
+
+    for (const [width, height] of [[390, 844], [430, 844]]) {
+      await page.setViewportSize({width, height});
+      const filters = page.getByRole("button", {name: "Filters", exact: true});
+      assert.equal(await filters.getAttribute("aria-expanded"), "false", `${width}px keeps Filters closed initially`);
+      const firstRow = catalogueRows(page).first();
+      await firstRow.waitFor({state: "visible"});
+      const rowBox = await firstRow.boundingBox();
+      assert.ok(rowBox && rowBox.y >= 0 && rowBox.y + rowBox.height <= height, `${width}x${height} keeps the first catalogue row fully visible with collapsed Filters`);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0, `${width}x${height} has no horizontal page overflow`);
+    }
+    for (const [width, height] of [[834, 844], [900, 900], [1366, 768], [1440, 900]]) {
+      await page.setViewportSize({width, height});
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0, `${width}x${height} has no horizontal page overflow`);
+      for (const control of [search, page.getByRole("button", {name: "New task", exact: true}), page.getByRole("button", {name: /Export tasks|Export recovery JSON/, exact: false})]) {
+        await assertHorizontallyReachable(page, control, `${width}x${height} management control`);
+      }
+    }
+
+    assert.deepEqual(diagnostics.consoleErrors, []);
+    assert.deepEqual(diagnostics.pageErrors, []);
+    assert.deepEqual(diagnostics.failedRequests, []);
+    assert.deepEqual(diagnostics.failedResponses, []);
+  } finally {
+    await context.close();
     await browser.close();
   }
 });

@@ -64,6 +64,10 @@ export function CustomTaskControls({useV3Controls = false, className}: CustomTas
         setFieldErrors({});
         requestAnimationFrame(() => newTaskButton.current?.focus());
     };
+    const openForm = () => {
+        setIsOpen(true);
+        focusField('id');
+    };
 
     const save = async () => {
         if (isSaving) return;
@@ -144,11 +148,11 @@ export function CustomTaskControls({useV3Controls = false, className}: CustomTas
         <section className={`${styles.controls} ${className ?? ''}`} aria-label="Custom tasks">
             <div className={styles.actions}>
                 {useV3Controls ? (
-                    <CatalogueMetalButton ref={newTaskButton} type="button" frame="wide" tone="accent" onClick={() => setIsOpen(true)} disabled={!customStorageReady}>
+                    <CatalogueMetalButton ref={newTaskButton} type="button" frame="wide" tone="accent" onClick={openForm} disabled={!customStorageReady}>
                         <CataloguePlus/> New task
                     </CatalogueMetalButton>
                 ) : (
-                    <button ref={newTaskButton} type="button" onClick={() => setIsOpen(true)} disabled={!customStorageReady}>New task</button>
+                    <button ref={newTaskButton} type="button" onClick={openForm} disabled={!customStorageReady}>New task</button>
                 )}
                 <label className={styles.fileInput}>
                     <span>Import tasks JSON</span>
