@@ -2305,9 +2305,17 @@ function nurgleRouteEvidence(samples) {
 async function observeNurgleRoute(page, {route, label, deadline, responses}) {
   const samples = [], rejectedPages = [];
   let bodiesReady = false;
+  let captureFailure;
   while (Date.now() < deadline) {
     if (!bodiesReady) {
-      const frame = await renderedAmbientFrame(page, 280);
+      let frame;
+      try {
+        frame = await renderedAmbientFrame(page, 280);
+      } catch (error) {
+        // Preserve the public framebuffer failure with available route evidence.
+        captureFailure = error;
+        break;
+      }
       if (frame.nurglePage === route) samples.push(frame);
       else rejectedPages.push(frame.nurglePage);
       bodiesReady = animatedNurgleBodyTracks(samples);
@@ -2321,10 +2329,27 @@ async function observeNurgleRoute(page, {route, label, deadline, responses}) {
 
     await page.waitForTimeout(bodiesReady ? 100 : 280);
   }
-  const uploads = await nurgleGpuUploads(page, route);
+  let uploads = [];
+  let uploadReadFailure;
+  try {
+    uploads = await nurgleGpuUploads(page, route);
+  } catch (error) {
+    // Do not replace a primary capture failure with a secondary read failure.
+    if (!captureFailure) throw error;
+    uploadReadFailure = error;
+  }
   const missingAssets = responses ? [...nurgleV2Assets.keys()].filter(path => !responses.has(path)) : [];
-  const missingUploads = nurgleActionPaths.filter(path => !uploads.includes(path));
-  assert.fail(`${label} reaches independent two-body Nurgle motion with complete route evidence before its absolute deadline ${JSON.stringify({route, rejectedPages, missingAssets, missingUploads, ...nurgleRouteEvidence(samples)})}`);
+  const missingUploads = uploadReadFailure ? null : nurgleActionPaths.filter(path => !uploads.includes(path));
+  const evidence = {
+    route,
+    rejectedPages,
+    missingAssets,
+    missingUploads,
+    captureFailure: captureFailure?.message,
+    uploadReadFailure: uploadReadFailure?.message,
+    ...nurgleRouteEvidence(samples),
+  };
+  assert.fail(`${label} reaches independent two-body Nurgle motion with complete route evidence before its absolute deadline ${JSON.stringify(evidence)}`);
 }
 
 function observeNurgleResponses(page) {
