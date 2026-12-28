@@ -2544,23 +2544,37 @@ test("approved Dark halo and four deity motifs remain distinguishable across the
 test("same-frame Motion recovery restores the settled Khorne Armor canvas while Appearance stays open", {timeout: 60_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1920, height: 900}, reducedMotion: "no-preference"});
+  await context.addInitScript(() => {
+    window.localStorage.setItem("cattasks-theme", "khorne");
+    window.localStorage.setItem("cattasks-header-construction", "armor");
+  });
   const page = await context.newPage();
   try {
+    await installAmbientFramebufferProbe(page, true, true);
     const diagnostics = await prepare(page);
-    await chooseTheme(page, "Khorne");
-    await chooseConstruction(page, "Armor");
     await expectAmbient(page, "khorne", "paused");
-    await page.waitForFunction(() => getComputedStyle(document.querySelector("[data-cattasks-ambient] canvas")).visibility === "visible");
-    if (await chooser(page).getAttribute("aria-expanded") === "true") await chooser(page).click();
+    assert.equal(await page.locator("[data-v146-header]").getAttribute("data-v146-construction"), "armor", "the seeded header construction is live before the Motion interaction");
+    await page.waitForFunction(() => {
+      const canvas = document.querySelector("[data-cattasks-ambient] canvas");
+      return Boolean(canvas && getComputedStyle(canvas).visibility === "visible");
+    });
     const appearance = await openChooser(page);
+    await expectAmbient(page, "khorne", "paused");
     await settle(page);
-    await page.waitForFunction(() => getComputedStyle(document.querySelector("[data-cattasks-ambient] canvas")).visibility === "visible");
+    await page.waitForFunction(() => {
+      const canvas = document.querySelector("[data-cattasks-ambient] canvas");
+      return Boolean(canvas && getComputedStyle(canvas).visibility === "visible");
+    });
     const motion = await motionButton(page);
     assert.equal(await motion.getAttribute("aria-pressed"), "true", "Motion starts enabled before the rapid user interaction");
     const presses = await motion.evaluate(async button => {
       button.click();
       await Promise.resolve();
       const off = button.getAttribute("aria-pressed");
+      // Discard the paused frame and arm the public framebuffer probe before
+      // the actual ON event, so a later assertion cannot accept stale ink.
+      window.__cattasksAmbientFramebuffer = null;
+      window.__cattasksAmbientCaptureRequested = true;
       button.click();
       await Promise.resolve();
       return [off, button.getAttribute("aria-pressed")];
@@ -2569,11 +2583,19 @@ test("same-frame Motion recovery restores the settled Khorne Armor canvas while 
     const recovered = await page.evaluate(async () => {
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const canvas = document.querySelector("[data-cattasks-ambient] canvas");
-      return {canvasVisibility: canvas && getComputedStyle(canvas).visibility, chooserOpen: document.querySelector("button[aria-label*='Choose theme']")?.getAttribute("aria-expanded")};
+      const framebuffer = window.__cattasksAmbientFramebuffer;
+      return {
+        canvasVisibility: canvas && getComputedStyle(canvas).visibility,
+        chooserOpen: document.querySelector("button[aria-label*='Choose theme']")?.getAttribute("aria-expanded"),
+        capturePending: Boolean(window.__cattasksAmbientCaptureRequested),
+        freshLeftKhorneInk: Boolean(framebuffer?.khorneCopper?.some(component => component.x < framebuffer.bufferWidth / 2)),
+      };
     });
     assert.equal(await appearance.isVisible(), true, "Appearance remains visible while its protected geometry permits only the left Khorne actor");
     assert.equal(recovered.chooserOpen, "true", "same-frame Motion recovery keeps Appearance open");
     assert.equal(recovered.canvasVisibility, "visible", "same-frame Motion recovery restores the settled canvas after the next frames");
+    assert.equal(recovered.capturePending, false, "same-frame Motion recovery captures a newly drawn framebuffer rather than retaining the paused frame");
+    assert.equal(recovered.freshLeftKhorneInk, true, "same-frame Motion recovery paints fresh public Khorne ink on the allowed left surface");
     assertDiagnostics(diagnostics);
   } finally {
     await context.close();
