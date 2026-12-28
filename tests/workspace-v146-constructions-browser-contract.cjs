@@ -332,7 +332,8 @@ test("Tzeentch Armor keeps the task 07 reference navigation geometry and destina
     for (const [width, height, targetSize, chevron, returnGlyph] of [[430, 844, 44, 18, 16], [834, 844, 48.6, 25, 16], [900, 900, 48.6, 24.5, 16], [1600, 900, 48, 24, 22]]) {
       await page.setViewportSize({width: 1800, height});
       await setOwningContainerWidth(page, width);
-      const control = page.getByRole("button", {name: "All tasks", exact: true});
+      const narrow = width === 430;
+      const control = page.getByRole("button", {name: narrow ? "Back to all tasks" : "All tasks", exact: true});
       const box = await control.boundingBox();
       const previous = page.getByRole("button", {name: "Select previous task", exact: true});
       const next = page.getByRole("button", {name: "Select next task", exact: true});
@@ -351,8 +352,14 @@ test("Tzeentch Armor keeps the task 07 reference navigation geometry and destina
       near(Math.max(previousGlyph.width, previousGlyph.height), chevron, `${width}px Armor previous chevron matches the reference element bound`, 2);
       near(Math.max(nextGlyph.width, nextGlyph.height), chevron, `${width}px Armor next chevron matches the reference element bound`, 2);
       near(Math.max(returnGlyphBox.width, returnGlyphBox.height), returnGlyph, `${width}px Armor return glyph matches the reference element bound`, 2);
-      if (width === 430) { assert.equal((await control.innerText()).trim(), "Back", "430px Armor visibly abbreviates All tasks to Back"); assert.ok(box.width >= 92 && box.width <= 96, "430px Armor keeps Back close to its 94px reference target"); }
-      else assert.equal((await control.innerText()).trim(), "All tasks", `${width}px Armor keeps the wider All tasks label`);
+      if (narrow) {
+        assert.equal((await control.innerText()).trim(), "Back", "430px Armor visibly abbreviates All tasks to Back");
+        assert.equal(await control.getAttribute("aria-label"), "Back to all tasks", "430px Armor retains the exact Back to all tasks accessible name");
+        assert.ok(box.width >= 92 && box.width <= 96, "430px Armor keeps Back close to its 94px reference target");
+      } else {
+        assert.equal((await control.innerText()).trim(), "All tasks", `${width}px Armor keeps the wider All tasks label`);
+        assert.equal(await control.getAttribute("aria-label"), "All tasks", `${width}px Armor retains the exact All tasks accessible name`);
+      }
       await control.click();
       await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
       const back = page.getByRole("button", {name: "Back to task", exact: true});

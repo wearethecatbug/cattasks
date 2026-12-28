@@ -109,6 +109,7 @@
 :global([data-cattasks-theme='nurgle']) .pageControls button:disabled { color: #9aa184; }
 :global([data-cattasks-theme='nurgle']) .searchField::before { border-color: var(--khorne-metal-bright, #d7bd7b); }
 :global([data-cattasks-theme='nurgle']) .searchField::after { background: var(--khorne-metal-bright, #d7bd7b); }
+:global(:is([data-cattasks-theme='khorne'], [data-cattasks-theme='nurgle'])) .filterSummary { color: var(--cattasks-ink); }
 :global([data-cattasks-theme='nurgle']) .allDifficultiesButton:focus-visible,
 :global([data-cattasks-theme='nurgle']) .filterOption:has(input:focus-visible),
 :global([data-cattasks-theme='nurgle']) .openButton:focus-visible,

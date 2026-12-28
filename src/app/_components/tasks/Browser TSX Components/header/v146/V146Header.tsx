@@ -91,9 +91,13 @@ export default function V146Header(props: Props) {
     const next = hits.next ?? rects.next;
     const back = hits.back ?? rects.back;
     const useArmorTaskControls = props.mode === 'task' && props.construction === 'armor' && props.theme === 'tzeentch';
+    const useCompactArmorTaskBack = useArmorTaskControls && back && back[2] < 95;
     const backLabel = props.mode === 'task'
-        ? (useArmorTaskControls && back && back[2] < 95 ? 'Back' : 'All tasks')
+        ? (useCompactArmorTaskBack ? 'Back' : 'All tasks')
         : props.theme === 'tzeentch' && props.construction === 'industrial' && layout.width >= 700 ? 'Back to task' : 'Back';
+    const backAccessibleLabel = props.mode === 'task'
+        ? (useCompactArmorTaskBack ? 'Back to all tasks' : 'All tasks')
+        : 'Back to task';
     const appearance = props.mode === 'catalogue' && back
         ? [Math.min(layout.width - 56, back[0] + back[2] + 8), back[1], 44, 44] as Rect
         : [layout.width - 56, 10, 44, 44] as Rect;
@@ -220,7 +224,7 @@ export default function V146Header(props: Props) {
         <span data-khorne-rail="" data-warhammer-variant={props.theme} aria-hidden="true" style={supportRail}/>
         <div data-cattasks-decoration="" aria-hidden="true" style={{position: 'absolute', zIndex: 0, inset: 0, pointerEvents: 'none', transform: `translateY(${offset}px)`}} dangerouslySetInnerHTML={{__html: artwork}}/>
         {renderedPaints.map(({kind, rect, phase}, index) => <span key={`${kind}-${index}`} data-ambient-header-light="" data-ambient-paint={kind} aria-hidden="true" style={{position: 'absolute', zIndex: 2, pointerEvents: 'none', left: rect[0], top: rect[1] + (kind === 'clasp' ? 0 : offset), width: rect[2], height: rect[3], '--ambient-phase': `var(--cattasks-ambient-pulse-${phase}, 0)`} as CSSProperties}/>) }
-        {back && <button ref={props.backButtonRef} data-v146-back="" type="button" aria-label={props.mode === 'task' ? 'All tasks' : 'Back to task'} onClick={props.onBack} style={{...rectStyle(back, offset), ...(props.mode === 'catalogue' ? {zIndex: 4} : {}), '--tzeentch-back-paint-width': `${artworkBack?.[2] ?? back[2]}px`} as CSSProperties}>{useArmorTaskControls ? <ArmorControlGlyph kind="back" size={armorGlyphSizes.back}/> : <span aria-hidden="true">←</span>}<span>{backLabel}</span></button>}
+        {back && <button ref={props.backButtonRef} data-v146-back="" type="button" aria-label={backAccessibleLabel} onClick={props.onBack} style={{...rectStyle(back, offset), ...(props.mode === 'catalogue' ? {zIndex: 4} : {}), '--tzeentch-back-paint-width': `${artworkBack?.[2] ?? back[2]}px`} as CSSProperties}>{useArmorTaskControls ? <ArmorControlGlyph kind="back" size={armorGlyphSizes.back}/> : <span aria-hidden="true">←</span>}<span>{backLabel}</span></button>}
         {props.appearanceHostRef && <div ref={props.appearanceHostRef} data-v146-appearance="" style={{...rectStyle(appearance, offset), zIndex: 4}}/>}
         {props.mode === 'task' && previous && <button data-v146-nav="previous" type="button" aria-label="Select previous task" disabled={props.previousDisabled} aria-disabled={props.previousDisabled} onClick={props.onPrevious} style={rectStyle(previous, offset)}>{useArmorTaskControls ? <ArmorControlGlyph kind="previous" size={armorGlyphSizes.previous}/> : <span aria-hidden="true">‹</span>}</button>}
         {props.mode === 'task' && next && <button data-v146-nav="next" type="button" aria-label="Select next task" disabled={props.nextDisabled} aria-disabled={props.nextDisabled} onClick={props.onNext} style={rectStyle(next, offset)}>{useArmorTaskControls ? <ArmorControlGlyph kind="next" size={armorGlyphSizes.next}/> : <span aria-hidden="true">›</span>}</button>}
