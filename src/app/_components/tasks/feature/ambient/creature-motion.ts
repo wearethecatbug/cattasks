@@ -49,7 +49,11 @@ async function loadClip(pixi: Pixi, spec: CreatureClipSpec, signal: AbortSignal)
     try {
         const response = await fetch(spec.url, {signal});
         if (!response.ok) return null;
-        bitmap = await createImageBitmap(await response.blob());
+        const blob = await response.blob();
+        // A removed actor must not start decoding a stale idle sheet.
+        if (signal.aborted) return null;
+        bitmap = await createImageBitmap(blob);
+        if (signal.aborted) { bitmap.close(); return null; }
         if (bitmap.width !== spec.cellSize * spec.columns || bitmap.height !== spec.cellSize * spec.rows || spec.frameCount > spec.columns * spec.rows) {
             bitmap.close(); return null;
         }
@@ -116,7 +120,7 @@ export class CreatureMotion {
         } else {
             this.silhouettePx = policy.silhouettePx; this.policySlots = policy.slots;
             const wanted = new Set(policy.actorIds);
-            this.actors.filter(actor => !wanted.has(actor.art.id)).forEach(actor => this.remove(actor, false));
+            this.actors.filter(actor => !wanted.has(actor.art.id)).forEach(actor => this.remove(actor));
             policy.actorIds.forEach((id, slot) => {
                 const actor = this.actors.find(candidate => candidate.art.id === id);
                 if (actor) {
@@ -144,7 +148,7 @@ export class CreatureMotion {
     destroy() { this.clear(); this.layer.destroy({children: true}); }
 
     private clear() {
-        this.actors.splice(0).forEach(actor => this.remove(actor, true));
+        this.actors.splice(0).forEach(actor => this.remove(actor));
         this.layer.removeChildren(); this.activeTheme = null; this.silhouettePx = undefined; this.policySlots = []; this.expectedLoads = 0; this.settledLoads = 0;
     }
 
@@ -219,11 +223,11 @@ export class CreatureMotion {
         if (this.expectedLoads > 0 && this.settledLoads === this.expectedLoads) this.renderWhenIdle();
     }
 
-    private remove(actor: Actor, abort: boolean) {
+    private remove(actor: Actor) {
         const index = this.actors.indexOf(actor);
         if (index >= 0) this.actors.splice(index, 1);
         actor.disposed = true; actor.node.destroy({children: true});
-        if (abort) actor.abort.abort();
+        actor.abort.abort();
         disposeClip(actor.current);
     }
 

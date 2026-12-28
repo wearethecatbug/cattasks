@@ -1447,11 +1447,15 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             // Measure policy before a Chaos canvas can become visible. A stale
             // state update is hidden and retried with the new safe slots.
             if (chaos && !sameChaosPolicy(latest.current.chaosRenderPolicy, policy)) {
+                staticChaosGeometryKey.current = null;
                 canvas.style.visibility = 'hidden';
                 setChaosRenderPolicy(policy);
                 return;
             }
             const staticChaos = Boolean(chaos && policy && !policy.movingActorId);
+            // Keep protected-element subscriptions current even with cached static geometry.
+            const elements = protectedAmbientElements(root);
+            syncProtectedObservers(elements);
             // This key is entirely DOM-measured. If the static safe slots and
             // logical canvas dimensions did not change, do not resize, hide,
             // or redraw on scroll/editor mutations.
@@ -1469,8 +1473,6 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                 // sizing is required. Restore the existing Light/Dark owner.
                 app.resizeTo = target;
             }
-            const elements = protectedAmbientElements(root);
-            syncProtectedObservers(elements);
             geometry.current = measureAmbientGeometry(root, canvas, app.screen.width, app.screen.height, elements);
             if (disposed || !geometry.current) return;
             if (chaos && !policy) {
@@ -1488,7 +1490,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             creaturesRef.current?.sync(latest.current.theme, geometry.current, latest.current.motionEnabled, policy ?? undefined);
             for (const entry of motifs.current) { if (entry.bee) updateBee(entry, activeElapsed.current); else if (entry.butterfly) updateButterfly(entry, activeElapsed.current); else if (entry.catbeetle) updateCatbeetle(entry, activeElapsed.current); }
             setBoundTheme(latest.current.theme);
-            if (!staticChaos) { app.render(); if (chaos) canvas.style.visibility = 'visible'; }
+            if (!staticChaos) { app.render(); canvas.style.visibility = 'visible'; }
             else if (creaturesRef.current?.isSettled()) { app.render(); canvas.style.visibility = 'visible'; }
         };
         const dirty = () => {

@@ -50,7 +50,7 @@ function diagnosticsFor(page) {
   const diagnostics = {console: [], page: [], request: [], response: [], catalogRequests: []};
   page.on("console", message => { if (message.type() === "error") diagnostics.console.push(message.text()); });
   page.on("pageerror", error => diagnostics.page.push(error.message));
-  page.on("requestfailed", request => diagnostics.request.push(`${request.method()} ${request.url()}`));
+  page.on("requestfailed", request => diagnostics.request.push(request));
   page.on("response", response => {
     if (response.status() >= 400) diagnostics.response.push(`${response.request().method()} ${response.status()} ${response.url()}`);
   });
@@ -71,10 +71,15 @@ async function prepare(page) {
   return diagnostics;
 }
 
-function assertDiagnostics(diagnostics, expectedCatalogRequests = 1) {
+function assertDiagnostics(diagnostics, expectedCatalogRequests = 1, expectedFailedRequest) {
   assert.deepEqual(diagnostics.console, [], "ambient interaction logs no browser console errors");
   assert.deepEqual(diagnostics.page, [], "ambient interaction raises no page errors");
-  assert.deepEqual(diagnostics.request, [], "ambient interaction has no failed requests");
+  const failedRequests = diagnostics.request.filter(request => request !== expectedFailedRequest);
+  assert.deepEqual(failedRequests.map(request => `${request.method()} ${request.url()}`), [], "ambient interaction has no unexpected failed requests");
+  if (expectedFailedRequest) {
+    assert.equal(expectedFailedRequest.failure()?.errorText, "net::ERR_ABORTED", "only the exact controlled request is aborted by the theme handoff");
+    assert.equal(diagnostics.request.filter(request => request === expectedFailedRequest).length, 1, "the controlled request reports one exact aborted failure");
+  }
   assert.deepEqual(diagnostics.response, [], "ambient interaction has no HTTP errors");
   assert.deepEqual(diagnostics.catalogRequests, Array.from({length: expectedCatalogRequests}, () => `GET ${new URL("/task-catalog.v1.json", baseUrl).href}`), "the isolated catalogue is requested once per real navigation");
 }
@@ -299,6 +304,84 @@ test("persisted Dark cold start defers all Light ambient atlases until one real 
   } finally {
     await context.close();
     await browser.close();
+  }
+});
+
+test("static Chaos pending idle sheet never suppresses a real Light or Dark handoff", {timeout: 60_000}, async () => {
+  // The left Juggernaut sheet keeps the pending Khorne canvas hidden through
+  // chooser open, unlike the right Scorpion sheet which is suppressed early.
+  const heldIdlePath = "/cattasks/ambient/khorne/juggernaut/idle.png";
+  for (const nextTheme of ["Light", "Dark"]) {
+    const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+    const context = await browser.newContext({viewport: {width: 1920, height: 900}, reducedMotion: "no-preference"});
+    const page = await context.newPage();
+    let heldRoute;
+    let signalHeld;
+    let releaseHeld;
+    let settleHeld;
+    const held = new Promise(resolve => { signalHeld = resolve; });
+    const released = new Promise(resolve => { releaseHeld = resolve; });
+    const settled = new Promise(resolve => { settleHeld = resolve; });
+    try {
+      await page.route(`**${heldIdlePath}`, async route => {
+        heldRoute = route;
+        signalHeld();
+        try {
+          await released;
+          await route.continue();
+        } catch (error) {
+          const request = route.request();
+          assert.equal(request.method(), "GET", "only the controlled Khorne idle GET may be cancelled");
+          assert.equal(new URL(request.url()).pathname, heldIdlePath, "only the exact controlled Khorne idle route may be cancelled");
+          assert.equal(request.failure()?.errorText, "net::ERR_ABORTED", `the controlled Khorne idle request may only be cancelled by the theme handoff: ${error.message}`);
+        } finally {
+          settleHeld();
+        }
+      });
+      await page.addInitScript(() => {
+        window.localStorage.setItem("cattasks-theme", "khorne");
+      });
+      await installAmbientFramebufferProbe(page);
+      const diagnostics = await prepare(page);
+      await Promise.race([
+        held,
+        page.waitForTimeout(10_000).then(() => assert.fail("1920px Khorne requests the exact idle sheet before the handoff")),
+      ]);
+      await expectAmbientTheme(page, "khorne");
+      await page.waitForFunction(() => {
+        const canvas = document.querySelector("[data-cattasks-ambient] canvas");
+        return Boolean(canvas && getComputedStyle(canvas).visibility === "hidden");
+      }, undefined, {timeout: 10_000});
+      assert.ok(heldRoute, "the test holds exactly the requested Khorne idle response");
+
+      await chooseTheme(page, nextTheme);
+      await expectAmbient(page, nextTheme.toLowerCase(), "running");
+      await page.waitForFunction(() => {
+        const canvas = document.querySelector("[data-cattasks-ambient] canvas");
+        return Boolean(canvas && getComputedStyle(canvas).visibility === "visible");
+      }, undefined, {timeout: 10_000});
+      assert.ok(await renderedAmbientFrame(page), `1920px ${nextTheme} paints after the new bound theme becomes visible`);
+
+      releaseHeld();
+      await Promise.race([
+        settled,
+        page.waitForTimeout(10_000).then(() => assert.fail("the held Khorne request settles during controlled cleanup")),
+      ]);
+      await page.evaluate(async () => {
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+      });
+      await expectAmbient(page, nextTheme.toLowerCase(), "running");
+      assert.equal(await page.locator("[data-cattasks-ambient] canvas").evaluate(canvas => getComputedStyle(canvas).visibility), "visible", `released Khorne work cannot re-hide the active ${nextTheme} canvas`);
+      assert.ok(await renderedAmbientFrame(page), `released Khorne work cannot suppress later ${nextTheme} rendering`);
+      assertDiagnostics(diagnostics, 1, heldRoute.request());
+    } finally {
+      releaseHeld?.();
+      if (heldRoute) await settled;
+      await page.unroute(`**${heldIdlePath}`);
+      await context.close();
+      await browser.close();
+    }
   }
 });
 
@@ -534,7 +617,7 @@ async function installAmbientFramebufferProbe(page, captureAfterFrame = false, i
           body.right = Math.max(body.right, x + 1); body.bottom = Math.max(body.bottom, y + 1);
           body.pixels++; body.signature = (body.signature * 31 + alpha * 257 + pixels[offset]) | 0;
         }
-        return bodies.map(body => body && ({x: body.left, y: height - body.bottom, width: body.right - body.left, height: body.bottom - body.top, minX: body.left, minY: height - body.bottom, maxX: body.right, maxY: height - body.top, pixels: body.pixels, signature: body.signature}));
+        return bodies.map(body => body && ({x: body.left, y: body.top, width: body.right - body.left, height: body.bottom - body.top, minX: body.left, minY: body.top, maxX: body.right, maxY: body.bottom, pixels: body.pixels, signature: body.signature}));
       };
       const nurgleGreen = () => components((r, g, b, a) => {
         if (a <= 42) return false;
@@ -555,7 +638,12 @@ async function installAmbientFramebufferProbe(page, captureAfterFrame = false, i
         };
         window.__cattasksAmbientFramebuffer = frame;
         const history = window.__cattasksNurglePaintHistory || (window.__cattasksNurglePaintHistory = []);
-        history.push({...frame, observedAt: performance.now()});
+        const observed = {...frame, observedAt: performance.now()};
+        history.push(observed);
+        if (window.__cattasksNurgleObservationStartedAt !== undefined && !window.__cattasksNurgleObservationInitial && observed.observedAt >= window.__cattasksNurgleObservationStartedAt) window.__cattasksNurgleObservationInitial = observed;
+        // Retain bounded newest history, with the separately retained first
+        // fresh observation proving that a fast compositor also painted near
+        // the beginning of the moving interval.
         if (history.length > 40) history.splice(0, history.length - 40);
         return true;
       }
@@ -759,15 +847,33 @@ async function renderedAmbientFrame(page, delay = 120) {
   assert.fail("a real ambient WebGL frame is available for visual inspection");
 }
 
-async function nurglePaintSamples(page, minimumDurationMs, minimumSamples) {
+async function nurglePaintSamples(page, minimumDurationMs, minimumSamples, requireFreshCoverage = false) {
   const started = Date.now();
+  const observedFrom = requireFreshCoverage ? await page.evaluate(() => {
+    const observedFrom = performance.now();
+    window.__cattasksNurgleObservationStartedAt = observedFrom;
+    window.__cattasksNurgleObservationInitial = null;
+    return observedFrom;
+  }) : null;
   await page.waitForTimeout(minimumDurationMs);
-  const samples = await page.evaluate(() => {
+  const {samples, observedUntil} = await page.evaluate(observedFrom => {
     const canvas = document.querySelector("[data-cattasks-ambient] canvas");
-    return (window.__cattasksNurglePaintHistory || []).filter(sample => canvas && sample.bufferWidth === canvas.width && sample.bufferHeight === canvas.height);
-  });
+    const history = window.__cattasksNurglePaintHistory || [];
+    const initial = window.__cattasksNurgleObservationInitial;
+    const matching = history.filter(sample => canvas && sample.bufferWidth === canvas.width && sample.bufferHeight === canvas.height && (observedFrom === null || sample.observedAt >= observedFrom));
+    if (observedFrom !== null && initial && initial.bufferWidth === canvas?.width && initial.bufferHeight === canvas?.height && !matching.some(sample => sample.observedAt === initial.observedAt)) matching.unshift(initial);
+    return {
+      samples: matching,
+      observedUntil: performance.now(),
+    };
+  }, observedFrom);
   assert.ok(samples.length >= minimumSamples, `synchronous WebGL draw probes observe the painted Nurgle scene at least ${minimumSamples} time(s)`);
   assert.ok(Date.now() - started >= minimumDurationMs, `Nurgle paint observation reaches its ${minimumDurationMs}ms real-time window`);
+  if (requireFreshCoverage) {
+    const tolerance = 650;
+    assert.ok(samples[0].observedAt <= observedFrom + tolerance, "1799px Nurgle starts public paint observation near the opening of the moving interval");
+    assert.ok(samples.at(-1).observedAt >= observedUntil - tolerance, "1799px Nurgle continues public paint through the end of the moving interval");
+  }
   return samples;
 }
 
@@ -2290,7 +2396,7 @@ test("Nurgle Motion loads the approved Mokhovik and Puzan v2 sheets across real 
     }
     assert.deepEqual(assets, nurgleV2Assets, "1799px Nurgle receives exactly the two approved currently displayed idle sheets");
     assert.ok([...observed.requests].every(path => !/\/(?:action|turn|walk|run)\.png$/i.test(path)), "1799px Nurgle never loads an action sheet that is not selected for the painted idle pair");
-    const movingFrames = await nurglePaintSamples(page, 2_900, 3);
+    const movingFrames = await nurglePaintSamples(page, 2_900, 3, true);
     const movingTracks = nurgleBodyTracks(movingFrames);
     assert.equal(movingTracks.length, 2, "1799px Nurgle paints exactly its two approved bodies");
     assert.ok(new Set(movingTracks[0].map(body => body.signature)).size > 1, "1799px Nurgle changes only the left painted idle signature");
@@ -2305,6 +2411,7 @@ test("Nurgle Motion loads the approved Mokhovik and Puzan v2 sheets across real 
     const staticTracks = nurgleBodyTracks(staticFrames);
     assert.equal(staticTracks.length, 2, "1920px Nurgle paints the approved pair in the same left-to-right order");
     assert.ok(staticTracks.every(track => horizontalTravel(track) <= 1), "1920px Nurgle keeps both wide-scene bodies static");
+    assert.ok(staticTracks.every(track => new Set(track.map(body => body.signature)).size === 1), "1920px Nurgle keeps both wide-scene painted signatures stable");
     assertSpriteClearance(staticTracks.flat(), await protectedButterflyGeometry(page), "1920px Nurgle");
     assert.ok(Date.now() < taskDeadline, "1920px Nurgle Task completes its route verification before the absolute deadline");
     await page.getByRole("button", {name: "All tasks", exact: true}).click();
