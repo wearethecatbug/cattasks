@@ -38,7 +38,7 @@ function getTravelDuration(from: number, to: number, trackWidth: number): number
 }
 
 export default function PetStrip() {
-    const {theme} = useCatTasksTheme();
+    const {theme, motionEnabled} = useCatTasksTheme();
     const usesTyranid = isWarhammerTheme(theme);
     const [isReady, setIsReady] = useState(false);
     const [dogPosition, setDogPosition] = useState(INITIAL_DOG_POSITION);
@@ -56,6 +56,10 @@ export default function PetStrip() {
     const [tyranidTravel, setTyranidTravel] = useState<TyranidTravel>(null);
     const [dogStatus, setDogStatus] = useState('Pet is waiting for food');
     const [tyranidStatus, setTyranidStatus] = useState('Pet is waiting for food');
+    const [isStripVisible, setIsStripVisible] = useState(false);
+    const [isDocumentVisible, setIsDocumentVisible] = useState(true);
+    const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
+    const stripRef = useRef<HTMLElement | null>(null);
     const trackRef = useRef<HTMLSpanElement | null>(null);
     const dogRef = useRef<HTMLSpanElement | null>(null);
     const dogPositionRef = useRef(INITIAL_DOG_POSITION);
@@ -71,6 +75,7 @@ export default function PetStrip() {
     const usesTyranidRef = useRef(usesTyranid);
     const activeMealUsesTyranidRef = useRef<boolean | null>(null);
     const reducedMotionRef = useRef(false);
+    const stripIntersectionRef = useRef(false);
     useLayoutEffect(() => { usesTyranidRef.current = usesTyranid; }, [usesTyranid]);
 
     const setProjectionState = (usesTyranidProjection: boolean, state: PetState) => {
@@ -274,11 +279,33 @@ export default function PetStrip() {
         const mediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
         const sync = () => {
             reducedMotionRef.current = mediaQuery.matches;
+            setPrefersReducedMotion(mediaQuery.matches);
             if (mediaQuery.matches) setAcidEffects((current) => current.map((acid) => ({...acid, phase: 5})));
         };
         sync();
         mediaQuery.addEventListener('change', sync);
         return () => mediaQuery.removeEventListener('change', sync);
+    }, []);
+
+    useEffect(() => {
+        const sync = () => {
+            setIsDocumentVisible(!document.hidden);
+        };
+        sync();
+        document.addEventListener('visibilitychange', sync);
+        return () => document.removeEventListener('visibilitychange', sync);
+    }, []);
+
+    useEffect(() => {
+        const strip = stripRef.current;
+        if (!strip) return;
+        const observer = new IntersectionObserver((entries) => {
+            const entry = entries[entries.length - 1];
+            stripIntersectionRef.current = entry?.isIntersecting ?? false;
+            setIsStripVisible(stripIntersectionRef.current);
+        });
+        observer.observe(strip);
+        return () => observer.disconnect();
     }, []);
 
     const handleFeedClick = (event: MouseEvent<HTMLButtonElement>) => {
@@ -301,9 +328,10 @@ export default function PetStrip() {
     const visibleFoods = foods.filter((food) => activeTargetRef.current?.id !== food.id || activeMealIsVisible);
     const visibleState = usesTyranid ? tyranidState : dogState;
     const visibleStatus = usesTyranid ? tyranidStatus : dogStatus;
+    const rendersTyranid = usesTyranid && motionEnabled && isStripVisible && isDocumentVisible && !prefersReducedMotion;
 
     return (
-        <section aria-label="Pet feeding strip" className={styles.petStrip} data-pet-state={visibleState}>
+        <section aria-label="Pet feeding strip" className={styles.petStrip} data-pet-state={visibleState} ref={stripRef}>
             <span aria-hidden="true" className={styles.track} ref={trackRef}>
                 <span className={styles.grassOne}/>
                 <span className={styles.grassTwo}/>
@@ -320,7 +348,7 @@ export default function PetStrip() {
                     </span>
                 ))}
             </span>
-            {usesTyranid && <TyranidPixiCanvas trackRef={trackRef} position={tyranidPosition} biteTarget={tyranidBiteTarget} direction={tyranidDirection} state={tyranidState as TyranidAnimation} stateStartedAt={tyranidStateStartedAt} travel={tyranidTravel}/>}
+            {rendersTyranid && <TyranidPixiCanvas eligibilityRef={stripIntersectionRef} trackRef={trackRef} position={tyranidPosition} biteTarget={tyranidBiteTarget} direction={tyranidDirection} state={tyranidState as TyranidAnimation} stateStartedAt={tyranidStateStartedAt} travel={tyranidTravel}/>}
             <button aria-label="Feed pet" className={styles.feedButton} disabled={!isReady} onClick={handleFeedClick} type="button">Feed pet</button>
             <span className={styles.status} role="status">{visibleStatus}</span>
         </section>

@@ -577,36 +577,45 @@ test("CatTasks keeps viewport foliage separate from responsive local pet-strip g
 
 test("CatTasks keeps the 1151px workspace editor and rendered Output above the pet strip", {timeout: 30_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
-  const context = await browser.newContext({viewport: {width: 1151, height: 700}});
-  const page = await context.newPage();
   try {
-    const diagnostics = await prepare(context, page);
-    const strip = page.getByLabel(stripName, {exact: true});
-    const editor = page.getByLabel("User JavaScript code");
-    const output = page.locator("section[aria-labelledby='taskOutputHeading']");
-    await Promise.all([
-      strip.waitFor({state: "visible", timeout: 10_000}),
-      editor.waitFor({state: "visible", timeout: 10_000}),
-      output.waitFor({state: "visible", timeout: 10_000}),
-    ]);
-    const geometry = await page.evaluate(() => {
-      const pick = selector => document.querySelector(selector);
-      const strip = pick("[aria-label='Pet feeding strip']");
-      const workspace = [...document.querySelectorAll("[class*='taskContentPanelContainer']")]
-        .find(node => getComputedStyle(node).display !== "none");
-      const editor = pick("[class*='codeEditorFrame']");
-      const output = pick("section[aria-labelledby='taskOutputHeading']");
-      if (!strip || !workspace || !editor || !output) throw new Error("workspace geometry anchors unavailable");
-      const rect = node => { const box = node.getBoundingClientRect(); return {top: box.top, bottom: box.bottom, height: box.height}; };
-      return {strip: rect(strip), workspace: rect(workspace), editor: rect(editor), output: rect(output)};
-    });
-    assert.ok(geometry.editor.height >= 240, `the rendered Monaco editor keeps its 240px minimum: ${JSON.stringify(geometry)}`);
-    assert.ok(geometry.output.height >= 212, `the rendered Output keeps its 212px minimum: ${JSON.stringify(geometry)}`);
-    assert.ok(geometry.workspace.bottom <= geometry.strip.top, `the visible workspace ends before the PetStrip rather than being covered by it: ${JSON.stringify(geometry)}`);
-    assert.ok(geometry.output.bottom <= geometry.strip.top, `the rendered Output ends before the PetStrip rather than being covered by it: ${JSON.stringify(geometry)}`);
-    assertCleanDiagnostics(diagnostics);
+    for (const {height, minimumEditorHeight, expectedEditorHeight} of [
+      {height: 700, minimumEditorHeight: 160, expectedEditorHeight: 160},
+      {height: 900, minimumEditorHeight: 240, expectedEditorHeight: 280},
+    ]) {
+      const context = await browser.newContext({viewport: {width: 1151, height}});
+      const page = await context.newPage();
+      try {
+        const diagnostics = await prepare(context, page);
+        const strip = page.getByLabel(stripName, {exact: true});
+        const editor = page.getByLabel("User JavaScript code");
+        const output = page.locator("section[aria-labelledby='taskOutputHeading']");
+        await Promise.all([
+          strip.waitFor({state: "visible", timeout: 10_000}),
+          editor.waitFor({state: "visible", timeout: 10_000}),
+          output.waitFor({state: "visible", timeout: 10_000}),
+        ]);
+        const geometry = await page.evaluate(() => {
+          const pick = selector => document.querySelector(selector);
+          const strip = pick("[aria-label='Pet feeding strip']");
+          const workspace = [...document.querySelectorAll("[class*='taskContentPanelContainer']")]
+            .find(node => getComputedStyle(node).display !== "none");
+          const editor = pick("[class*='codeEditorFrame']");
+          const output = pick("section[aria-labelledby='taskOutputHeading']");
+          if (!strip || !workspace || !editor || !output) throw new Error("workspace geometry anchors unavailable");
+          const rect = node => { const box = node.getBoundingClientRect(); return {top: box.top, bottom: box.bottom, height: box.height}; };
+          return {strip: rect(strip), workspace: rect(workspace), editor: rect(editor), output: rect(output)};
+        });
+        assert.ok(geometry.editor.height >= minimumEditorHeight, `the ${height}px rendered Monaco editor keeps its ${minimumEditorHeight}px minimum: ${JSON.stringify(geometry)}`);
+        assert.equal(geometry.editor.height, expectedEditorHeight, `the ${height}px rendered Monaco editor has the approved responsive height: ${JSON.stringify(geometry)}`);
+        assert.ok(geometry.output.height >= 212, `the ${height}px rendered Output keeps its 212px minimum: ${JSON.stringify(geometry)}`);
+        assert.ok(geometry.workspace.bottom <= geometry.strip.top, `the ${height}px visible workspace ends before the PetStrip rather than being covered by it: ${JSON.stringify(geometry)}`);
+        assert.ok(geometry.output.bottom <= geometry.strip.top, `the ${height}px rendered Output ends before the PetStrip rather than being covered by it: ${JSON.stringify(geometry)}`);
+        assertCleanDiagnostics(diagnostics);
+      } finally {
+        await context.close();
+      }
+    }
   } finally {
-    await context.close();
     await browser.close();
   }
 });
@@ -741,9 +750,14 @@ test("CatTasks Chaos Tyranid frames preserve local PetStrip behavior across them
     await settle();
   }
 
-  async function inspectFrame() {
+  async function inspectFrame(expectTyranid = false) {
     const strip = page.getByLabel(stripName, {exact: true});
     await strip.scrollIntoViewIfNeeded();
+    if (expectTyranid) {
+      const canvas = strip.locator('[data-pet-renderer="tyranid"] canvas');
+      await canvas.waitFor({state: "attached", timeout: 10_000});
+      await canvas.waitFor({state: "visible", timeout: 10_000});
+    }
     const feed = strip.getByRole("button", {name: "Feed pet", exact: true});
     await feed.focus();
     const details = await strip.evaluate(node => {
@@ -807,7 +821,7 @@ test("CatTasks Chaos Tyranid frames preserve local PetStrip behavior across them
         await selectTheme(theme);
         for (const view of ["task", "all"]) {
           await selectView(view);
-          const details = await inspectFrame();
+          const details = await inspectFrame(chaosThemes.includes(theme));
           if (chaosThemes.includes(theme)) assertChaosFrame(details, theme);
           else assertCapybaraBaseline(details, theme, width <= 600 ? 3 : 6);
         }
@@ -818,7 +832,7 @@ test("CatTasks Chaos Tyranid frames preserve local PetStrip behavior across them
       await selectTheme(theme);
       for (const view of ["task", "all"]) {
         await selectView(view);
-        assertChaosFrame(await inspectFrame(), theme);
+        assertChaosFrame(await inspectFrame(true), theme);
       }
     }
 
