@@ -168,6 +168,7 @@ test("CatTasks keeps one saved solution per task, restores only after confirmati
     await page.getByLabel(/Task:/).click();
     await replaceDraft(page, firstSaved, replacementSaved);
     await openSavedSolution(page);
+    page.once("dialog", dialog => dialog.accept());
     await save.click();
     await savedCodeVisible(page, replacementSaved);
     assert.equal(await page.locator("pre").filter({hasText: firstSaved}).count(), 0, "a later Save replaces this task's sole earlier snapshot");
@@ -321,6 +322,7 @@ test("CatTasks toolbar Save announces its outcome without duplicating saved-solu
     await page.getByLabel(/Task:/).click();
     await replaceDraft(page, firstDraft, panelVisibleDraft);
     await openSavedSolution(page);
+    page.once("dialog", dialog => dialog.accept());
     await toolbarSave.click();
     await savedCodeVisible(page, panelVisibleDraft);
     const visiblePanelSuccess = await assertSavedStatus(page);
@@ -341,6 +343,7 @@ test("CatTasks toolbar Save announces its outcome without duplicating saved-solu
     const rejectedDraft = "function echo(value) { return `rejected:${value}`; }";
     await page.getByLabel(/Task:/).click();
     await replaceDraft(page, panelVisibleDraft, rejectedDraft);
+    page.once("dialog", dialog => dialog.accept());
     await toolbarSave.click();
     const saveError = page.getByRole("alert").filter({hasText: /^This solution could not be saved\.$/});
     await saveError.waitFor();
@@ -389,6 +392,7 @@ test("CatTasks reports saved-solution storage errors and keeps the previous snap
     await page.evaluate(() => { window.__savedSolutionFailWrite = true; });
     const attempted = "function echo(value) { return `not-stored:${value}`; }";
     await replaceDraft(page, baseline, attempted);
+    page.once("dialog", dialog => dialog.accept());
     await save.click();
     const writeError = page.getByRole("alert").filter({hasText: /^This solution could not be saved\.$/});
     await writeError.waitFor();
@@ -402,6 +406,81 @@ test("CatTasks reports saved-solution storage errors and keeps the previous snap
     await openSavedSolution(page);
     await page.locator("[role='alert'], [role='status']").filter({hasText: /storage|read|unavailable|error/i}).waitFor();
     assert.deepEqual(diagnostics, {console: [], page: [], requests: [], responses: []}, "controlled storage failures are visible without browser diagnostics");
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("CatTasks confirms distinct manual saved-copy replacements from My solution and the toolbar", {timeout: 30_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 834, height: 900}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  try {
+    const diagnostics = await prepare(page);
+    const toolbarSave = page.getByRole("button", {name: "Save", exact: true});
+    const original = "function echo(value) { return `original:${value}`; }";
+    const panelAttempt = "function echo(value) { return `panel-cancel:${value}`; }";
+    const toolbarCancel = "function echo(value) { return `toolbar-cancel:${value}`; }";
+    const panelAccept = "function echo(value) { return `panel-accept:${value}`; }";
+
+    await page.getByLabel(/Task:/).click();
+    await replaceDraft(page, catalog.tasks[0].starterCode, original);
+    await openSavedSolution(page);
+    const panelSave = page.getByRole("button", {name: "Save current code", exact: true});
+    await panelSave.click();
+    await savedCodeVisible(page, original);
+    await assertSavedStatus(page);
+
+    await page.getByLabel(/Task:/).click();
+    await replaceDraft(page, original, panelAttempt);
+    let panelCancelDialog;
+    page.once("dialog", async dialog => {
+      panelCancelDialog = {type: dialog.type(), message: dialog.message()};
+      await dialog.dismiss();
+    });
+    await openSavedSolution(page);
+    await panelSave.click();
+    assert.equal(panelCancelDialog?.type, "confirm", "My solution requires an explicit confirmation before replacing a distinct saved copy");
+    assert.ok(panelCancelDialog?.message, "the My solution replacement confirmation exposes user-facing text");
+    await savedCodeVisible(page, original);
+    await page.getByLabel(/Task:/).click();
+    await editorHas(page, panelAttempt);
+
+    let toolbarAcceptDialog;
+    page.once("dialog", async dialog => {
+      toolbarAcceptDialog = {type: dialog.type(), message: dialog.message()};
+      await dialog.accept();
+    });
+    await toolbarSave.click();
+    assert.equal(toolbarAcceptDialog?.type, "confirm", "toolbar Save requires an explicit confirmation before replacing a distinct saved copy");
+    assert.ok(toolbarAcceptDialog?.message, "the toolbar replacement confirmation exposes user-facing text");
+    await openSavedSolution(page);
+    await savedCodeVisible(page, panelAttempt);
+
+    await page.getByLabel(/Task:/).click();
+    await replaceDraft(page, panelAttempt, toolbarCancel);
+    page.once("dialog", dialog => dialog.dismiss());
+    await toolbarSave.click();
+    await openSavedSolution(page);
+    await savedCodeVisible(page, panelAttempt);
+    await page.getByLabel(/Task:/).click();
+    await editorHas(page, toolbarCancel);
+
+    await replaceDraft(page, toolbarCancel, panelAccept);
+    let panelAcceptDialog;
+    page.once("dialog", async dialog => {
+      panelAcceptDialog = {type: dialog.type(), message: dialog.message()};
+      await dialog.accept();
+    });
+    await openSavedSolution(page);
+    await panelSave.click();
+    assert.equal(panelAcceptDialog?.type, "confirm", "My solution confirms its own accepted replacement as well as cancellation");
+    assert.ok(panelAcceptDialog?.message, "the accepted My solution replacement remains an explicit user decision");
+    await savedCodeVisible(page, panelAccept);
+    await page.getByLabel(/Task:/).click();
+    await editorHas(page, panelAccept);
+    assert.deepEqual(diagnostics, {console: [], page: [], requests: [], responses: []}, "manual replacement decisions use only the inert local fixture");
   } finally {
     await context.close();
     await browser.close();

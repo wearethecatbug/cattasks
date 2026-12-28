@@ -8,6 +8,7 @@ export type MainBtnShowSolutionProps = {
     readonly isActive: boolean;      // true, когда показано решение
     readonly isDisabled: boolean;    // true, когда задача не выбрана
     readonly onClick: () => void;
+    readonly controlsId: string;
 };
 
 export default function MainBtnShowSolution({
@@ -15,6 +16,7 @@ export default function MainBtnShowSolution({
                                                 isActive,
                                                 isDisabled,
                                                 onClick,
+                                                controlsId,
                                             }: MainBtnShowSolutionProps) {
     const getBtnClassName = combineClassNames(
         styles.btnSolution,
@@ -30,6 +32,8 @@ export default function MainBtnShowSolution({
             onClick={onClick}
             disabled={isDisabled}
             aria-pressed={isActive}
+            aria-expanded={isActive}
+            aria-controls={controlsId}
             aria-label="Reveal solution"
         >
             <span>Reveal solution</span>

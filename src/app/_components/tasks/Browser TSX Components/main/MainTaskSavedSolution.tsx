@@ -65,6 +65,14 @@ export function SavedSolutionProvider({children}: ProviderProps) {
     const saveCurrentCode = (source: SavedSolutionActionSource) => {
         if (!taskId) return;
         try {
+            const currentSavedCode = window.localStorage.getItem(storageKey(taskId));
+            if (currentSavedCode !== null && currentSavedCode !== draft && !window.confirm('Replace the saved copy for this task?')) {
+                setSavedCode(currentSavedCode);
+                setStorageError(null);
+                setSaveStatusVersion(null);
+                setOutcomeSource(source);
+                return;
+            }
             window.localStorage.setItem(storageKey(taskId), draft);
             setSavedCode(draft);
             setStorageError(null);
@@ -145,6 +153,7 @@ export default function MainTaskSavedSolution() {
     return (
         <section className={styles.panel} aria-labelledby="savedSolutionHeading">
             <h2 id="savedSolutionHeading">Saved solution</h2>
+            <p className={styles.explanation}>The draft updates as you type. Save keeps a separate copy for this task. Restore to editor uses that copy. Toolbar Restore uses the starter code.</p>
             {savedCode === null ? (
                 <p className={styles.empty}>Save your current code to keep a copy for this task.</p>
             ) : (

@@ -24,6 +24,7 @@ type PendingAction = {
     readonly taskId: string;
     readonly mode: IsolatedTaskRequest["mode"];
 };
+type PendingFocusRestore = {button: HTMLButtonElement; taskId: string};
 
 export default function MainCodeEditor({className}: MainCodeEditorProps) {
     const {theme} = useCatTasksTheme();
@@ -42,6 +43,7 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
     const modelChangeSubscription = useRef<IDisposable | null>(null);
     const cursorPositionSubscription = useRef<IDisposable | null>(null);
     const runActionSubscription = useRef<IDisposable | null>(null);
+    const pendingFocusRestore = useRef<PendingFocusRestore | null>(null);
     const mounted = useRef(true);
     const argumentsInput = useRef<HTMLInputElement>(null);
     const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
@@ -54,6 +56,7 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
     const abortActiveRun = useCallback(() => {
         activeAbortController.current?.abort();
         activeAbortController.current = null;
+        pendingFocusRestore.current = null;
         if (mounted.current) setPendingAction(null);
     }, []);
 
@@ -82,12 +85,26 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
         setArgumentsError(null);
     }, [defaultArgumentsText, selectedTask?.id]);
 
-    const execute = useCallback(async (request: IsolatedTaskRequest): Promise<void> => {
+    useEffect(() => {
+        const focusRestore = pendingFocusRestore.current;
+        if (!focusRestore || pendingAction) return;
+
+        // Restore only after the latest run settles, without stealing a deliberate focus change.
+        pendingFocusRestore.current = null;
+        const {button, taskId} = focusRestore;
+        if (selectedTask?.id !== taskId || !button.isConnected || button.disabled || document.activeElement !== document.body) return;
+        button.focus();
+    }, [pendingAction, selectedTask?.id]);
+
+    const execute = useCallback(async (request: IsolatedTaskRequest, focusOrigin?: HTMLButtonElement): Promise<void> => {
         const token = beginSelectedRun(request.mode);
         if (!token) return;
         abortActiveRun();
         const controller = new AbortController();
         activeAbortController.current = controller;
+        if (focusOrigin && document.activeElement === focusOrigin) {
+            pendingFocusRestore.current = {button: focusOrigin, taskId: token.taskId};
+        }
         setOutputLaunchId(request.requestId);
         setPendingAction({taskId: token.taskId, mode: request.mode});
         try {
@@ -106,7 +123,7 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
         const safeEditorValue = editorValue ?? '';
         if (setSelectedDraft(safeEditorValue, selectedTask?.id)) abortActiveRun();
     };
-    const runWithArguments = useCallback(async (): Promise<boolean> => {
+    const runWithArguments = useCallback(async (focusOrigin?: HTMLButtonElement): Promise<boolean> => {
         if (!selectedTask || !selectedWorkspace) return false;
         const parsed = parseTaskRunArguments(argumentsText);
         if (!parsed.ok) {
@@ -115,7 +132,7 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
             return false;
         }
         setArgumentsError(null);
-        await execute({requestId: crypto.randomUUID(), mode: 'run', code: selectedWorkspace.draft, entryPoint: selectedTask.entryPoint, args: parsed.args, tests: selectedTask.tests});
+        await execute({requestId: crypto.randomUUID(), mode: 'run', code: selectedWorkspace.draft, entryPoint: selectedTask.entryPoint, args: parsed.args, tests: selectedTask.tests}, focusOrigin);
         return true;
     }, [argumentsText, execute, selectedTask, selectedWorkspace]);
     const draftStatus = selectedDraftStorage.kind === 'saved'
@@ -190,7 +207,6 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
                         <div className={styles.editorContext} role="group" aria-label="Editor context">
                             <span>solution.js</span>
                             <span>JavaScript</span>
-                            {cursorPosition ? <span className={styles.contextCursor}>Ln {cursorPosition.lineNumber}, Col {cursorPosition.column}</span> : null}
                         </div>
                     </div>
                     <SavedSolutionToolbar/>
@@ -224,6 +240,7 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
                         {draftStatus}
                     </p>
                     {cursorPosition ? <p className={styles.cursorStatus}>Ln {cursorPosition.lineNumber}, Col {cursorPosition.column}</p> : null}
+                    <span className={styles.runShortcut}>Ctrl/Cmd + Enter to run</span>
                 </div>
                 <div className={styles.runBar}>
                     <div className={styles.argumentsField}>
@@ -236,9 +253,8 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
                         <MainBtnTest execute={execute} isDisabled={!selectedTask} isPending={pendingAction?.mode === "test" && pendingAction.taskId === selectedTask?.id} material={actionMaterial}/>
                     </div>
                 </div>
-                <span className={styles.runShortcut}>Ctrl/Cmd + Enter to run</span>
             </section>
-            <TaskOutput taskId={selectedTask?.id} record={selectedWorkspace?.result} isRunning={Boolean(pendingAction && selectedTask && pendingAction.taskId === selectedTask.id)} launchId={outputLaunchId}/>
+            <TaskOutput taskId={selectedTask?.id} selectedTestCount={selectedTask?.tests.length} record={selectedWorkspace?.result} isRunning={Boolean(pendingAction && selectedTask && pendingAction.taskId === selectedTask.id)} launchId={outputLaunchId}/>
         </div>
     );
 }
