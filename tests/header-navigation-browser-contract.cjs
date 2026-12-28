@@ -104,6 +104,19 @@ test("v146 compact and 622 to 623 headers preserve full title semantics and reac
   } finally { await context.close(); await browser.close(); }
 });
 
+test("v146 uses the CatTasks browser title on the workspace and catalogue routes", {timeout: 60_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true}); const context = await browser.newContext({viewport: {width: 834, height: 844}}); const page = await context.newPage();
+  try {
+    const diagnostics = await prepare(page);
+    await title(page, "Tortoise race").waitFor();
+    assert.equal(await page.title(), "CatTasks", "the live workspace identifies the CatTasks application");
+    await page.getByRole("button", {name: "All tasks", exact: true}).click();
+    await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor();
+    assert.equal(await page.title(), "CatTasks", "the catalogue keeps the CatTasks application title");
+    assertDiagnostics(diagnostics);
+  } finally { await context.close(); await browser.close(); }
+});
+
 test("v146 navigation remains inert while loading and preserves real disabled boundaries after load", {timeout: 60_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true}); const context = await browser.newContext({viewport: {width: 780, height: 900}, reducedMotion: "reduce"}); const page = await context.newPage(); let release;
   try {

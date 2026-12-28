@@ -9,9 +9,9 @@
 .actions > button:first-child::after { right: 0; width: min(47%, 138px); height: 100%; transform: translateY(-50%); background: url('/cattasks/new-task-honeycomb.png') right center / 144px 80px no-repeat; opacity: .42; mask-image: linear-gradient(to right, transparent, #000); }
 .actions > button:first-child:focus-visible { outline: 2px solid #284b31; outline-offset: 3px; }
 .form button[type='submit'], .retry { background: #24743f; color: #fff; }
-.fileInput { position: relative; display: grid; gap: 6px; padding: 7px 10px; border-color: #cbc0a8; background: #fffdf8; }
+.fileInput { position: relative; display: grid; gap: 6px; padding: 7px 10px; border-color: #68746c; background: #fffdf8; }
 .fileInput input { position: absolute; width: 1px; height: 1px; padding: 0; clip-path: inset(50%); }
-.fileInput:focus-within { outline: 2px solid #386b43; outline-offset: 2px; }
+.fileInput:focus-within { outline: 3px solid #12442c; outline-offset: 3px; }
 .fileSelection { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 8px; color: #485247; font-size: 13px; font-weight: 500; }
 .fileButton { display: inline-grid; min-height: 36px; place-items: center; padding: 0 12px; border: 1px solid #cdc2ab; border-radius: 12px; background: #f3eedf; color: var(--cattasks-ink); font-weight: 700; }
 .fileInput:hover .fileButton { background: #ebe5d2; }
@@ -20,13 +20,29 @@
 .notice { margin: 0; color: #8b2418; }
 .storageError { display: grid; gap: 8px; }
 .storageError p { margin: 0; }
-.form { display: grid; gap: 12px; padding: 16px; border: 1px solid #c5d0c8; border-radius: 16px; background: #edf3ea; }
+.form { display: grid; gap: 12px; padding: 16px; border: 1px solid #63746b; border-radius: 16px; background: #edf3ea; }
 .field { display: grid; gap: 5px; font-weight: 700; }
-.field input, .field textarea, .field select { width: 100%; box-sizing: border-box; border: 1px solid #9ba7a0; border-radius: 10px; padding: 9px 10px; background: #fff; color: var(--cattasks-control-text); font: inherit; }
+.field input, .field textarea, .field select { width: 100%; box-sizing: border-box; border: 1px solid #4d5e55; border-radius: 10px; padding: 9px 10px; background: #fff; color: var(--cattasks-control-text); font: inherit; }
+.field input:focus-visible, .field textarea:focus-visible, .field select:focus-visible { outline: 3px solid #12442c; outline-offset: 3px; }
 .field textarea { min-height: 76px; resize: vertical; }
 .error { color: #8b2418; font-weight: 400; }
 .formActions { display: flex; flex-wrap: wrap; gap: 10px; }
 @media (max-width: 420px) { .actions, .formActions { display: grid; } .actions button, .fileInput, .form button { width: 100%; } }
+
+@container (min-width: 370px) and (max-width: 599px) {
+    .actions { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); align-items: stretch; }
+    .actions > button:first-child { grid-column: 1 / -1; }
+    .fileInput { grid-column: 1; }
+    .actions > button:last-child { grid-column: 2; }
+}
+
+@container (min-width: 841px) {
+    .actions { grid-template-columns: minmax(12rem, 1.5fr) minmax(14rem, 2fr) minmax(9rem, 1fr); align-items: stretch; }
+    .actions > button:first-child { grid-column: 1; }
+    .fileInput { grid-column: 2; }
+    .actions > button:last-child { grid-column: 3; }
+
+}
 
 :global([data-cattasks-theme='dark']) .actions button,
 :global([data-cattasks-theme='dark']) .fileInput,
@@ -34,7 +50,7 @@
 :global([data-cattasks-theme='dark']) .field input,
 :global([data-cattasks-theme='dark']) .field textarea,
 :global([data-cattasks-theme='dark']) .field select {
-    border-color: #55716f;
+    border-color: #a9c1be;
     background: #10262f;
     color: #e1eae3;
 }
@@ -183,7 +199,7 @@
     flex-wrap: nowrap;
     overflow: hidden;
     padding: 0 12px;
-    border: 0;
+    border: 1px solid #d2bf8c;
     border-radius: 8px;
     background: linear-gradient(180deg, #312d23, #1f2119);
     color: #e2d4b6;
@@ -314,3 +330,70 @@
     :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial'])) .fileInput { grid-area: import; }
     :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial'])) .actions > button:last-child { grid-area: export; }
 }
+
+/* Form fields retain a painted surface in every Chaos palette.  Do not rely
+   on the catalogue artwork behind a transparent label or native file input. */
+:global([data-cattasks-theme='slaanesh']) :is(.form, .fileInput) {
+    border-color: #d9bae6;
+    background: #29172f;
+    color: #fff4fc;
+}
+
+:global([data-cattasks-theme='slaanesh']) :is(.field input, .field textarea, .field select, .fileButton) {
+    border-color: #d9bae6;
+    background: #160d1a;
+    color: #fff4fc;
+}
+
+:global([data-cattasks-theme='tzeentch']) :is(.form, .fileInput) {
+    border-color: #b9c4ef;
+    background: #15162a;
+    color: #f7f4ff;
+}
+
+:global([data-cattasks-theme='tzeentch']) :is(.field input, .field textarea, .field select, .fileButton) {
+    border-color: #b9c4ef;
+    background: #0c1021;
+    color: #f7f4ff;
+}
+
+:global([data-cattasks-theme='khorne']) .field > span:not(.error),
+:global([data-cattasks-theme='nurgle']) .field > span:not(.error),
+:global([data-cattasks-theme='slaanesh']) .field > span:not(.error),
+:global([data-cattasks-theme='tzeentch']) .field > span:not(.error),
+:global([data-cattasks-theme='khorne']) .fileInput > span:first-child,
+:global([data-cattasks-theme='nurgle']) .fileInput > span:first-child,
+:global([data-cattasks-theme='slaanesh']) .fileInput > span:first-child,
+:global([data-cattasks-theme='tzeentch']) .fileInput > span:first-child {
+    color: inherit;
+}
+
+:global(:is([data-cattasks-theme='slaanesh'], [data-cattasks-theme='tzeentch'])) .error,
+:global(:is([data-cattasks-theme='slaanesh'], [data-cattasks-theme='tzeentch'])) .notice {
+    color: #fff1ed;
+    font-weight: 700;
+}
+
+:global([data-cattasks-theme='dark']) :is(.field input, .field textarea, .field select, .fileInput):focus-visible,
+:global([data-cattasks-theme='dark']) .fileInput:focus-within {
+    outline: 3px solid #d8f0eb;
+    outline-offset: 3px;
+    box-shadow: 0 0 0 2px #07171d;
+}
+
+:global(:is([data-cattasks-theme='khorne'], [data-cattasks-theme='nurgle'], [data-cattasks-theme='slaanesh'], [data-cattasks-theme='tzeentch'])) :is(.field input, .field textarea, .field select):focus-visible,
+:global(:is([data-cattasks-theme='slaanesh'], [data-cattasks-theme='tzeentch'])) .fileInput:focus-within {
+    outline: 3px solid #fff9e8;
+    outline-offset: 3px;
+    box-shadow: 0 0 0 2px #101010;
+}
+
+:global([data-cattasks-theme='nurgle']) :is(.form, .fileInput, .field input, .field textarea, .field select, .fileButton) {
+    border-color: #a9b872;
+}
+
+:global([data-cattasks-theme='dark']) .actions > button:focus-visible { outline: 3px solid #d8f0eb; outline-offset: 3px; }
+:global([data-cattasks-theme='khorne']) .actions > button:focus-visible { outline: 3px solid #f4d48d; outline-offset: 3px; }
+:global([data-cattasks-theme='nurgle']) .actions > button:focus-visible { outline: 3px solid #d7e9a5; outline-offset: 3px; }
+:global([data-cattasks-theme='slaanesh']) .actions > button:focus-visible { outline: 3px solid #ffe0ff; outline-offset: 3px; }
+:global([data-cattasks-theme='tzeentch']) .actions > button:focus-visible { outline: 3px solid #eef0ff; outline-offset: 3px; }

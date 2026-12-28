@@ -122,15 +122,15 @@ export default function ThemeToggle({construction, onConstructionChange, motionE
                                 onClick={() => chooseTheme(option)}
                             >
                                 {isWarhammerTheme(option) ? <Image src={option === 'slaanesh' || option === 'tzeentch' ? `/cattasks/themes/${option}/icon.svg` : themeIconSrc[option]} alt="" aria-hidden="true" width={20} height={20} unoptimized/> : <span className={styles.optionMark} aria-hidden="true">{option === 'dark' ? '☾' : '☀'}</span>}
-                                {optionLabel}
+                                {optionLabel}{isSelected && <span className={styles.selectedMark} aria-hidden="true">✓</span>}
                             </button>
                         );
                     })}
                     </div>
                     {isWarhammerTheme(theme) && <div className={styles.constructionOptions} role="group" aria-label="Header construction">
-                        {(['industrial', 'gothic', 'armor'] as const).map(option => <button ref={construction === option ? constructionOptionRef : undefined} type="button" className={styles.themeOption} aria-pressed={construction === option} key={option} onClick={() => chooseConstruction(option)}>{option[0].toUpperCase() + option.slice(1)}</button>)}
+                        {(['industrial', 'gothic', 'armor'] as const).map(option => <button ref={construction === option ? constructionOptionRef : undefined} type="button" className={styles.themeOption} aria-pressed={construction === option} key={option} onClick={() => chooseConstruction(option)}>{option[0].toUpperCase() + option.slice(1)}{construction === option && <span className={styles.selectedMark} aria-hidden="true">✓</span>}</button>)}
                     </div>}
-                    <button type="button" className={styles.themeOption} aria-pressed={motionEnabled} onClick={() => onMotionEnabledChange(!motionEnabled)}>Motion</button>
+                    <button type="button" className={styles.themeOption} aria-pressed={motionEnabled} onClick={() => onMotionEnabledChange(!motionEnabled)}><span>Motion</span><span className={styles.motionState} aria-hidden="true">{motionEnabled ? 'On' : 'Off'}</span></button>
                 </div>
             )}
         </div>

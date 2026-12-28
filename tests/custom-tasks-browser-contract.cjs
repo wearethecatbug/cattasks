@@ -28,6 +28,133 @@ function customTask(id, overrides = {}) {
   };
 }
 
+function opaqueRgb(color, context) {
+  const channels = color.match(/\d+(?:\.\d+)?/g)?.map(Number);
+  assert.ok(channels && (channels.length === 3 || channels.length === 4), `${context} exposes a rendered RGB(A) color (got ${color})`);
+  const alpha = channels[3] ?? 1;
+  assert.equal(alpha, 1, `${context} must not discard an alpha channel or accept transparent paint (got ${color})`);
+  return channels.slice(0, 3);
+}
+
+function contrastRatio(foreground, background, context) {
+  const luminance = color => opaqueRgb(color, context).map(channel => channel / 255).map(channel => channel <= .03928 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4)
+    .reduce((total, channel, index) => total + channel * [.2126, .7152, .0722][index], 0);
+  const [lighter, darker] = [luminance(foreground), luminance(background)].sort((left, right) => right - left);
+  return (lighter + .05) / (darker + .05);
+}
+
+async function assertVisibleFocusOutline(control, label) {
+  const focus = await control.evaluate(button => {
+    const box = button.getBoundingClientRect(), style = getComputedStyle(button);
+    return {
+      active: button === document.activeElement,
+      focusVisible: button.matches(":focus-visible"),
+      display: style.display,
+      visibility: style.visibility,
+      opacity: Number.parseFloat(style.opacity),
+      outline: style.outlineColor,
+      outlineStyle: style.outlineStyle,
+      outlineWidth: Number.parseFloat(style.outlineWidth),
+      top: box.top,
+      bottom: box.bottom,
+      viewportHeight: innerHeight,
+    };
+  });
+  assert.equal(focus.focusVisible, true, `${label} exposes keyboard-visible focus`);
+  assert.notEqual(focus.display, "none", `${label} remains rendered while focused`);
+  assert.notEqual(focus.visibility, "hidden", `${label} remains visible while focused`);
+  assert.ok(focus.opacity > 0, `${label} remains opaque enough to be visible while focused`);
+  assert.notEqual(focus.outlineStyle, "none", `${label} exposes a non-none focus outline`);
+  assert.notEqual(focus.outlineStyle, "hidden", `${label} exposes a non-hidden focus outline`);
+  assert.ok(focus.outlineWidth > 0, `${label} exposes a positive-width focus outline`);
+  opaqueRgb(focus.outline, `${label} focus outline`);
+  return focus;
+}
+
+async function chooseTheme(page, name, construction) {
+  const trigger = page.getByRole("button", {name: /Choose theme.*current:/i});
+  await trigger.click();
+  const themes = page.getByRole("group", {name: "Themes", exact: true});
+  await themes.getByRole("button", {name, exact: true}).click();
+  if (construction) {
+    const constructions = page.getByRole("group", {name: "Header construction", exact: true});
+    if (!await constructions.isVisible()) await trigger.click();
+    await constructions.getByRole("button", {name: construction, exact: true}).click();
+  }
+  await page.keyboard.press("Escape");
+}
+
+async function customControlPaints(page) {
+  return page.getByRole("region", {name: "Custom tasks"}).evaluate(region => {
+    const visible = node => {
+      const box = node.getBoundingClientRect(), style = getComputedStyle(node);
+      return style.display !== "none" && style.visibility !== "hidden" && box.width > 0 && box.height > 0;
+    };
+    const style = node => {
+      const computed = getComputedStyle(node);
+      return {color: computed.color, background: computed.backgroundColor, border: computed.borderTopColor, outline: computed.outlineColor, outlineStyle: computed.outlineStyle, outlineWidth: computed.outlineWidth};
+    };
+    const label = text => [...region.querySelectorAll("label span:first-child")].find(node => node.textContent?.trim() === text && visible(node));
+    const input = region.querySelector("#custom-task-id");
+    const importLabel = label("Import tasks JSON");
+    const helper = [...region.querySelectorAll("label span")].find(node => node.textContent?.trim() === "No file selected" && visible(node));
+    const fileSelection = helper?.parentElement;
+    const validation = region.querySelector("[role='alert']");
+    const newTask = [...region.querySelectorAll("button")].find(node => node.textContent?.trim() === "New task");
+    const cancel = [...region.querySelectorAll("button")].find(node => node.textContent?.trim() === "Cancel");
+    if (!input || !importLabel || !helper || !fileSelection || !newTask || !cancel) throw new Error("missing live custom-task contrast sample");
+    const form = input.closest("form");
+    const importer = importLabel.closest("label");
+    if (!form || !importer) throw new Error("missing live custom-task painted surface");
+    const hasBorder = node => Number.parseFloat(getComputedStyle(node).borderTopWidth) > 0;
+    const importBoundary = hasBorder(importer) ? importer : hasBorder(fileSelection) ? fileSelection : [...importer.querySelectorAll("*")].find(node => visible(node) && hasBorder(node));
+    if (!importBoundary) throw new Error("missing live painted import boundary");
+    return {
+      input: style(input), inputLabel: style(label("Task ID")), importer: style(importer), importLabel: style(importLabel), helper: style(helper), importBoundary: style(importBoundary), validation: validation ? style(validation) : null,
+      newTask: style(newTask), newTaskFocusVisible: newTask.matches(":focus-visible"), cancel: style(cancel), cancelFocusVisible: cancel.matches(":focus-visible"),
+      points: {
+        labelSurface: (() => { const box = input.previousElementSibling.getBoundingClientRect(); return {x: box.right - 4, y: box.top + box.height / 2}; })(),
+        inputSurface: (() => { const box = input.getBoundingClientRect(); return {x: box.right - 5, y: box.top + box.height / 2}; })(),
+        importerSurface: (() => { const box = importLabel.getBoundingClientRect(); return {x: box.right + 6, y: box.top + box.height / 2}; })(),
+        helperSurface: (() => { const box = helper.getBoundingClientRect(); return {x: box.left - 4, y: box.top + box.height / 2}; })(),
+        validationSurface: validation ? (() => { const box = validation.getBoundingClientRect(); return {x: box.right - 4, y: box.top + box.height / 2}; })() : null,
+        inputInterior: (() => { const box = input.getBoundingClientRect(); return {x: box.right - 5, y: box.top + box.height / 2}; })(),
+        importerInterior: (() => { const box = importBoundary.getBoundingClientRect(); return {x: box.right - 5, y: box.top + box.height / 2}; })(),
+        newTaskFocusOutline: (() => {
+          const box = newTask.getBoundingClientRect(), computed = getComputedStyle(newTask);
+          const width = Number.parseFloat(computed.outlineWidth), offset = Number.parseFloat(computed.outlineOffset) || 0;
+          return {x: box.left + box.width / 2, y: box.top - offset - Math.max(1, width / 2)};
+        })(),
+        newTaskFocusAdjacent: (() => { const box = newTask.getBoundingClientRect(); return {x: box.left + box.width / 2, y: box.top - 8}; })(),
+        cancelFocusOutline: (() => {
+          const box = cancel.getBoundingClientRect(), computed = getComputedStyle(cancel);
+          const width = Number.parseFloat(computed.outlineWidth), offset = Number.parseFloat(computed.outlineOffset) || 0;
+          return {x: box.left + box.width / 2, y: box.top - offset - Math.max(1, width / 2)};
+        })(),
+        cancelFocusAdjacent: (() => { const box = cancel.getBoundingClientRect(); return {x: box.left + box.width / 2, y: box.top - 8}; })(),
+      },
+    };
+  });
+}
+
+async function paintedCustomSurfaces(page, paints, context) {
+  const screenshot = (await page.screenshot()).toString("base64");
+  return page.evaluate(async ({screenshot, points, context}) => {
+    const response = await fetch(`data:image/png;base64,${screenshot}`);
+    const bitmap = await createImageBitmap(await response.blob());
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height), drawing = canvas.getContext("2d", {willReadFrequently: true});
+    if (!drawing) throw new Error(`${context} could not sample its browser screenshot`);
+    drawing.drawImage(bitmap, 0, 0);
+    return Object.fromEntries(Object.entries(points).map(([name, point]) => {
+      if (!point) return [name, null];
+      const x = Math.floor(point.x), y = Math.floor(point.y);
+      if (x < 0 || y < 0 || x >= bitmap.width || y >= bitmap.height) throw new Error(`${context} ${name} sample remains inside the viewport`);
+      const [red, green, blue] = drawing.getImageData(x, y, 1, 1).data;
+      return [name, `rgb(${red}, ${green}, ${blue})`];
+    }));
+  }, {screenshot, points: paints.points, context});
+}
+
 async function storedDocument(page) {
   return page.evaluate(({databaseName, storeName, documentKey}) => new Promise((resolve, reject) => {
     const open = indexedDB.open(databaseName);
@@ -290,7 +417,7 @@ test("custom task controls validate accessibly, persist only custom definitions,
   }
 });
 
-test("JSON import/export are custom-only and rejected documents preserve browser prestate", {timeout: 45_000}, async () => {
+test("rejected JSON imports preserve the visible error, active catalogue search and list; valid JSON round-trips custom tasks", {timeout: 45_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({locale: "ru-RU"});
   const page = await context.newPage();
@@ -303,6 +430,9 @@ test("JSON import/export are custom-only and rejected documents preserve browser
     await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
     await openCatalogue(page);
     await rows(page).filter({hasText: existing.title}).waitFor({state: "visible"});
+    const search = page.getByRole("searchbox", {name: "Search tasks"});
+    await search.fill(existing.id);
+    assert.equal(await rows(page).count(), 1, "the inert existing custom row establishes the filtered catalogue prestate");
     const legacyBefore = await page.evaluate(key => localStorage.getItem(key), legacyStorageKey);
     const before = await storedDocument(page);
 
@@ -322,14 +452,20 @@ test("JSON import/export are custom-only and rejected documents preserve browser
     assert.match(await alert.innerText(), /import|JSON|invalid|error/i, "malformed import is visibly recoverable");
     assert.equal(await badFile.evaluate(input => input.files?.length), 0, "every attempted native-file import immediately clears its selection");
     assert.equal(await storedDocument(page), before, "malformed import cannot partially mutate the IndexedDB document");
+    assert.equal(await search.inputValue(), existing.id, "a rejected import preserves the active catalogue search");
+    assert.equal(await rows(page).count(), 1, "a rejected import preserves the filtered visible catalogue list");
+    await rows(page).filter({hasText: existing.title}).waitFor({state: "visible"});
 
     await badFile.setInputFiles({name: "collision.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({version: 1, tasks: [customTask("race")]}))});
     await alert.waitFor({state: "visible"});
     assert.equal(await storedDocument(page), before, "built-in collision cannot partially mutate the IndexedDB document");
     assert.equal(await page.evaluate(key => localStorage.getItem(key), legacyStorageKey), legacyBefore, "legacy data remains untouched after migration and rejected imports");
+    assert.equal(await search.inputValue(), existing.id, "a second rejected import retains the active catalogue search");
+    assert.equal(await rows(page).count(), 1, "a second rejected import retains the filtered visible catalogue list");
 
     await badFile.setInputFiles({name: "retry.json", mimeType: "application/json", buffer: Buffer.from("{")});
     await alert.waitFor({state: "visible"});
+    await search.fill("");
     await badFile.setInputFiles({name: "retry.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({version: 1, tasks: [legacy]}))});
     await rows(page).filter({hasText: legacy.title}).waitFor({state: "visible"});
     assert.match(await rows(page).filter({hasText: legacy.title}).innerText(), /Uncategorized/, "valid legacy import remains usable");
@@ -430,6 +566,140 @@ test("Tzeentch Industrial wraps a long rejected import inside the live catalogue
     assert.deepEqual(seen.failedRequests, []);
     assert.deepEqual(seen.failedResponses, []);
     assert.deepEqual(seen.catalogMethods, ["GET"], "the long import scenario uses one inert catalogue request");
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("all six palettes keep real custom-task creation and import surfaces readable", {timeout: 90_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 430, height: 1440}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  const palettes = [
+    {name: "Light"}, {name: "Dark"}, {name: "Khorne"}, {name: "Nurgle"}, {name: "Slaanesh", construction: "Armor"}, {name: "Tzeentch", construction: "Armor"},
+  ];
+  const failures = [];
+  try {
+    const seen = await diagnostics(page);
+    const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
+    assert.equal(response.status(), 200, "the palette contrast contract starts from the inert catalogue fixture");
+    await openCatalogue(page);
+    const filters = page.getByRole("button", {name: "Filters", exact: true});
+    const compactFiltersWereClosed = await filters.isVisible() && await filters.getAttribute("aria-expanded") === "false";
+    if (compactFiltersWereClosed) await filters.click();
+    const search = page.getByRole("searchbox", {name: "Search tasks", exact: true});
+    await search.fill("Race fixture");
+    for (const name of ["Khorne", "Nurgle"]) {
+      await chooseTheme(page, name);
+      const summary = page.getByRole("status").filter({hasText: "Active filters:"});
+      await summary.waitFor({state: "visible"});
+      const summaryText = page.getByText(/^Active filters:/).filter({hasText: "Race fixture"}).first();
+      await summaryText.waitFor({state: "visible"});
+      await summaryText.scrollIntoViewIfNeeded();
+      assert.match(await summaryText.innerText(), /Active filters:.*Search: Race fixture/, `${name} names the active matching search in its public filter summary`);
+      const summaryPaints = await summaryText.evaluate(node => {
+        const box = node.getBoundingClientRect(), parent = node.parentElement?.getBoundingClientRect(), style = getComputedStyle(node);
+        if (!parent) throw new Error("active filter summary has no painted backing container");
+        return {color: style.color, points: {summarySurface: {x: Math.max(parent.left + 2, box.left - 4), y: Math.max(parent.top + 2, box.top - 3)}}};
+      });
+      const summarySurfaces = await paintedCustomSurfaces(page, summaryPaints, `${name} active filter summary`);
+      const ratio = contrastRatio(summaryPaints.color, summarySurfaces.summarySurface, `${name} active filter summary`);
+      assert.ok(ratio >= 4.5, `${name} active filter summary keeps >=4.5:1 text contrast against its painted surface (${summaryPaints.color} on ${summarySurfaces.summarySurface}; got ${ratio.toFixed(2)}:1)`);
+    }
+    if (compactFiltersWereClosed) await filters.click();
+    await page.getByRole("button", {name: "New task", exact: true}).click();
+
+    for (const palette of palettes) {
+      await chooseTheme(page, palette.name, palette.construction);
+      await page.getByRole("button", {name: "Save task", exact: true}).click();
+      await customAlerts(page).waitFor({state: "visible"});
+      const validationPaints = await customControlPaints(page);
+      const validationSurfaces = await paintedCustomSurfaces(page, validationPaints, `${palette.name} validation`);
+      assert.ok(validationPaints.validation, `${palette.name} exposes live validation text before typed input clears field errors`);
+      const input = page.getByLabel("Task ID");
+      await input.fill(`contrast-${palette.name.toLowerCase()}`);
+      const newTask = page.getByRole("button", {name: "New task", exact: true});
+      await newTask.focus(); await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Tab");
+      const paints = await customControlPaints(page);
+      const surfaces = await paintedCustomSurfaces(page, paints, `${palette.name} controls`);
+      assert.equal(surfaces.newTaskFocusOutline, paints.newTask.outline, `${palette.name} New task keyboard focus paints its computed outline color on the actual browser surface`);
+      const cancel = page.getByRole("button", {name: "Cancel", exact: true});
+      await cancel.focus(); await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Tab");
+      const cancelPaints = await customControlPaints(page);
+      const cancelSurfaces = await paintedCustomSurfaces(page, cancelPaints, `${palette.name} Cancel controls`);
+      assert.equal(cancelSurfaces.cancelFocusOutline, cancelPaints.cancel.outline, `${palette.name} Cancel keyboard focus paints its computed outline color on the actual browser surface`);
+      const samples = [
+        ["creation label", paints.inputLabel.color, surfaces.labelSurface, 4.5],
+        ["typed Task ID", paints.input.color, surfaces.inputSurface, 4.5],
+        ["import label", paints.importLabel.color, surfaces.importerSurface, 4.5],
+        ["file-selection helper", paints.helper.color, surfaces.helperSurface, 4.5],
+        ["validation text", validationPaints.validation.color, validationSurfaces.validationSurface, 4.5],
+        ["Task ID boundary", paints.input.border, surfaces.inputInterior, 3],
+        ["import boundary", paints.importBoundary.border, surfaces.importerInterior, 3],
+        ["New task keyboard focus", paints.newTask.outline, surfaces.newTaskFocusAdjacent, 3],
+        ["Cancel keyboard focus", cancelPaints.cancel.outline, cancelSurfaces.cancelFocusAdjacent, 3],
+      ];
+      for (const [label, foreground, background, minimum] of samples) {
+        const ratio = contrastRatio(foreground, background, `${palette.name} ${label}`);
+        if (ratio < minimum) failures.push(`${palette.name}${palette.construction ? ` ${palette.construction}` : ""} ${label}: ${ratio.toFixed(2)}:1 (${foreground} on ${background}; minimum ${minimum}:1)`);
+      }
+      if (!paints.newTaskFocusVisible || paints.newTask.outlineStyle === "none" || paints.newTask.outlineStyle === "hidden" || Number.parseFloat(paints.newTask.outlineWidth) <= 0) failures.push(`${palette.name}${palette.construction ? ` ${palette.construction}` : ""} New task does not retain a visible positive-width keyboard focus outline`);
+      if (!cancelPaints.cancelFocusVisible || cancelPaints.cancel.outlineStyle === "none" || cancelPaints.cancel.outlineStyle === "hidden" || Number.parseFloat(cancelPaints.cancel.outlineWidth) <= 0) failures.push(`${palette.name}${palette.construction ? ` ${palette.construction}` : ""} Cancel does not retain a visible positive-width keyboard focus outline`);
+    }
+    assert.deepEqual(seen.consoleErrors, []);
+    assert.deepEqual(seen.pageErrors, []);
+    assert.deepEqual(seen.failedRequests, []);
+    assert.deepEqual(seen.failedResponses, []);
+    assert.deepEqual(seen.catalogMethods, ["GET"], "the contrast contract uses one inert catalogue request");
+    assert.deepEqual(failures, [], `custom-task contrast failures across all palettes:\n${failures.join("\n")}`);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("390 by 844 keyboard New task activation focuses Task ID and Cancel restores its opener", {timeout: 45_000}, async t => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 390, height: 844}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  try {
+    const seen = await diagnostics(page);
+    const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
+    assert.equal(response.status(), 200, "the mobile focus observation starts from the inert catalogue fixture");
+    await openCatalogue(page);
+    const newTask = page.getByRole("button", {name: "New task", exact: true});
+    await newTask.focus(); await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Tab");
+    const observation = await assertVisibleFocusOutline(newTask, "390x844 New task before activation");
+    await page.keyboard.press("Enter");
+    const taskId = page.getByLabel("Task ID");
+    await taskId.waitFor({state: "visible"});
+    await page.waitForFunction(() => document.activeElement?.id === "custom-task-id", undefined, {timeout: 2_000});
+    const afterActivation = await page.evaluate(() => ({tag: document.activeElement?.tagName ?? null, id: document.activeElement?.id ?? null, label: document.activeElement?.getAttribute("aria-label") ?? null}));
+    assert.equal(await taskId.evaluate(input => input === document.activeElement), true, "keyboard activation focuses the first required Task ID field");
+    const cancel = page.getByRole("button", {name: "Cancel", exact: true});
+    for (let tabCount = 0; tabCount < 9 && !await cancel.evaluate(button => button === document.activeElement); tabCount += 1) {
+      await page.keyboard.press("Tab");
+    }
+    assert.equal(await cancel.evaluate(button => button === document.activeElement), true, "Cancel is reached through the form's real keyboard tab order");
+    await assertVisibleFocusOutline(cancel, "390x844 Cancel before activation");
+    await page.keyboard.press("Enter");
+    await taskId.waitFor({state: "hidden"});
+    const newTaskHandle = await newTask.elementHandle();
+    try {
+      await page.waitForFunction(button => document.activeElement === button, newTaskHandle, {timeout: 2_000});
+    } finally {
+      await newTaskHandle?.dispose();
+    }
+    const afterCancel = await assertVisibleFocusOutline(newTask, "390x844 restored New task");
+    t.diagnostic(`390x844 New task focus handoff: ${JSON.stringify({beforeActivation: observation, afterActivation, afterCancel})}`);
+    assert.equal(observation.active, true, "New task remains reachable through the real keyboard path at the catalogue handoff viewport");
+    assert.ok(observation.top >= 0 && observation.bottom <= observation.viewportHeight, "New task is visible when its focus is recorded at the catalogue handoff viewport");
+    assert.equal(afterCancel.active, true, "Cancel restores keyboard focus to the New task opener");
+    assert.deepEqual(seen.consoleErrors, []);
+    assert.deepEqual(seen.pageErrors, []);
+    assert.deepEqual(seen.failedRequests, []);
+    assert.deepEqual(seen.failedResponses, []);
   } finally {
     await context.close();
     await browser.close();

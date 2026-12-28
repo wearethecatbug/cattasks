@@ -4,6 +4,8 @@ const playwright = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 
 const baseUrl = process.env.CATTASKS_BASE_URL || "http://127.0.0.1:43852";
 const themeStorageKey = "cattasks-theme";
+const constructionStorageKey = "cattasks-header-construction";
+const motionStorageKey = "cattasks-ambient-motion";
 const light = {page: "rgb(214, 225, 212)", panel: "rgb(250, 249, 242)", editor: "rgb(253, 254, 252)", pet: "rgb(41, 74, 59)", catalogue: "rgb(247, 249, 246)", fileInput: "rgb(255, 253, 248)"};
 const dark = {page: "rgb(16, 38, 47)", panel: "rgb(27, 53, 64)", editor: "rgb(17, 42, 51)"};
 const catalog = {version: 1, tasks: Array.from({length: 24}, (_, index) => ({
@@ -1966,6 +1968,77 @@ test("Bad or unavailable storage falls back safely; narrow All tasks scrolls wit
     assert.equal((await surface(blockedPage)).overflow, 0, "320px task view has no horizontal clipping");
     assertDiagnostics(blockedDiagnostics);
   } finally { await corrupt.close(); await unavailable.close(); await browser.close(); }
+});
+
+test("appearance portal restores independent Theme, construction, and Motion preferences with truthful keyboard states", {timeout: 90_000, concurrency: false}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const restored = await browser.newContext({viewport: {width: 1440, height: 900}, reducedMotion: "no-preference"});
+  const malformed = await browser.newContext({viewport: {width: 1440, height: 900}, reducedMotion: "reduce"});
+  try {
+    await restored.addInitScript(([themeKey, constructionKey, motionKey]) => {
+      if (localStorage.getItem(themeKey) === null) localStorage.setItem(themeKey, "tzeentch");
+      if (localStorage.getItem(constructionKey) === null) localStorage.setItem(constructionKey, "armor");
+      if (localStorage.getItem(motionKey) === null) localStorage.setItem(motionKey, "false");
+    }, [themeStorageKey, constructionStorageKey, motionStorageKey]);
+    const page = await restored.newPage();
+    const diagnostics = await prepare(page);
+    const trigger = await themeTrigger(page);
+    assert.equal((await surface(page)).theme, "tzeentch", "the saved Tzeentch palette restores independently of construction and Motion");
+    assert.equal(await page.locator("header[data-warhammer-variant='tzeentch'][data-v146-construction='armor']").count(), 1, "the Tzeentch appearance portal restores saved Armor on the live header");
+    await trigger.focus(); await page.keyboard.press("Enter");
+    const constructions = page.getByRole("group", {name: "Header construction", exact: true});
+    await constructions.waitFor({state: "visible"});
+    const palettes = page.getByRole("group", {name: "Themes", exact: true});
+    for (const name of ["Light", "Dark", "Khorne", "Nurgle", "Slaanesh", "Tzeentch"]) {
+      const option = palettes.getByRole("button", {name, exact: true});
+      assert.equal(await option.count(), 1, `${name} remains one visible palette choice in the Tzeentch portal`);
+      assert.equal(await option.getAttribute("aria-pressed"), String(name === "Tzeentch"), `${name} exposes a developer-agnostic selected palette state`);
+      assert.match(await option.evaluate(node => node.textContent || ""), new RegExp(name, "i"), `${name} keeps a visible palette sign alongside its semantic state`);
+    }
+    for (const name of ["Industrial", "Gothic", "Armor"]) {
+      const option = constructions.getByRole("button", {name, exact: true});
+      assert.equal(await option.count(), 1, `${name} remains one visible construction choice in the portal`);
+      assert.equal(await option.getAttribute("aria-pressed"), String(name === "Armor"), `${name} exposes a developer-agnostic selected construction state`);
+      assert.match(await option.evaluate(node => node.textContent || ""), new RegExp(name, "i"), `${name} keeps a visible construction sign alongside its semantic state`);
+    }
+    const armor = constructions.getByRole("button", {name: "Armor", exact: true});
+    assert.equal(await armor.getAttribute("aria-pressed"), "true", "the visible Armor choice truthfully exposes its selected state");
+    assert.match(await armor.evaluate(node => node.textContent || ""), /Armor/, "the selected construction keeps its visible sign, not color alone");
+    const motion = page.getByRole("button", {name: "Motion", exact: true});
+    assert.equal(await motion.getAttribute("aria-pressed"), "false", "saved Motion Off is exposed semantically");
+    assert.equal((await motion.evaluate(node => (node.textContent || "").replace(/Motion/i, "").trim())), "Off", "saved Motion Off remains visibly named alongside the Motion control");
+    await motion.focus(); await page.keyboard.press("Space");
+    assert.equal(await motion.getAttribute("aria-pressed"), "true", "Space turns the real Motion control on");
+    assert.equal((await motion.evaluate(node => (node.textContent || "").replace(/Motion/i, "").trim())), "On", "Motion On remains visibly named alongside the control");
+    await armor.focus(); await page.keyboard.press("Escape");
+    assert.equal(await constructions.isVisible(), false, "Escape dismisses the Tzeentch appearance portal from a construction option");
+    assert.equal(await trigger.evaluate(node => node === document.activeElement), true, "Escape restores focus to the portal trigger");
+    await page.reload({waitUntil: "domcontentloaded"});
+    await page.getByRole("button", {name: /Choose theme.*current:\s*Tzeentch/i}).waitFor({state: "visible"});
+    assert.equal(await page.locator("header[data-warhammer-variant='tzeentch'][data-v146-construction='armor']").count(), 1, "theme and construction survive an actual reload after Motion changes");
+    await (await themeTrigger(page)).click();
+    await page.getByRole("group", {name: "Header construction", exact: true}).waitFor({state: "visible"});
+    const restoredMotion = page.getByRole("button", {name: "Motion", exact: true});
+    assert.equal(await restoredMotion.getAttribute("aria-pressed"), "true", "Motion persists independently after reload");
+    assert.equal((await restoredMotion.evaluate(node => (node.textContent || "").replace(/Motion/i, "").trim())), "On", "reloaded Motion still displays On");
+    assertDiagnostics(diagnostics, 2);
+
+    await malformed.addInitScript(([themeKey, constructionKey, motionKey]) => {
+      if (localStorage.getItem(themeKey) === null) localStorage.setItem(themeKey, "tzeentch");
+      if (localStorage.getItem(constructionKey) === null) localStorage.setItem(constructionKey, "broken-value");
+      if (localStorage.getItem(motionKey) === null) localStorage.setItem(motionKey, "not-a-boolean");
+    }, [themeStorageKey, constructionStorageKey, motionStorageKey]);
+    const malformedPage = await malformed.newPage();
+    const malformedDiagnostics = await prepare(malformedPage);
+    assert.equal((await surface(malformedPage)).theme, "tzeentch", "a malformed construction or Motion preference does not replace the valid saved theme");
+    assert.equal(await malformedPage.locator("header[data-warhammer-variant='tzeentch'][data-v146-construction='industrial']").count(), 1, "an unknown construction falls back to Industrial");
+    await (await themeTrigger(malformedPage)).click();
+    await malformedPage.getByRole("group", {name: "Header construction", exact: true}).waitFor({state: "visible"});
+    const defaultMotion = malformedPage.getByRole("button", {name: "Motion", exact: true});
+    assert.equal(await defaultMotion.getAttribute("aria-pressed"), "true", "a malformed Motion value falls back to the explicit default On state");
+    assert.equal((await defaultMotion.evaluate(node => (node.textContent || "").replace(/Motion/i, "").trim())), "On", "the fallback Motion default remains visibly named");
+    assertDiagnostics(malformedDiagnostics);
+  } finally { await restored.close(); await malformed.close(); await browser.close(); }
 });
 
 test("v146 body separates the live reader, editor and output while retaining tabs and catalogue state", {timeout: 120_000, concurrency: false}, async () => {
