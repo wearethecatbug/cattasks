@@ -2540,3 +2540,43 @@ test("approved Dark halo and four deity motifs remain distinguishable across the
     await browser.close();
   }
 });
+
+test("same-frame Motion recovery restores the settled Khorne Armor canvas while Appearance stays open", {timeout: 60_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1920, height: 900}, reducedMotion: "no-preference"});
+  const page = await context.newPage();
+  try {
+    const diagnostics = await prepare(page);
+    await chooseTheme(page, "Khorne");
+    await chooseConstruction(page, "Armor");
+    await expectAmbient(page, "khorne", "paused");
+    await page.waitForFunction(() => getComputedStyle(document.querySelector("[data-cattasks-ambient] canvas")).visibility === "visible");
+    if (await chooser(page).getAttribute("aria-expanded") === "true") await chooser(page).click();
+    const appearance = await openChooser(page);
+    await settle(page);
+    await page.waitForFunction(() => getComputedStyle(document.querySelector("[data-cattasks-ambient] canvas")).visibility === "visible");
+    const motion = await motionButton(page);
+    assert.equal(await motion.getAttribute("aria-pressed"), "true", "Motion starts enabled before the rapid user interaction");
+    const presses = await motion.evaluate(async button => {
+      button.click();
+      await Promise.resolve();
+      const off = button.getAttribute("aria-pressed");
+      button.click();
+      await Promise.resolve();
+      return [off, button.getAttribute("aria-pressed")];
+    });
+    assert.deepEqual(presses, ["false", "true"], "the native Motion control commits OFF then ON in one user interaction turn");
+    const recovered = await page.evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const canvas = document.querySelector("[data-cattasks-ambient] canvas");
+      return {canvasVisibility: canvas && getComputedStyle(canvas).visibility, chooserOpen: document.querySelector("button[aria-label*='Choose theme']")?.getAttribute("aria-expanded")};
+    });
+    assert.equal(await appearance.isVisible(), true, "Appearance remains visible while its protected geometry permits only the left Khorne actor");
+    assert.equal(recovered.chooserOpen, "true", "same-frame Motion recovery keeps Appearance open");
+    assert.equal(recovered.canvasVisibility, "visible", "same-frame Motion recovery restores the settled canvas after the next frames");
+    assertDiagnostics(diagnostics);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});

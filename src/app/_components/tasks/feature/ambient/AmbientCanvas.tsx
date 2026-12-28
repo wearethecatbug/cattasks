@@ -1348,7 +1348,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                 ownedFireflyArt = createFireflyArt(pixi); fireflyArtRef.current = ownedFireflyArt;
                 ownedCreatures = new CreatureMotion(pixi, creatureLayer, () => {
                     const policy = latest.current.chaosRenderPolicy;
-                    if (disposed || !target.isConnected || appRef.current !== app || tickRef.current || !latest.current.motionEnabled || document.hidden || !policy || policy.movingActorId) return;
+                    if (disposed || !target.isConnected || appRef.current !== app || tickRef.current || !latest.current.motionEnabled || document.hidden || !policy || policy.movingActorId || !staticChaosGeometryKey.current) return;
                     app.render(); app.canvas.style.visibility = 'visible';
                 }); creaturesRef.current = ownedCreatures;
                 pixiRef.current = pixi; appRef.current = app; sceneRef.current = scene; setReady(true);
@@ -1549,7 +1549,10 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             root.dataset.cattasksAmbientState = 'paused'; setRunning(false);
             // A moving→static handoff must not expose an old animated frame;
             // a static→static pause keeps its already-measured paint visible.
-            if ((hideCanvas || wasTicking) && isChaosTheme(latest.current.theme) && app.canvas) app.canvas.style.visibility = 'hidden';
+            if ((hideCanvas || wasTicking) && isChaosTheme(latest.current.theme) && app.canvas) {
+                staticChaosGeometryKey.current = null;
+                app.canvas.style.visibility = 'hidden';
+            }
             else if (!isChaosTheme(latest.current.theme)) app.render();
         };
         const sync = () => {
