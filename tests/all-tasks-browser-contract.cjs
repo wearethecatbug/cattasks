@@ -1301,3 +1301,105 @@ test("shared compact Filter Brackets public PNGs retain approved bytes and brows
     await browser.close();
   }
 });
+
+test("Tzeentch Industrial catalogue management remains fully reachable at 320px", {timeout: 90_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 320, height: 844}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  const diagnostics = await prepare(page, route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+  try {
+    assert.equal((await page.goto(baseUrl, {waitUntil: "domcontentloaded"})).status(), 200);
+    const trigger = page.getByRole("button", {name: /Choose theme.*current:/i});
+    await trigger.click();
+    await page.getByRole("group", {name: "Themes", exact: true}).getByRole("button", {name: "Tzeentch", exact: true}).click();
+    const constructions = page.getByRole("group", {name: "Header construction", exact: true});
+    if (!await constructions.isVisible()) await trigger.click();
+    await constructions.getByRole("button", {name: "Industrial", exact: true}).click();
+    if (await trigger.getAttribute("aria-expanded") === "true") await trigger.click();
+    await page.getByRole("group", {name: "Appearance", exact: true}).waitFor({state: "hidden"});
+    await page.getByRole("button", {name: "All tasks", exact: true}).click();
+    await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
+    assert.equal(await page.locator("[data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial']").count(), 1);
+    const search = page.getByRole("searchbox", {name: "Search tasks", exact: true});
+    const newTask = page.getByRole("button", {name: "New task", exact: true});
+    const file = page.getByLabel("Import tasks JSON");
+    const label = page.locator("label").filter({hasText: "Import tasks JSON"}).first();
+    const exportTasks = page.getByRole("button", {name: "Export tasks", exact: true});
+    const contextText = page.getByText("Task number, title, topic, description", {exact: true});
+    const targets = [["Search", search], ["New task", newTask], ["Import", label], ["Export", exportTasks]];
+    await Promise.all(targets.map(([, target]) => target.waitFor({state: "visible"})));
+    // Measure all initial geometry before focus or scrolling can mask clipping.
+    if (await contextText.isVisible()) targets.push(["Task number context", contextText]);
+    const boxes = [];
+    for (const [name, target] of targets) {
+      const geometry = await target.evaluate(node => {
+        const r = node.getBoundingClientRect();
+        const ancestors = [];
+        for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+          const style = getComputedStyle(parent), box = parent.getBoundingClientRect();
+          const clipsX = ["hidden", "clip", "auto", "scroll"].includes(style.overflowX);
+          const clipsY = ["hidden", "clip", "auto", "scroll"].includes(style.overflowY);
+          if (clipsX || clipsY) ancestors.push({clipsX, clipsY, left: box.left + parent.clientLeft, right: box.left + parent.clientLeft + parent.clientWidth, top: box.top + parent.clientTop, bottom: box.top + parent.clientTop + parent.clientHeight});
+        }
+        const style = getComputedStyle(node);
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const textRects = Array.from(range.getClientRects(), rect => ({left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height})).filter(rect => rect.width > 0 && rect.height > 0);
+        const clipsX = ["hidden", "clip", "auto", "scroll"].includes(style.overflowX);
+        const clipsY = ["hidden", "clip", "auto", "scroll"].includes(style.overflowY);
+        const ownClip = {clipsX, clipsY, left: r.left + node.clientLeft, top: r.top + node.clientTop, right: r.left + node.clientLeft + node.clientWidth, bottom: r.top + node.clientTop + node.clientHeight};
+        return {left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, scrollX: window.scrollX, ancestors, textRects, ownClip, readable: style.visibility === "visible" && Number(style.opacity) > 0 && parseFloat(style.fontSize) > 0 && Boolean(node.textContent.trim())};
+      });
+      assert.equal(geometry.scrollX, 0, `${name} starts without horizontal scrolling`);
+      if (name === "Task number context") {
+        assert.ok(geometry.readable && geometry.textRects.length > 0, `${name} text is visible and nonempty: ${JSON.stringify(geometry)}`);
+        for (const rect of geometry.textRects) {
+          assert.ok(rect.left >= 0 && rect.right <= 320 && rect.top >= 0 && rect.bottom <= 844, `${name} text viewport bounds: ${JSON.stringify(geometry)}`);
+          assert.ok([...geometry.ancestors, geometry.ownClip].every(a => (!a.clipsX || (rect.left >= a.left - 1 && rect.right <= a.right + 1)) && (!a.clipsY || (rect.top >= a.top - 1 && rect.bottom <= a.bottom + 1))), `${name} text clipping: ${JSON.stringify(geometry)}`);
+        }
+      }
+      assert.ok(geometry.width > 0 && geometry.height > 0 && geometry.left >= 0 && geometry.right <= 320, `${name} bounds: ${JSON.stringify(geometry)}`);
+      assert.ok(geometry.ancestors.every(a => (!a.clipsX || (geometry.left >= a.left - 1 && geometry.right <= a.right + 1)) && (!a.clipsY || (geometry.top >= a.top - 1 && geometry.bottom <= a.bottom + 1))), `${name} clipping: ${JSON.stringify(geometry)}`);
+      boxes.push({name, ...geometry});
+    }
+    for (let i = 0; i < boxes.length; i += 1) for (let j = i + 1; j < boxes.length; j += 1) {
+      const a = boxes[i], b = boxes[j];
+      assert.ok(a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1, `${a.name} and ${b.name} do not overlap`);
+    }
+    const contextBox = boxes.find(box => box.name === "Task number context");
+    if (contextBox) for (const rect of contextBox.textRects) for (const control of boxes.filter(box => box !== contextBox)) {
+      assert.ok(rect.right <= control.left + 1 || control.right <= rect.left + 1 || rect.bottom <= control.top + 1 || control.bottom <= rect.top + 1, `Task number context text and ${control.name} do not overlap: ${JSON.stringify({rect, control})}`);
+    }
+    for (const [name, target] of targets.filter(([name]) => name !== "Task number context")) {
+      await target.scrollIntoViewIfNeeded();
+      const hits = await target.evaluate(node => {
+        const r = node.getBoundingClientRect();
+        return [[r.left + 1, r.top + r.height / 2], [r.left + r.width / 2, r.top + r.height / 2], [r.right - 1, r.top + r.height / 2], [r.left + r.width / 2, r.top + 1], [r.left + r.width / 2, r.bottom - 1]].map(([x, y]) => {
+          const hit = document.elementFromPoint(x, y);
+          return {x, y, reachable: Boolean(hit && node.contains(hit))};
+        });
+      });
+      assert.ok(hits.every(hit => hit.reachable), `${name} edge and center hits: ${JSON.stringify(hits)}`);
+    }
+    await search.focus();
+    for (const [index, [name, target]] of [["Search", search], ["New task", newTask], ["Import", file], ["Export", exportTasks]].entries()) {
+      if (index > 0) await page.keyboard.press("Tab");
+      assert.equal(await target.evaluate(node => node === document.activeElement), true, `${name} is the expected Tab destination`);
+      const focusTarget = name === "Import" ? label : target;
+      const indication = await focusTarget.evaluate(node => ({outline: getComputedStyle(node).outlineStyle, width: getComputedStyle(node).outlineWidth, focusWithin: node.matches(":focus-within")}));
+      assert.ok(indication.focusWithin && indication.outline !== "none" && parseFloat(indication.width) > 0, `${name} focus: ${JSON.stringify(indication)}`);
+    }
+    await newTask.click();
+    const cancel = page.getByRole("button", {name: "Cancel", exact: true});
+    await cancel.waitFor({state: "visible"});
+    await cancel.click();
+    assert.equal(await cancel.count(), 0, "New task form can be dismissed");
+    assert.deepEqual(diagnostics.consoleErrors, []);
+    assert.deepEqual(diagnostics.pageErrors, []);
+    assert.deepEqual(diagnostics.failedRequests, []);
+    assert.deepEqual(diagnostics.failedResponses, []);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
