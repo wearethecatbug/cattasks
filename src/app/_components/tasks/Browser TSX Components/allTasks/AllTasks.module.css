@@ -1839,6 +1839,10 @@
 }
 
 @container (max-width: 599px) {
+    /* Let the context and actions share a row only while both fit. */
+    :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial'])) .catalogueManagementMeta { flex-wrap: wrap; }
+    :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial'])) .catalogueCustomControls { min-width: 0; max-width: 100%; }
+    :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial'])) .taskNumberContext { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
     :global([data-cattasks-theme]) .catalogueLayout,
     :global([data-khorne-workspace]) .catalogueLayout { gap: 6px; }
     :global([data-cattasks-theme]) .catalogueManagement,

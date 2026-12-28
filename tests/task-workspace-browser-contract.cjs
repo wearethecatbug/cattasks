@@ -812,6 +812,7 @@ test("CatTasks restores the latest per-task draft and exposes one truthful autos
     await page.reload({waitUntil: "domcontentloaded"});
     await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
     await page.waitForFunction(expected => (window.monaco?.editor.getModels() ?? []).some(model => model.getValue() === expected), secondDurableDraft);
+    await page.waitForFunction(expected => document.querySelector(".monaco-editor .view-lines")?.textContent?.replace(/\s/g, "") === expected.replace(/\s/g, ""), secondDurableDraft);
     assert.equal((await visibleEditorText(page)).replace(/\s/g, ""), secondDurableDraft.replace(/\s/g, ""), "reload hydrates the latest valid draft before the visible editor becomes authoritative");
 
     await page.evaluate(() => { window.__blockDraftWrites = true; });
@@ -820,6 +821,7 @@ test("CatTasks restores the latest per-task draft and exposes one truthful autos
     await page.getByRole("status", {name: "Draft autosave status", exact: true}).filter({hasText: "Draft kept in this tab"}).waitFor();
     await selectTaskFromCatalogue(page, "Other task");
     await selectTaskFromCatalogue(page, "Unsafe ID task");
+    await page.waitForFunction(expected => document.querySelector(".monaco-editor .view-lines")?.textContent?.replace(/\s/g, "") === expected.replace(/\s/g, ""), liveOnlyDraft);
     assert.equal((await visibleEditorText(page)).replace(/\s/g, ""), liveOnlyDraft.replace(/\s/g, ""), "a failed durable write retains the newer live draft through task navigation");
     assert.deepEqual(diagnostics, {console: [], page: [], failed: [], responses: []}, "the isolated autosave scenario has no browser diagnostics");
   } finally {
