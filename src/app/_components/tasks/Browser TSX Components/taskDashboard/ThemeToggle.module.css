@@ -9,6 +9,13 @@
     inset: 0;
 }
 
+/* Keep the full trigger above the Industrial task navigation hit area. */
+@media (max-width: 700px) {
+    :global([data-cattasks-v146-shell]):has(> :global([data-v146-header][data-v146-mode='task'][data-v146-construction='industrial'])) + .themeChooser:not([data-embedded='true']) {
+        top: 6px;
+    }
+}
+
 .themeChooser[data-embedded='true'] .themeToggle {
     border-radius: 2px;
 }
