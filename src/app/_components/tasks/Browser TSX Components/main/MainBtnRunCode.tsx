@@ -1,30 +1,19 @@
 "use client";
-import React, {useRef} from "react";
+import React from "react";
 import styles from "./TextureActionButton.module.css";
 import {useTaskContext} from "../../context/TaskProvider";
 
 interface MainBtnRunCodeProps {
     readonly isPending?: boolean;
     readonly material: "linen" | "wood";
-    readonly run: () => Promise<boolean>;
+    readonly run: (focusOrigin?: HTMLButtonElement) => Promise<boolean>;
 }
 
 export default function MainBtnRunCode({isPending = false, material, run}: MainBtnRunCodeProps) {
-    const {selectedTask, selectedWorkspace} = useTaskContext();
-    const selectedTaskIdRef = useRef(selectedTask?.id);
-    selectedTaskIdRef.current = selectedTask?.id;
+    const {selectedWorkspace} = useTaskContext();
 
-    const handleClick = async (event: React.MouseEvent<HTMLButtonElement>) => {
-        const button = event.currentTarget;
-        const taskId = selectedTask?.id;
-        const restoreFocus = document.activeElement === button;
-        const started = await run();
-        if (!restoreFocus || !started) return;
-
-        requestAnimationFrame(() => {
-            if (selectedTaskIdRef.current !== taskId || !button.isConnected || button.disabled || document.activeElement !== document.body) return;
-            button.focus();
-        });
+    const handleClick = (event: React.MouseEvent<HTMLButtonElement>) => {
+        void run(event.currentTarget);
     };
 
     return (

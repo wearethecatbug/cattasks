@@ -89,7 +89,14 @@
     white-space: nowrap;
 }
 
-.cursorStatus, .runShortcut { display: none; }
+.cursorStatus,
+.runShortcut {
+    color: var(--workspace-label-ink, var(--cattasks-muted-ink));
+    font: 400 12px/1.35 system-ui, sans-serif;
+}
+
+.cursorStatus { margin: 0; white-space: nowrap; }
+.runShortcut { display: block; margin: 0; white-space: nowrap; }
 
 .editorContext {
     display: flex;
@@ -275,6 +282,45 @@
 
 }
 
+/* Reserve desktop chrome for the action row and Output while leaving the
+ * remaining height to usable Monaco lines; narrow workspaces stay stacked. */
+@media (min-width: 901px) {
+    .codeEditorFrame {
+        height: clamp(160px, calc(100vh - 620px), 480px);
+        min-height: 160px;
+    }
+
+    .editorMetadata {
+        display: flex;
+        align-items: baseline;
+        gap: 8px 14px;
+        min-height: 28px;
+        padding: 4px 16px;
+    }
+
+    .editorMetadata .languageLabel { flex: 1 1 auto; }
+
+    .runBar {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: end;
+        min-height: 56px;
+        padding: 6px 12px;
+    }
+
+    .buttonsRow {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, max-content));
+        width: auto;
+        min-height: 44px;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+    }
+}
+
+
 @media (min-width: 601px) and (max-width: 900px) {
     .buttonsRow {
         display: grid;
@@ -427,10 +473,6 @@
         min-width: 0;
         flex-basis: auto;
     }
-}
-
-:global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='industrial'])) .contextCursor {
-    display: none;
 }
 
 :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='industrial'])) .cursorStatus,

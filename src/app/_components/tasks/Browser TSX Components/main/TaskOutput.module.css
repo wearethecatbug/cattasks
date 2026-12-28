@@ -102,6 +102,11 @@
     white-space: pre-wrap;
     word-break: break-word;
 }
+.idleGuidance {
+    margin: -4px 16px 12px;
+    color: var(--cattasks-muted-ink);
+    font: 400 13px/1.4 system-ui, sans-serif;
+}
 .idleEmptyState { display: none; }
 .runDetails { display: grid; gap: 7px; margin: 0; padding: 12px 16px; font: 13px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .runDetails div { display: grid; grid-template-columns: minmax(74px, max-content) minmax(0, 1fr); gap: 12px; }
@@ -158,6 +163,15 @@
     background-color: #332b25;
 }
 
+:global([data-cattasks-theme='khorne']) .outputHeader,
+:global([data-cattasks-theme='nurgle']) .outputHeader,
+:global([data-cattasks-theme='slaanesh']) .outputHeader {
+    background-image: var(--workspace-heading-image);
+    background-size: var(--workspace-heading-size);
+    background-position: var(--workspace-heading-position);
+    background-repeat: var(--workspace-heading-repeat);
+}
+
 :global([data-cattasks-theme='nurgle']) .outputHeading {
     background-color: #2b2e26;
 }
@@ -182,7 +196,7 @@
 :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='industrial'])) .outputHeader {
     min-height: 48px;
     border-bottom-color: #65583b;
-    background-color: #171b22;
+    background-color: #29333c;
     background-image: var(--workspace-heading-image);
     background-size: var(--workspace-heading-size);
     background-position: var(--workspace-heading-position);

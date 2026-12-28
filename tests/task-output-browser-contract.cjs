@@ -220,6 +220,11 @@ test("TaskOutput presents only the selected latest runner record through accessi
     const consolePanel = page.getByRole("tabpanel", {name: "Console", exact: true});
     await Promise.all([testsTab.waitFor(), consoleTab.waitFor(), output.waitFor()]);
     assert.equal(await testsTab.getAttribute("aria-selected"), "true", "Tests is the deterministic initial Output view");
+    const testsPanel = page.getByRole("tabpanel", {name: "Tests", exact: true});
+    assert.match(await testsPanel.innerText(), /\b2\s+(?:tests?|test cases?)\b/i, "the selected two-case task exposes its authoritative test count before execution");
+    await consoleTab.click();
+    assert.match(await consolePanel.innerText(), /(?:\b(?:console|logs?)\b.*\b(?:after|run|test)\b|\b(?:after|run|test)\b.*\b(?:console|logs?)\b)/i, "idle Console explains when selected-task logs become available instead of presenting completed output");
+    await testsTab.click();
     const tabWiring = await page.evaluate(() => [...document.querySelectorAll('[role="tab"]')].map(tab => {
       const panelId = tab.getAttribute("aria-controls");
       const panel = panelId ? document.getElementById(panelId) : null;
@@ -287,6 +292,10 @@ test("TaskOutput presents only the selected latest runner record through accessi
     assert.equal(await argumentsField.inputValue(), "not json", "Test leaves editable Run arguments untouched and still uses the full canonical suite");
     assert.equal(await argumentsField.getAttribute("aria-describedby"), null, "Test does not validate or associate a Run-only arguments error");
     assert.equal(await page.locator("#task-run-arguments-error").count(), 0, "Test does not surface the editable Run-only arguments error");
+    await consoleTab.click();
+    assert.match(await consolePanel.innerText(), /(?:tests? completed|all tests passed)/i, "a completed no-log Test retains a truthful completion state in Console");
+    assert.match(await consolePanel.innerText(), /(?:no|without)\s+(?:console\s+)?logs?/i, "a completed no-log Test is distinguished from idle Console guidance");
+    await testsTab.click();
 
     await runButton.click();
     const argumentError = page.locator("#task-run-arguments-error");
@@ -346,6 +355,9 @@ test("TaskOutput presents only the selected latest runner record through accessi
 
     await selectTaskFromCatalogue(page, "Output B");
     assert.doesNotMatch(await output.innerText(), /trusted-runtime-error|trusted-run-log|1\s*\/\s*2/, "selecting another task cannot show a stale prior task result");
+    assert.match(await testsPanel.innerText(), /\b1\s+(?:tests?|test cases?)\b/i, "switching to the independent one-case task refreshes the visible authoritative count");
+    await consoleTab.click();
+    assert.match(await consolePanel.innerText(), /(?:\b(?:console|logs?)\b.*\b(?:after|run|test)\b|\b(?:after|run|test)\b.*\b(?:console|logs?)\b)/i, "switching tasks restores selected-task idle Console guidance rather than stale terminal output");
 
     assert.deepEqual(diagnostics, {console: [], page: [], request: [], response: [], catalogRequests: [`GET ${new URL("/task-catalog.v1.json", baseUrl).href}`]}, "trusted fixture uses one routed catalog request and has no diagnostics");
   } finally {

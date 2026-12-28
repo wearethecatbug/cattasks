@@ -6,6 +6,7 @@ const playwright = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 const {selectTaskFromCatalogue} = require("./helpers/catalogue-selection.cjs");
 
 const baseUrl = process.env.CATTASKS_BASE_URL || "http://127.0.0.1:43814";
+const publishedTaskCatalog = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "public", "task-catalog.v1.json"), "utf8"));
 
 function writeBrowserDiagnostics(name, diagnostics) {
   const outputDirectory = process.env.CATTASKS_BROWSER_DIAGNOSTICS_DIR;
@@ -241,6 +242,268 @@ test("CatTasks keeps drafts per catalog identity through catalogue and arrow nav
     assert.deepEqual(requestFailures, []);
   } finally {
     writeBrowserDiagnostics("draft-isolation", {catalogRequests, consoleErrors, pageErrors, requestFailures});
+    await context.close();
+    await browser.close();
+  }
+});
+
+async function openPublishedTwoSumInTzeentchArmor(page) {
+  await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
+  const appearance = page.getByRole("button", {name: /Choose theme.*current:/i});
+  await appearance.click();
+  const themes = page.getByRole("group", {name: "Themes", exact: true});
+  await themes.getByRole("button", {name: "Tzeentch", exact: true}).click();
+  // Selecting a theme closes this chooser. Construction remains a separate,
+  // user-visible choice, so reopen it before choosing Armor.
+  await appearance.click();
+  const constructions = page.getByRole("group", {name: "Header construction", exact: true});
+  await constructions.waitFor({state: "visible"});
+  await constructions.getByRole("button", {name: "Armor", exact: true}).click();
+  if (await constructions.isVisible()) await page.keyboard.press("Escape");
+  await constructions.waitFor({state: "hidden"});
+  await selectTaskFromCatalogue(page, "Two Sum");
+  await page.getByRole("heading", {name: "Two Sum", exact: true}).waitFor({state: "visible"});
+}
+
+function workspaceReaderTablist(page) {
+  return page.getByRole("tablist", {name: "Task panel", exact: true});
+}
+
+async function selectedWorkspaceTab(page) {
+  const selected = workspaceReaderTablist(page).getByRole("tab", {selected: true});
+  assert.equal(await selected.count(), 1, "one reader tab is selected");
+  return selected;
+}
+
+async function workspaceTabName(page) {
+  const selected = await selectedWorkspaceTab(page);
+  return (await selected.getAttribute("aria-label")) || (await selected.innerText()).trim();
+}
+
+test("Tzeentch Armor keeps the published Two Sum reader readable and starts coding without losing its draft", {timeout: 75_000, concurrency: false}, async () => {
+  const twoSum = publishedTaskCatalog.tasks.find(task => task.id === "ct-js-07");
+  assert.ok(twoSum, "the public catalog contains the stable Two Sum fixture");
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 930, height: 900}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  const diagnostics = {console: [], page: [], failed: [], responses: [], http: null, widths: []};
+  page.on("console", message => { if (message.type() === "error") diagnostics.console.push(message.text()); });
+  page.on("pageerror", error => diagnostics.page.push(error.message));
+  page.on("requestfailed", request => diagnostics.failed.push(request.url()));
+  page.on("response", response => { if (response.status() >= 400) diagnostics.responses.push(`${response.status()} ${response.url()}`); });
+  await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(publishedTaskCatalog)}));
+
+  try {
+    diagnostics.http = (await page.goto(baseUrl, {waitUntil: "domcontentloaded"}))?.status() ?? null;
+    assert.equal(diagnostics.http, 200, "the isolated workspace loads");
+    await openPublishedTwoSumInTzeentchArmor(page);
+
+    const readerTablist = workspaceReaderTablist(page);
+    assert.equal(await readerTablist.count(), 1, "the reader owns one Task/Hints/My solution tablist");
+    const readerPanel = page.getByRole("tabpanel", {name: "Task", exact: true});
+    const readerText = await readerPanel.innerText();
+    assert.match(readerText, /Given number array numbers and number target/, "the remaining built-in Two Sum prose stays visible");
+    assert.doesNotMatch(readerText, /twoSum\(\[2,\s*7,\s*11,\s*15\],\s*9\)\s*returns\s*\[0,\s*1\]/i, "the first exact built-in example is not duplicated as prose");
+    assert.doesNotMatch(readerText, /twoSum\(\[1,\s*2\],\s*9\)\s*returns\s*\[\]/i, "the second exact built-in example is not duplicated as prose");
+    assert.match(readerText, /function\s+twoSum\s*\(\s*numbers\s*,\s*target\s*\)/, "the complete public function signature is readable");
+
+    const inputMarkers = readerPanel.getByText(/^Input(?:\s+\d+|\s*\d+\.)?\s*:?$/i);
+    const outputMarkers = readerPanel.getByText(/^Output(?:\s+\d+|\s*\d+\.)?\s*:?$/i);
+    assert.equal(await inputMarkers.count(), 2, "both published examples expose an Input label");
+    assert.equal(await outputMarkers.count(), 2, "both published examples expose an Output label");
+    assert.equal(await readerPanel.getByLabel("Example 1", {exact: true}).count(), 1, "the first complete Input/Output pair keeps its visible number");
+    assert.equal(await readerPanel.getByLabel("Example 2", {exact: true}).count(), 1, "the second complete Input/Output pair keeps its visible number");
+    const exampleText = readerText.replace(/\s+/g, " ");
+    const firstInput = exampleText.indexOf("[2,7,11,15]");
+    const firstOutput = exampleText.indexOf("[0,1]");
+    const secondInput = exampleText.indexOf("[1,2]");
+    const secondOutput = exampleText.lastIndexOf("[]");
+    assert.ok(firstInput >= 0 && firstOutput > firstInput && secondInput > firstOutput && secondOutput > secondInput, "the two complete Input/Output pairs stay in source order");
+
+    const signature = readerPanel.getByText(/^function\s+twoSum\s*\(\s*numbers\s*,\s*target\s*\)$/);
+    const description = readerPanel.locator("pre[aria-label='Описание задачи']");
+    assert.equal(await description.count(), 1, "the public reader exposes one owned description text surface");
+    const editorInput = page.getByLabel("User JavaScript code");
+    const [workspaceBox, readerBox, descriptionLayout, signatureLayout, editorBox, wideViewport] = await Promise.all([
+      readerPanel.evaluate(panel => {
+        const workspace = panel.closest("[data-cattasks-workspace]");
+        const box = workspace?.getBoundingClientRect();
+        return box && {left: box.left, right: box.right, top: box.top, bottom: box.bottom, width: box.width, height: box.height};
+      }),
+      readerPanel.evaluate(panel => {
+        const box = panel.getBoundingClientRect();
+        return {left: box.left, right: box.right, top: box.top, bottom: box.bottom, width: box.width, height: box.height};
+      }),
+      description.evaluate(element => {
+        const style = getComputedStyle(element);
+        const box = element.getBoundingClientRect();
+        const horizontalChrome = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight) + Number.parseFloat(style.borderLeftWidth) + Number.parseFloat(style.borderRightWidth);
+        return {borderBoxWidth: box.width, usableTextWidth: box.width - horizontalChrome};
+      }),
+      signature.evaluate(element => ({scrollWidth: element.scrollWidth, clientWidth: element.clientWidth, scrollHeight: element.scrollHeight, clientHeight: element.clientHeight})),
+      editorInput.evaluate(input => {
+        const editor = (window.monaco?.editor.getEditors() ?? []).find(candidate => candidate.getDomNode()?.contains(input));
+        const box = editor?.getDomNode()?.getBoundingClientRect();
+        return box && {left: box.left, right: box.right, width: box.width};
+      }),
+      page.evaluate(() => ({width: window.innerWidth, height: window.innerHeight, overflow: document.documentElement.scrollWidth > window.innerWidth})),
+    ]);
+    const wideLayout = {workspace: workspaceBox, reader: readerBox, viewport: wideViewport, description: descriptionLayout, signature: signatureLayout, editor: editorBox};
+    diagnostics.widths.push({requested: 930, ...wideLayout, descriptionReferenceDelta: descriptionLayout && descriptionLayout.usableTextWidth - 238});
+    assert.ok(wideLayout.workspace && wideLayout.reader && wideLayout.description && wideLayout.editor, "the workspace, reader, owned description, and user editor all have measurable boxes");
+    assert.ok(Math.abs(wideLayout.workspace.width - 900) <= 20, `the 930px viewport has a near-900px working workspace, received ${wideLayout.workspace.width}px`);
+    assert.ok(wideLayout.description.usableTextWidth > 189, `the owned description recovers beyond the 189px baseline, received ${wideLayout.description.usableTextWidth}px`);
+    assert.ok(wideLayout.signature.scrollWidth <= wideLayout.signature.clientWidth + 1 && wideLayout.signature.scrollHeight <= wideLayout.signature.clientHeight + 1, "the complete function signature is not clipped");
+    assert.equal(wideLayout.viewport.overflow, false, "the 930px viewport has no horizontal page overflow");
+    assert.ok(wideLayout.reader.right <= wideLayout.editor.left || wideLayout.editor.right <= wideLayout.reader.left, "the 930px reader and editor provide two usable horizontal columns");
+    assert.ok(wideLayout.workspace.left <= wideLayout.reader.left && wideLayout.reader.right <= wideLayout.workspace.right && wideLayout.workspace.left <= wideLayout.editor.left && wideLayout.editor.right <= wideLayout.workspace.right, "the two measured columns remain inside the 930px workspace");
+
+    await page.setViewportSize({width: 929, height: 900});
+    const [stackedReader, stackedEditor] = await Promise.all([readerPanel.boundingBox(), editorInput.evaluate(input => {
+      const editor = (window.monaco?.editor.getEditors() ?? []).find(candidate => candidate.getDomNode()?.contains(input));
+      const box = editor?.getDomNode()?.getBoundingClientRect();
+      return box && {top: box.top, bottom: box.bottom};
+    })]);
+    const stackedLayout = {reader: stackedReader && {top: stackedReader.y, bottom: stackedReader.y + stackedReader.height}, editor: stackedEditor};
+    diagnostics.widths.push({requested: 929, ...stackedLayout});
+    assert.ok(stackedLayout.reader && stackedLayout.editor && (stackedLayout.reader.bottom <= stackedLayout.editor.top || stackedLayout.editor.bottom <= stackedLayout.reader.top), "the 929px viewport uses a stacked reader/editor layout");
+
+    const hintsTab = readerTablist.getByRole("tab", {name: "Hints (2)", exact: true});
+    await hintsTab.click();
+    assert.equal(await workspaceTabName(page), "Hints (2)", "Start coding is entered from the selected Hints reader state");
+
+    const drafted = `${twoSum.starterCode}\n// Retain this Monaco draft and cursor.\n`.repeat(8);
+    await setActiveDraft(page, twoSum.starterCode, drafted);
+    const beforeStartCoding = await editorInput.evaluate((input, draft) => {
+      const editor = (window.monaco?.editor.getEditors() ?? []).find(candidate => candidate.getDomNode()?.contains(input));
+      const model = editor?.getModel();
+      if (!editor || !model || model.getValue() !== draft) return null;
+      const initialScrollTop = editor.getScrollTop();
+      editor.setPosition({lineNumber: model.getLineCount(), column: 1});
+      editor.setScrollTop(Math.max(0, editor.getScrollHeight() - editor.getLayoutInfo().height));
+      return {value: model.getValue(), line: editor.getPosition()?.lineNumber, initialScrollTop, scrollTop: editor.getScrollTop()};
+    }, drafted);
+    assert.ok(beforeStartCoding?.scrollTop > beforeStartCoding?.initialScrollTop, "the focused draft has a nonzero Monaco scroll delta before collapsing the reader");
+    const startCoding = page.getByRole("button", {name: "Start coding", exact: true});
+    await startCoding.focus();
+    await page.keyboard.press("Enter");
+    await page.getByRole("button", {name: "Show task", exact: true}).waitFor({state: "visible"});
+    const afterStartCoding = await editorInput.evaluate(input => {
+      const editor = (window.monaco?.editor.getEditors() ?? []).find(candidate => candidate.getDomNode()?.contains(input));
+      return {focused: document.activeElement === input, value: editor?.getModel()?.getValue(), line: editor?.getPosition()?.lineNumber, scrollTop: editor?.getScrollTop()};
+    });
+    assert.deepEqual({value: afterStartCoding.value, line: afterStartCoding.line}, {value: beforeStartCoding.value, line: beforeStartCoding.line}, "Start coding retains the existing Monaco draft and cursor");
+    assert.ok(afterStartCoding.focused && Math.abs(afterStartCoding.scrollTop - beforeStartCoding.scrollTop) <= 1, "one keyboard activation focuses the existing Monaco editor without changing its scroll position");
+
+    const showTask = page.getByRole("button", {name: "Show task", exact: true});
+    await showTask.focus();
+    await page.keyboard.press("Enter");
+    const restoredTab = await selectedWorkspaceTab(page);
+    assert.equal(await workspaceTabName(page), "Hints (2)", "Show task restores the selected Hints reader tab after Start coding");
+    assert.equal(await restoredTab.evaluate(tab => tab === document.activeElement), true, "Show task returns focus to the restored selected reader tab after Start coding");
+    assert.deepEqual(diagnostics.console, []);
+    assert.deepEqual(diagnostics.page, []);
+    assert.deepEqual(diagnostics.failed, []);
+    assert.deepEqual(diagnostics.responses, []);
+  } finally {
+    writeBrowserDiagnostics("two-sum-tzeentch-armor-workspace", diagnostics);
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("a changed built-in example suffix remains visible prose instead of matching the declared example contract", {timeout: 45_000, concurrency: false}, async () => {
+  const twoSum = publishedTaskCatalog.tasks.find(task => task.id === "ct-js-07");
+  assert.ok(twoSum, "the public catalog contains the stable Two Sum fixture");
+  const changedDescription = `${twoSum.description}\uD83D\uDE00`;
+  const changedSuffixCatalog = {
+    ...publishedTaskCatalog,
+    tasks: publishedTaskCatalog.tasks.map(task => task.id === twoSum.id ? {...task, description: changedDescription} : task),
+  };
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 900, height: 900}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  const diagnostics = {console: [], page: [], failed: [], responses: [], http: null};
+  page.on("console", message => { if (message.type() === "error") diagnostics.console.push(message.text()); });
+  page.on("pageerror", error => diagnostics.page.push(error.message));
+  page.on("requestfailed", request => diagnostics.failed.push(request.url()));
+  page.on("response", response => { if (response.status() >= 400) diagnostics.responses.push(`${response.status()} ${response.url()}`); });
+  await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(changedSuffixCatalog)}));
+
+  try {
+    diagnostics.http = (await page.goto(baseUrl, {waitUntil: "domcontentloaded"}))?.status() ?? null;
+    assert.equal(diagnostics.http, 200, "the isolated changed-suffix fixture loads");
+    await openPublishedTwoSumInTzeentchArmor(page);
+    const readerPanel = page.getByRole("tabpanel", {name: "Task", exact: true});
+    assert.equal(await readerPanel.getByText(changedDescription, {exact: true}).count(), 1, "a changed UTF-16 suffix keeps the complete built-in description as prose");
+    assert.equal(await readerPanel.getByLabel("Example 1", {exact: true}).count(), 1, "a changed suffix does not claim the exact declared-example presentation contract");
+    assert.equal(await readerPanel.getByLabel("Example 2", {exact: true}).count(), 0, "the exact two-example presentation remains reserved for its unchanged suffix");
+    assert.deepEqual(diagnostics.console, []);
+    assert.deepEqual(diagnostics.page, []);
+    assert.deepEqual(diagnostics.failed, []);
+    assert.deepEqual(diagnostics.responses, []);
+  } finally {
+    writeBrowserDiagnostics("changed-built-in-example-suffix", diagnostics);
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("Task, Hints, and My solution remain keyboard-ordered with normal reader collapse at responsive widths", {timeout: 90_000, concurrency: false}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 390, height: 844}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  const diagnostics = {console: [], page: [], failed: [], responses: [], widths: []};
+  page.on("console", message => { if (message.type() === "error") diagnostics.console.push(message.text()); });
+  page.on("pageerror", error => diagnostics.page.push(error.message));
+  page.on("requestfailed", request => diagnostics.failed.push(request.url()));
+  page.on("response", response => { if (response.status() >= 400) diagnostics.responses.push(`${response.status()} ${response.url()}`); });
+  await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(publishedTaskCatalog)}));
+
+  try {
+    assert.equal((await page.goto(baseUrl, {waitUntil: "domcontentloaded"}))?.status(), 200, "the isolated responsive workspace loads");
+    await openPublishedTwoSumInTzeentchArmor(page);
+    for (const width of [390, 430, 834, 900]) {
+      await page.setViewportSize({width, height: width === 390 ? 844 : 900});
+      const tabs = workspaceReaderTablist(page).getByRole("tab");
+      assert.deepEqual(await Promise.all(Array.from({length: await tabs.count()}, (_, index) => tabs.nth(index).getAttribute("aria-label").then(label => label || tabs.nth(index).innerText()))), ["Task", "Hints (2)", "My solution"], `${width}px keeps the complete reader tab order and accessible Hints badge`);
+      await tabs.nth(0).focus();
+      await page.keyboard.press("ArrowRight");
+      assert.equal(await workspaceTabName(page), "Hints (2)", `${width}px ArrowRight enters Hints`);
+      await page.keyboard.press("ArrowRight");
+      assert.equal(await workspaceTabName(page), "My solution", `${width}px ArrowRight enters My solution`);
+      await page.keyboard.press("ArrowLeft");
+      assert.equal(await workspaceTabName(page), "Hints (2)", `${width}px ArrowLeft returns to Hints`);
+      const hideTask = page.getByRole("button", {name: "Hide task", exact: true});
+      await hideTask.focus();
+      await page.keyboard.press("Enter");
+      const showTask = page.getByRole("button", {name: "Show task", exact: true});
+      await showTask.waitFor({state: "visible"});
+      const controls = await page.evaluate(() => ({
+        viewport: {width: window.innerWidth, height: window.innerHeight},
+        run: null,
+        test: null,
+      }));
+      const runCode = page.getByRole("button", {name: "Run Code", exact: true});
+      const testSolution = page.getByRole("button", {name: "Test solution", exact: true});
+      controls.run = await runCode.boundingBox();
+      controls.test = await testSolution.boundingBox();
+      diagnostics.widths.push({requested: width, ...controls});
+      if (width === 390) {
+        const fullyVisible = box => box && box.x > 0 && box.y > 0 && box.width > 0 && box.height > 0 && box.x + box.width <= controls.viewport.width && box.y + box.height <= controls.viewport.height;
+        assert.ok(fullyVisible(controls.run) && fullyVisible(controls.test), "390 by 844 keeps Run Code and Test solution fully visible with positive bounds after normal collapse without executing either action");
+      }
+      await showTask.focus();
+      await page.keyboard.press("Enter");
+      assert.equal(await workspaceTabName(page), "Hints (2)", `${width}px normal Hide task/Show task restores the non-default Hints tab`);
+      assert.equal(await hideTask.evaluate(button => button === document.activeElement), true, `${width}px ordinary Show task returns focus to Hide task`);
+    }
+    assert.deepEqual(diagnostics.console, []);
+    assert.deepEqual(diagnostics.page, []);
+    assert.deepEqual(diagnostics.failed, []);
+    assert.deepEqual(diagnostics.responses, []);
+  } finally {
+    writeBrowserDiagnostics("responsive-reader-tabs", diagnostics);
     await context.close();
     await browser.close();
   }
@@ -641,6 +904,219 @@ test("CatTasks retains a live draft while reads fail and resumes autosave after 
     await page.getByRole("status", {name: "Draft autosave status", exact: true}).filter({hasText: "Draft saved automatically"}).waitFor();
     const stored = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), draftKey);
     assert.deepEqual({version: stored.version, taskId: stored.taskId, draft: stored.draft}, {version: 1, taskId: catalog.tasks[0].id, draft: recoveredDraft}, "the next user edit resumes durable autosave after browser storage recovers");
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("Start coding waits for a delayed Monaco editor, then respects a deliberate reader return", {timeout: 75_000, concurrency: false}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const results = [];
+
+  async function exerciseDeferredFocus({reopenBeforeReady}) {
+    const context = await browser.newContext({viewport: {width: 390, height: 844}, reducedMotion: "reduce"});
+    await context.addInitScript(() => {
+      localStorage.setItem("cattasks-theme", "tzeentch");
+      localStorage.setItem("cattasks-header-construction", "armor");
+    });
+    const page = await context.newPage();
+    const diagnostics = {console: [], page: [], failed: [], responses: [], loaderRequests: 0, http: null};
+    let releaseLoader;
+    const release = new Promise(resolve => { releaseLoader = resolve; });
+    let loaderRouteTimeout;
+    let markLoaderRouteReached;
+    const loaderRouteReached = new Promise((resolve, reject) => {
+      markLoaderRouteReached = resolve;
+      loaderRouteTimeout = setTimeout(() => reject(new Error("the precise Monaco loader route was not reached within 10 seconds")), 10_000);
+    });
+    loaderRouteReached.catch(() => {});
+    page.on("console", message => { if (message.type() === "error") diagnostics.console.push(message.text()); });
+    page.on("pageerror", error => diagnostics.page.push(error.message));
+    page.on("requestfailed", request => diagnostics.failed.push(request.url()));
+    page.on("response", response => { if (response.status() >= 400) diagnostics.responses.push(`${response.status()} ${response.url()}`); });
+
+    // Register this exact external loader route only after the disposable page
+    // exists. It pauses solely the loader until the scenario releases it.
+    const monacoLoaderUrl = "https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js";
+    await page.route(monacoLoaderUrl, async route => {
+      diagnostics.loaderRequests += 1;
+      markLoaderRouteReached();
+      await release;
+      await route.fallback();
+    });
+    await page.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(publishedTaskCatalog)}));
+
+    try {
+      diagnostics.http = (await page.goto(baseUrl, {waitUntil: "domcontentloaded"}))?.status() ?? null;
+      assert.equal(diagnostics.http, 200, "the isolated delayed-loader workspace loads");
+      await page.locator("[data-cattasks-theme='tzeentch']").waitFor({state: "visible"});
+      const armorHeader = page.locator("header[data-v146-construction='armor']");
+      await armorHeader.waitFor({state: "visible"});
+      assert.equal(await armorHeader.count(), 1, "the separately persisted Armor header is active under the Tzeentch owner");
+      const startCoding = page.getByRole("button", {name: "Start coding", exact: true});
+      await startCoding.waitFor({state: "visible"});
+      await loaderRouteReached;
+      assert.equal(diagnostics.loaderRequests, 1, "the exact Monaco loader route is reached once before Start coding");
+      assert.equal(await page.getByLabel("User JavaScript code").count(), 0, "the editor is absent while the loader remains locally paused");
+
+      await startCoding.focus();
+      assert.equal(await startCoding.evaluate(button => button === document.activeElement), true, "one keyboard action begins from the real Start coding control");
+      await page.keyboard.press("Enter");
+      const showTask = page.getByRole("button", {name: "Show task", exact: true});
+      await showTask.waitFor({state: "visible"});
+
+      let preservedReaderFocus = null;
+      if (reopenBeforeReady) {
+        await showTask.focus();
+        await page.keyboard.press("Enter");
+        const readerTab = workspaceReaderTablist(page).getByRole("tab", {name: "Task", exact: true});
+        await readerTab.waitFor({state: "visible"});
+        await readerTab.focus();
+        preservedReaderFocus = await readerTab.evaluate(tab => tab === document.activeElement);
+        assert.equal(preservedReaderFocus, true, "the user can reopen the reader and deliberately move focus before Monaco is ready");
+      }
+
+      releaseLoader();
+      const editor = page.getByLabel("User JavaScript code");
+      await editor.waitFor({state: "visible"});
+      if (reopenBeforeReady) {
+        assert.equal(await workspaceReaderTablist(page).getByRole("tab", {name: "Task", exact: true}).evaluate(tab => tab === document.activeElement), true, "a delayed editor never steals focus after the user returns to the reader");
+      } else {
+        await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "User JavaScript code");
+        assert.equal(await editor.evaluate(input => input === document.activeElement), true, "the delayed existing user editor receives focus after one Start coding keyboard action");
+      }
+      assert.deepEqual(diagnostics.console, []);
+      assert.deepEqual(diagnostics.page, []);
+      assert.deepEqual(diagnostics.failed, []);
+      assert.deepEqual(diagnostics.responses, []);
+      results.push({reopenBeforeReady, ...diagnostics});
+    } finally {
+      clearTimeout(loaderRouteTimeout);
+      releaseLoader();
+      await context.close();
+    }
+  }
+
+  try {
+    await exerciseDeferredFocus({reopenBeforeReady: false});
+    await exerciseDeferredFocus({reopenBeforeReady: true});
+  } finally {
+    writeBrowserDiagnostics("start-coding-delayed-monaco-focus", results);
+    await browser.close();
+  }
+});
+
+test("CatTasks lets a revealed hint collapse without disclosing its successor", {timeout: 30_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 430, height: 900}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  const catalog = {version: 1, tasks: [{id: "hint-collapse", slug: "hint-collapse", title: "Hint collapse", description: "Inert hint fixture.", hints: ["First guarded hint.", "Second guarded hint."], entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["value"], expected: "value"}], difficulty: "Easy"}]};
+  const diagnostics = {console: [], page: [], failed: [], responses: []};
+  page.on("console", message => { if (message.type() === "error") diagnostics.console.push(message.text()); });
+  page.on("pageerror", error => diagnostics.page.push(error.message));
+  page.on("requestfailed", request => diagnostics.failed.push(request.url()));
+  page.on("response", response => { if (response.status() >= 400) diagnostics.responses.push(`${response.status()} ${response.url()}`); });
+  await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+  await context.route("**/language/typescript/tsWorker.js", route => route.fulfill({contentType: "application/javascript", body: "self.onmessage = () => {};"}));
+  try {
+    assert.equal((await page.goto(baseUrl, {waitUntil: "domcontentloaded"}))?.status(), 200, "the isolated hint fixture route responds successfully");
+    await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
+    await page.waitForFunction(() => Boolean(window.monaco?.editor.getModels().length));
+    await page.getByLabel(/Hints \(2\): Показать подсказки|Hints \(2\): Показаны подсказки/).click();
+    const nextHint = page.getByRole("button", {name: /Reveal next hint/i});
+    await nextHint.focus();
+    await page.keyboard.press("Enter");
+    const firstHint = page.getByText("First guarded hint.", {exact: true});
+    const secondHint = page.getByText("Second guarded hint.", {exact: true});
+    await firstHint.waitFor({state: "visible"});
+    await assertHintProgress(page, 1, 2, "revealing one hint records exactly one revealed source fact");
+    assert.equal(await secondHint.isVisible(), false, "revealing Hint 1 never discloses Hint 2");
+    const hideHint = page.getByRole("button", {name: /Hide hint 1/i});
+    assert.equal(await hideHint.count(), 1, "a revealed hint exposes one keyboard-operable Hide hint 1 control");
+    await hideHint.focus();
+    await page.keyboard.press("Space");
+    const showHint = page.getByRole("button", {name: /Show hint 1/i});
+    assert.equal(await showHint.getAttribute("aria-expanded"), "false", "the collapsed revealed hint truthfully exposes its collapsed state");
+    assert.equal(await showHint.evaluate(button => button === document.activeElement), true, "collapsing a revealed hint retains keyboard focus on its stable control");
+    assert.equal(await firstHint.isVisible(), false, "collapsing Hint 1 hides its own body");
+    assert.equal(await secondHint.isVisible(), false, "collapsing Hint 1 still withholds Hint 2");
+    await assertHintProgress(page, 1, 2, "collapsing a hint does not advance or reset reveal progress");
+    await page.keyboard.press("Enter");
+    assert.equal(await hideHint.getAttribute("aria-expanded"), "true", "reopening a revealed hint truthfully exposes its expanded state");
+    assert.equal(await hideHint.evaluate(button => button === document.activeElement), true, "reopening a revealed hint retains keyboard focus on its stable control");
+    await firstHint.waitFor({state: "visible"});
+    assert.equal(await secondHint.isVisible(), false, "reopening Hint 1 cannot disclose the still-unrevealed Hint 2");
+    await assertHintProgress(page, 1, 2, "reopening preserves the exact revealed source count");
+    assert.deepEqual(diagnostics, {console: [], page: [], failed: [], responses: []}, "the inert hint-collapse fixture has no browser diagnostics");
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("CatTasks toggles the stable Reveal solution action back to its originating reader state", {timeout: 30_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 834, height: 900}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  const catalog = {version: 1, tasks: [{id: "solution-toggle", slug: "solution-toggle", title: "Solution toggle", description: "Inert solution fixture.", hints: ["Retained hint."], entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["value"], expected: "value"}], difficulty: "Easy", solutions: [{id: "reference", label: "Reference", code: "function echo(value) { return value; }", timeComplexity: "O(1)", spaceComplexity: "O(1)", rationale: "It returns the input."}]}]};
+  const diagnostics = {console: [], page: [], failed: [], responses: []};
+  page.on("console", message => { if (message.type() === "error") diagnostics.console.push(message.text()); });
+  page.on("pageerror", error => diagnostics.page.push(error.message));
+  page.on("requestfailed", request => diagnostics.failed.push(request.url()));
+  page.on("response", response => { if (response.status() >= 400) diagnostics.responses.push(`${response.status()} ${response.url()}`); });
+  await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+  await context.route("**/language/typescript/tsWorker.js", route => route.fulfill({contentType: "application/javascript", body: "self.onmessage = () => {};"}));
+  try {
+    assert.equal((await page.goto(baseUrl, {waitUntil: "domcontentloaded"}))?.status(), 200, "the isolated solution-toggle fixture route responds successfully");
+    await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
+    await page.waitForFunction(() => Boolean(window.monaco?.editor.getModels().length));
+    const reveal = page.getByRole("button", {name: "Reveal solution", exact: true});
+    assert.equal(await reveal.getAttribute("aria-expanded"), "false", "the stable Reveal solution action starts collapsed");
+    const referenceId = await reveal.getAttribute("aria-controls");
+    assert.ok(referenceId, "the stable Reveal solution action owns its reference with a public aria-controls relation");
+    const reference = page.locator(`[id=${JSON.stringify(referenceId)}]`);
+    assert.equal(await reference.count(), 1, "the public aria-controls target resolves to one stable reference element");
+    assert.notEqual(await reference.getAttribute("hidden"), null, "the owned reference element remains in the collapsed DOM as hidden content");
+    assert.equal(await reference.isVisible(), false, "the owned reference is hidden before Reveal solution is activated");
+    assert.equal(await page.locator(".monaco-editor").count(), 1, "the collapsed reader retains only the live user-code Monaco editor");
+    await page.getByLabel(/Hints \(1\): Показать подсказки|Hints \(1\): Показаны подсказки/).click();
+    await page.getByRole("button", {name: /Reveal next hint/i}).click();
+    await page.getByText("Retained hint.", {exact: true}).waitFor({state: "visible"});
+    await reveal.focus();
+    await page.keyboard.press("Enter");
+    assert.equal(await reveal.getAttribute("aria-pressed"), "true", "the same Reveal solution action records its expanded state");
+    assert.equal(await reveal.getAttribute("aria-expanded"), "true", "the same Reveal solution action truthfully exposes its expanded state");
+    assert.equal(await reference.getAttribute("hidden"), null, "the same owned reference element becomes exposed when the action expands it");
+    const referenceEditor = reference.locator(".monaco-editor");
+    await referenceEditor.waitFor({state: "visible"});
+    const referenceEditorState = await page.evaluate(({referenceId}) => {
+      const reference = document.getElementById(referenceId);
+      const domEditor = reference?.querySelector(".monaco-editor");
+      const editor = (window.monaco?.editor.getEditors() ?? []).find(candidate => reference?.contains(candidate.getDomNode()));
+      return {mounted: Boolean(domEditor), readOnly: domEditor?.querySelector("textarea")?.readOnly ?? false, value: editor?.getModel()?.getValue() ?? null};
+    }, {referenceId});
+    assert.deepEqual(referenceEditorState, {mounted: true, readOnly: true, value: catalog.tasks[0].solutions[0].code}, "the owned visible Monaco reference editor is read-only and retains the exact fixture model value");
+    assert.equal(await page.locator(".monaco-editor").count(), 2, "revealing adds exactly one visible reference Monaco editor beside the user-code editor");
+    await page.getByText(/Hide solution/i).waitFor({state: "visible"});
+    await page.keyboard.press("Enter");
+    assert.equal(await reveal.getAttribute("aria-pressed"), "false", "the same Reveal solution action reversibly returns to unpressed state");
+    assert.equal(await reveal.getAttribute("aria-expanded"), "false", "the same Reveal solution action truthfully exposes its collapsed state after hiding");
+    assert.notEqual(await reference.getAttribute("hidden"), null, "the owned reference remains mounted but hidden after collapsing");
+    assert.equal(await reference.isVisible(), false, "the owned reference is hidden again after keyboard collapse");
+    assert.equal(await page.locator(".monaco-editor").count(), 1, "collapsing removes the extra live reference Monaco instance");
+    assert.equal(await reveal.evaluate(button => button === document.activeElement), true, "hiding reference solutions returns focus to the stable Reveal solution action");
+    await page.getByText("Retained hint.", {exact: true}).waitFor({state: "visible"});
+    await page.getByRole("button", {name: /^My solution/}).click();
+    await page.getByRole("button", {name: "Save current code", exact: true}).waitFor({state: "visible"});
+    await reveal.focus();
+    await page.keyboard.press("Enter");
+    assert.equal(await reveal.getAttribute("aria-expanded"), "true", "Reveal solution expands from My solution through the same public action");
+    await page.keyboard.press("Enter");
+    assert.equal(await reveal.getAttribute("aria-expanded"), "false", "Reveal solution collapses back through the same public action");
+    assert.equal(await reveal.evaluate(button => button === document.activeElement), true, "the second toggle cycle preserves keyboard focus on the stable action");
+    await page.getByRole("button", {name: "Save current code", exact: true}).waitFor({state: "visible"});
+    assert.deepEqual(diagnostics, {console: [], page: [], failed: [], responses: []}, "the inert solution-toggle fixture has no browser diagnostics");
   } finally {
     await context.close();
     await browser.close();

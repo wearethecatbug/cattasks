@@ -8,6 +8,7 @@ type OutputView = 'tests' | 'console';
 
 type TaskOutputProps = {
     readonly taskId: string | undefined;
+    readonly selectedTestCount: number | undefined;
     readonly record: TaskRunRecord | undefined;
     readonly isRunning?: boolean;
     readonly launchId: string | null;
@@ -21,6 +22,12 @@ function hasValidCounts(record: TaskRunRecord) {
 
 function consoleText(record: TaskRunRecord): string {
     const {result} = record;
+    if (result.status === 'completed' && result.logs.length === 0) {
+        const noLogs = record.mode === 'test'
+            ? 'No console logs were captured for this completed test run.'
+            : 'No console logs were captured for this completed run.';
+        return [result.message, noLogs].filter(Boolean).join('\n\n');
+    }
     return [result.message, ...result.logs].filter(Boolean).join('\n\n');
 }
 
@@ -34,7 +41,7 @@ function statusText(record: TaskRunRecord | undefined, isRunning: boolean): stri
     return record.mode === 'test' ? 'Tests completed' : 'Run completed';
 }
 
-export default function TaskOutput({taskId, record, isRunning = false, launchId}: TaskOutputProps) {
+export default function TaskOutput({taskId, selectedTestCount, record, isRunning = false, launchId}: TaskOutputProps) {
     const [view, setView] = useState<OutputView>('tests');
     const [collapsed, setCollapsed] = useState(false);
     const testsRef = useRef<HTMLButtonElement>(null);
@@ -68,6 +75,9 @@ export default function TaskOutput({taskId, record, isRunning = false, launchId}
     const terminalConsole = displayedRecord ? consoleText(displayedRecord) : (isRunning ? 'Running code…' : 'No console output captured.');
     const run = displayedRecord?.mode === 'run' ? displayedRecord.result.run : undefined;
     const isIdle = !displayedRecord && !isRunning;
+    const selectedTestsGuidance = Number.isInteger(selectedTestCount) && (selectedTestCount ?? 0) > 0
+        ? `Test solution checks ${selectedTestCount} test ${selectedTestCount === 1 ? 'case' : 'cases'} and stops at the first failure.`
+        : 'Test solution checks the selected test cases and stops at the first failure.';
 
     const status = statusText(displayedRecord, isRunning);
     const contentId = `${uid}-content`;
@@ -149,11 +159,13 @@ export default function TaskOutput({taskId, record, isRunning = false, launchId}
                             <span>Ready when you are.</span>
                         </div>}
                         <pre className={styles.message} aria-live="polite">{message}</pre>
+                        {isIdle && <p className={styles.idleGuidance}>{selectedTestsGuidance}</p>}
                     </>}
             </div>
             <div id={consolePanelId} role="tabpanel" aria-labelledby={`${uid}-console-tab`} className={styles.panel} hidden={view !== 'console'}>
                 <p className={`${styles.status} ${isIdle ? styles.idleStatus : ''}`}>{status}</p>
                 <pre className={styles.message} aria-live="polite">{terminalConsole}</pre>
+                {isIdle && <p className={styles.idleGuidance}>Console shows logs and errors after a run.</p>}
             </div>
             </div>
         </section>

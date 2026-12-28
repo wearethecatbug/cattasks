@@ -351,14 +351,17 @@ async function exerciseFastActions(page, testButton, runButton) {
   assert.match(await readTerminalOutput(page, /^All tests passed: 1\/1$/), /^All tests passed: 1\/1$/, "fast Test completes with its ordinary result");
   assertFastTrace(await testTrace, "fast Test");
   assert.equal(await testButton.getAttribute("aria-busy"), null, "fast Test no longer announces busy after its ordinary result");
+  assert.equal(await testButton.evaluate(node => document.activeElement === node), true, "terminal keyboard Test completion preserves focus on its enabled action");
   await assertLoadingVisual(testButton, {visible: false, motion: false, label: "fast Test after completion"});
 
   const runTrace = traceFastPendingVisual(page, runLabel);
   await runButton.focus();
   await page.keyboard.press("Enter");
   await assertNamedRunResult(page, "fixture");
+  assert.equal(await runButton.evaluate(node => document.activeElement === node), true, "terminal keyboard Run completion preserves focus on its enabled action before intentional tab navigation");
   const consoleTab = page.getByRole("tab", {name: "Console", exact: true});
   await consoleTab.click();
+  assert.equal(await consoleTab.evaluate(node => document.activeElement === node), true, "intentional Console navigation receives focus after the completed Run assertion");
   const consolePanel = page.getByRole("tabpanel", {name: "Console", exact: true});
   assert.match(await consolePanel.innerText(), /fast-run/, "fast Run keeps its log distinct in Console");
   assert.doesNotMatch(await consolePanel.innerText(), /\bActual\b|\bFixture\b/, "fast Run Console does not duplicate Result fields");
@@ -566,24 +569,58 @@ test("CatTasks renders accessible editor controls and Output across responsive w
   }
 });
 
+test("CatTasks keeps both editor actions and Output in the unscrolled first fold across the supported theme envelope", {timeout: 75_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  try {
+    for (const theme of ["Light", "Dark", "Khorne", "Nurgle", "Slaanesh", "Tzeentch"]) {
+      const context = await browser.newContext({viewport: {width: 1366, height: 768}, reducedMotion: "reduce"});
+      try {
+        const page = await context.newPage();
+        await page.addInitScript(selectedTheme => {
+          if (window.top === window) localStorage.setItem("cattasks-theme", selectedTheme);
+        }, theme.toLowerCase());
+        const diagnostics = await prepare(page);
+        await page.locator(`[data-cattasks-theme='${theme.toLowerCase()}']`).waitFor({state: "visible"});
+        await page.waitForFunction(() => window.monaco?.editor.getModels().some(model => model.uri.path === "/solution-editor-fixture.js") === true);
+        for (const [width, height] of [[1366, 768], [1440, 900]]) {
+          await page.setViewportSize({width, height});
+          const fold = await page.evaluate(() => ({scrollY: window.scrollY, controls: ["Test solution", "Run Code", "taskOutputHeading"].map(key => {
+            const node = key === "taskOutputHeading" ? document.getElementById(key) : document.querySelector(`button[aria-label='${key}']`);
+            const rect = node?.getBoundingClientRect();
+            return rect && {left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height};
+          })}));
+          assert.equal(fold.scrollY, 0, `${theme} does not require document scrolling to expose the initial workspace at ${width}×${height}`);
+          assert.equal(fold.controls.length, 3, `${theme} exposes both actions and Output at ${width}×${height}`);
+          assert.ok(fold.controls.every(rect => rect && rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.top >= 0 && rect.right <= width && rect.bottom <= height), `${theme} keeps Test, Run, and Output fully visible in the actual first viewport at ${width}×${height}`);
+        }
+        assert.deepEqual(diagnostics, {console: [], page: [], request: [], response: [], catalogRequests: [`GET ${new URL("/task-catalog.v1.json", baseUrl).href}`]}, `${theme} first-fold checks stay within the inert catalogue route without browser diagnostics and make one catalogue request`);
+      } finally {
+        await context.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 test("CatTasks keeps full Test solution and Run labels rendered, focusable, and contrast-safe in the approved theme envelope", {timeout: 120_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1600, height: 1000}, reducedMotion: "reduce"});
   const page = await context.newPage();
   try {
     const diagnostics = await prepare(page);
-    async function selectTheme(name) {
+    const selectTheme = async name => {
       const trigger = page.getByRole("button", {name: /Choose theme.*current:/i});
       if ((await trigger.getAttribute("aria-expanded")) !== "true") await trigger.click();
       await page.getByRole("group", {name: "Themes", exact: true}).getByRole("button", {name, exact: true}).click();
       await page.locator(`[data-cattasks-theme='${name.toLowerCase()}']`).waitFor({state: "visible"});
-    }
-    async function selectGothic() {
+    };
+    const selectGothic = async () => {
       const trigger = page.getByRole("button", {name: /Choose theme.*current:/i});
       if ((await trigger.getAttribute("aria-expanded")) !== "true") await trigger.click();
       await page.getByRole("group", {name: "Header construction", exact: true}).getByRole("button", {name: "Gothic", exact: true}).click();
       await page.getByRole("group", {name: "Header construction", exact: true}).getByRole("button", {name: "Gothic", exact: true}).waitFor();
-    }
+    };
     for (const theme of ["Light", "Dark", "Nurgle"]) {
       await selectTheme(theme);
       if (theme === "Nurgle") await selectGothic();
@@ -1142,6 +1179,7 @@ test("CatTasks Tzeentch Industrial keeps the registered header art exposed throu
     await page.keyboard.press("Enter");
     const back = page.getByRole("button", {name: "Back to task", exact: true});
     await back.waitFor({state: "visible"});
+    await page.mouse.move(0, 0);
     const catalogueHeader = page.locator("[data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial'][data-v146-mode='catalogue']");
     const catalogueHeaderBottom = await catalogueHeader.evaluate(node => node.getBoundingClientRect().bottom);
     assert.ok(Math.abs(catalogueHeaderBottom - taskHeaderBottom) <= 1, "Tzeentch Industrial Task and catalogue share one aligned header baseline");
@@ -1155,6 +1193,7 @@ test("CatTasks Tzeentch Industrial keeps the registered header art exposed throu
       const center = {x: box.left + box.width / 2, y: box.top + box.height / 2};
       const centerHit = document.elementFromPoint(center.x, center.y);
       return {
+        hovered: native.matches(":hover"),
         backgroundColor: style.backgroundColor,
         backgroundImage: style.backgroundImage,
         borderColor: style.borderColor,
@@ -1165,6 +1204,7 @@ test("CatTasks Tzeentch Industrial keeps the registered header art exposed throu
         art: {width: art.width, height: art.height},
       };
     });
+    assert.equal(catalogueBack.hovered, false, "Tzeentch Industrial catalogue Back is unhovered before its resting native face is read");
     assert.equal(catalogueBack.backgroundImage, "none", "Tzeentch Industrial catalogue Back leaves the registered control painting visible");
     assert.match(catalogueBack.backgroundColor, /rgba?\(0,\s*0,\s*0,\s*0\)/, "Tzeentch Industrial catalogue Back keeps a transparent native face");
     assert.match(catalogueBack.borderColor, /rgba?\(0,\s*0,\s*0,\s*0\)/, "Tzeentch Industrial catalogue Back keeps a transparent native border");

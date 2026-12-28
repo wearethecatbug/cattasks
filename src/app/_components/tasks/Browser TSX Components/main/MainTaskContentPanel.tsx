@@ -1,5 +1,5 @@
 'use client';
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import styles from './MainTaskContentPanel.module.css';
 import {useTaskContext} from '../../context/TaskProvider';
 import MainBtnShowSolution from './MainBtnShowSolution';
@@ -18,7 +18,7 @@ function getDeclaredBuiltInExamples(
     taskId: string,
     entryPoint: string,
     description: string,
-): readonly DeclaredBuiltInExample[] | undefined {
+): Readonly<{examples: readonly DeclaredBuiltInExample[]; fragment: string}> | undefined {
     if (!Object.prototype.hasOwnProperty.call(declaredBuiltInExamples, taskId)) return undefined;
 
     const examples = declaredBuiltInExamples[taskId];
@@ -26,12 +26,21 @@ function getDeclaredBuiltInExamples(
     const matchesTaskDefinition = examples.every(example => example.input.startsWith(`${entryPoint}(`))
         && description.endsWith(declaredFragment);
 
-    return matchesTaskDefinition ? examples : undefined;
+    return matchesTaskDefinition ? {examples, fragment: declaredFragment} : undefined;
+}
+
+function getStarterSignature(starterCode: string | undefined): string | undefined {
+    const firstLine = starterCode?.split(/\r?\n/, 1)[0]?.trim();
+    return firstLine?.match(/^function\s+[A-Za-z_$][A-Za-z0-9_$]*\([^\n]*\)\s*\{$/)
+        ? firstLine.slice(0, -1).trimEnd()
+        : undefined;
 }
 
 export default function MainTaskContentPanel({className, ...rest}: Props) {
     const [isMinimized, setIsMinimized] = useState(false);
     const [revealedHints, setRevealedHints] = useState<{taskId: string | undefined; count: number}>({taskId: undefined, count: 0});
+    const [hiddenHints, setHiddenHints] = useState<{taskId: string | undefined; indexes: readonly number[]}>({taskId: undefined, indexes: []});
+    const [previousContentTab, setPreviousContentTab] = useState<'description' | 'hint' | 'mySolution'>('description');
     const {theme} = useCatTasksTheme();
 
     const {
@@ -56,6 +65,7 @@ export default function MainTaskContentPanel({className, ...rest}: Props) {
         ? Math.min(revealedHints.count, hints.length)
         : 0;
     const hasRevealedAllHints = hints.length > 0 && visibleHintCount === hints.length;
+    const isHintHidden = (index: number) => hiddenHints.taskId === selectedTask?.id && hiddenHints.indexes.includes(index);
     const catalogueRow = selectedTask
         ? catalogueRows.find(row => row.id === selectedTask.id)
         : undefined;
@@ -64,14 +74,22 @@ export default function MainTaskContentPanel({className, ...rest}: Props) {
         ? {input: `${selectedTask.entryPoint}(${firstTest.args.map(value => JSON.stringify(value)).join(', ')})`, output: JSON.stringify(firstTest.expected)}
         : null;
     const isCurrentCustomTask = Boolean(selectedTask && customTasks.some(task => task.id === selectedTask.id));
-    const builtInExamples = selectedTask && !isCurrentCustomTask
+    const declaredBuiltInExamplesForTask = selectedTask && !isCurrentCustomTask
         ? getDeclaredBuiltInExamples(selectedTask.id, selectedTask.entryPoint, selectedTask.description)
         : undefined;
-    const displayExamples: readonly DeclaredBuiltInExample[] = builtInExamples
+    // Only remove the exact, declared catalogue fragment which is rendered as
+    // structured examples below. Slice preserves every other UTF-16 code unit.
+    const visibleDescriptionText = declaredBuiltInExamplesForTask
+        ? descriptionText.slice(0, -declaredBuiltInExamplesForTask.fragment.length)
+        : descriptionText;
+    const displayExamples: readonly DeclaredBuiltInExample[] = declaredBuiltInExamplesForTask?.examples
         ?? (firstTestExample ? [firstTestExample] : []);
+    const starterSignature = getStarterSignature(selectedTask?.starterCode);
 
     const minimizeButtonRef = useRef<HTMLButtonElement | null>(null);
-    const shouldRestoreToggleFocus = useRef(false);
+    const panelRef = useRef<HTMLDivElement | null>(null);
+    const pendingFocus = useRef<'toggle' | 'editor' | 'reader-control' | null>(null);
+    const restoreReaderControlOnExpand = useRef(false);
 
     const taskDescriptionPreElementRef =
         useRef<HTMLPreElement | null>(null);
@@ -81,11 +99,11 @@ export default function MainTaskContentPanel({className, ...rest}: Props) {
     }
 
     useEffect(() => {
-        if (!selectedTask) {
+        if (!selectedTask?.id) {
             return;
         }
 
-        // После отрисовки переносим фокус на описание
+        // Move focus after the selected task has rendered so screen readers announce its description.
         requestAnimationFrame(() => {
             const taskDescriptionElement = taskDescriptionPreElementRef.current;
             if (taskDescriptionElement) {
@@ -96,18 +114,97 @@ export default function MainTaskContentPanel({className, ...rest}: Props) {
 
     useEffect(() => {
         setRevealedHints({taskId: selectedTask?.id, count: 0});
+        setHiddenHints({taskId: selectedTask?.id, indexes: []});
+        setPreviousContentTab('description');
     }, [selectedTask?.id]);
 
-    useEffect(() => {
-        if (!shouldRestoreToggleFocus.current) return;
+    useLayoutEffect(() => {
+        const focusTarget = pendingFocus.current;
+        if (!focusTarget) return;
+
+        if (focusTarget === 'editor') {
+            const workspace = panelRef.current?.closest('[data-cattasks-workspace]');
+            const focusReadyEditor = () => {
+                const editor = workspace?.querySelector<HTMLElement>('[aria-label="User JavaScript code"]');
+                if (!editor || editor.offsetWidth === 0) return false;
+
+                editor.focus({preventScroll: true});
+                return document.activeElement === editor;
+            };
+            if (focusReadyEditor()) {
+                pendingFocus.current = null;
+                return;
+            }
+
+            const fallback = minimizeButtonRef.current;
+            if (!workspace || !fallback) {
+                pendingFocus.current = null;
+                return;
+            }
+
+            fallback.focus({preventScroll: true});
+            if (document.activeElement !== fallback) {
+                pendingFocus.current = null;
+                return;
+            }
+
+            let observer: MutationObserver | null = null;
+            const cleanup = () => {
+                observer?.disconnect();
+                fallback.removeEventListener('blur', cleanup);
+            };
+            observer = new MutationObserver(() => {
+                if (document.activeElement !== fallback) {
+                    cleanup();
+                    return;
+                }
+
+                if (!focusReadyEditor()) return;
+                cleanup();
+            });
+
+            fallback.addEventListener('blur', cleanup, {once: true});
+            observer.observe(workspace, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['aria-hidden', 'class', 'hidden', 'style'],
+            });
+            pendingFocus.current = null;
+            return cleanup;
+        }
+
+        pendingFocus.current = null;
+
+        if (focusTarget === 'reader-control') {
+            const selectedReaderControl = panelRef.current?.querySelector<HTMLButtonElement>(`[data-content-tab="${khorneSelectedTab}"]`)
+                ?? panelRef.current?.querySelector<HTMLButtonElement>('[aria-pressed="true"]:not(:disabled)');
+            if (selectedReaderControl) {
+                selectedReaderControl.focus();
+                return;
+            }
+        }
 
         minimizeButtonRef.current?.focus();
-        shouldRestoreToggleFocus.current = false;
-    }, [isMinimized]);
+    }, [activeContentTab, isMinimized, khorneSelectedTab, selectedTask?.id]);
 
     const handleToggleMinimize = () => {
-        shouldRestoreToggleFocus.current = true;
+        if (isMinimized && restoreReaderControlOnExpand.current) {
+            pendingFocus.current = 'reader-control';
+            restoreReaderControlOnExpand.current = false;
+        } else {
+            pendingFocus.current = 'toggle';
+        }
         setIsMinimized(prev => !prev);
+    };
+
+    const handleStartCoding = () => {
+        const taskId = selectedTask?.id;
+        if (!taskId) return;
+
+        restoreReaderControlOnExpand.current = true;
+        pendingFocus.current = 'editor';
+        setIsMinimized(true);
     };
 
     const handleShowDescription = () => {
@@ -115,6 +212,13 @@ export default function MainTaskContentPanel({className, ...rest}: Props) {
     };
     const handleShowSolution = () => {
         if (!isTaskSelected) return;
+        if (activeContentTab === 'solution') {
+            selectContentTab(previousContentTab);
+            return;
+        }
+        if (activeContentTab === 'description' || activeContentTab === 'hint' || activeContentTab === 'mySolution') {
+            setPreviousContentTab(activeContentTab);
+        }
         selectContentTab('solution');
     };
     const handleShowInfo = () => {
@@ -129,6 +233,15 @@ export default function MainTaskContentPanel({className, ...rest}: Props) {
         setRevealedHints(current => current.taskId === selectedTask?.id
             ? {...current, count: Math.min(current.count + 1, hints.length)}
             : {taskId: selectedTask?.id, count: Math.min(1, hints.length)});
+    };
+    const handleToggleHint = (index: number) => {
+        if (!selectedTask?.id) return;
+        setHiddenHints(current => {
+            const indexes = current.taskId === selectedTask.id ? current.indexes : [];
+            return indexes.includes(index)
+                ? {taskId: selectedTask.id, indexes: indexes.filter(item => item !== index)}
+                : {taskId: selectedTask.id, indexes: [...indexes, index]};
+        });
     };
 
     const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
@@ -149,6 +262,7 @@ export default function MainTaskContentPanel({className, ...rest}: Props) {
 
     return (
         <div
+            ref={panelRef}
             className={combineClassNames(styles.root, isMinimized && styles.min, className)}
             data-task-collapsed={isMinimized || undefined}
             {...rest}
@@ -240,8 +354,8 @@ export default function MainTaskContentPanel({className, ...rest}: Props) {
                     aria-hidden={isMinimized}
                     inert={isMinimized}
                 >
-                    {activeContentTab === 'solution' && (
-                        <div className={combineClassNames(styles.contentContainerFrame, styles.taskSolutionContainer)} role={useKhorneTabs ? 'region' : undefined} aria-label={useKhorneTabs ? 'Reference solution' : undefined}>
+                    <div id="referenceSolution" hidden={activeContentTab !== 'solution'} className={combineClassNames(styles.contentContainerFrame, styles.taskSolutionContainer)} role={useKhorneTabs ? 'region' : undefined} aria-label={useKhorneTabs ? 'Reference solution' : undefined}>
+                        {activeContentTab === 'solution' && (
                             <div className={styles.editorHost}>
                                 {solutions.length ? (
                                     solutions.map(solution => <MainTaskSolutionEditor key={solution.id} value={sanitizeSolutionText(solution.code)} solution={solution}/>)
@@ -249,14 +363,15 @@ export default function MainTaskContentPanel({className, ...rest}: Props) {
                                     <MainTaskSolutionEditor value={sanitizeSolutionText(selectedTask?.solution ?? '')}/>
                                 )}
                             </div>
-                        </div>
-                    )}
+                        )}
+                    </div>
 
                     {activeContentTab === 'description' && (
                         <div
                             className={combineClassNames(styles.contentContainerFrame, styles.taskDescriptionContainer)}>
                             <div className={styles.descriptionBody}>
                                 <h2 className={styles.challengeHeading}>The challenge</h2>
+                                {starterSignature ? <p className={styles.functionSignature}><span>Function signature</span><code>{starterSignature}</code></p> : null}
                                 {selectedTask?.difficulty || catalogueRow ? (
                                     <dl className={styles.taskMetadata}>
                                         {selectedTask?.difficulty ? <div><dt>Difficulty</dt><dd>{selectedTask.difficulty}</dd></div> : null}
@@ -269,13 +384,14 @@ export default function MainTaskContentPanel({className, ...rest}: Props) {
                                     className={styles.taskDescriptionPre}
                                     aria-label={isTaskSelected ? 'Описание задачи' : 'Нет выбранной задачи'}
                                 >
-                                    {descriptionText}
+                                    {visibleDescriptionText}
                                 </pre>
                                 {displayExamples.length ? (
                                     <section className={styles.example} aria-labelledby="taskExampleHeading">
                                         <h3 id="taskExampleHeading">Examples</h3>
                                         <div className={styles.exampleCards}>
-                                            {displayExamples.map((example, index) => <dl key={`${example.input}-${index}`} className={styles.exampleCard}>
+                                            {displayExamples.map((example, index) => <dl key={`${example.input}-${index}`} className={styles.exampleCard} aria-label={`Example ${index + 1}`}>
+                                                <div className={styles.exampleNumber}><dt>Example</dt><dd>{index + 1}</dd></div>
                                                 <div><dt>Input</dt><dd><code>{example.input}</code></dd></div>
                                                 <div><dt>Output</dt><dd><code>{example.output}</code></dd></div>
                                             </dl>)}
@@ -298,12 +414,19 @@ export default function MainTaskContentPanel({className, ...rest}: Props) {
                                 {hints.length ? (
                                     <>
                                         <div className={styles.hintList}>
-                                            {hints.slice(0, visibleHintCount).map((hint, index) => (
-                                                <article key={index} className={styles.hint}>
-                                                    <h3 className={styles.hintLabel}>Hint {index + 1}</h3>
-                                                    <p>{hint}</p>
-                                                </article>
-                                            ))}
+                                            {hints.slice(0, visibleHintCount).map((hint, index) => {
+                                                const hidden = isHintHidden(index);
+                                                const hintId = `taskHint-${index + 1}`;
+                                                return <article key={index} className={styles.hint}>
+                                                    <div className={styles.hintLabelRow}>
+                                                        <h3 className={styles.hintLabel}>Hint {index + 1}</h3>
+                                                        <button type="button" className={styles.hintToggle} onClick={() => handleToggleHint(index)} aria-expanded={!hidden} aria-controls={hintId}>
+                                                            {hidden ? `Show hint ${index + 1}` : `Hide hint ${index + 1}`}
+                                                        </button>
+                                                    </div>
+                                                    <p id={hintId} hidden={hidden}>{hint}</p>
+                                                </article>;
+                                            })}
                                         </div>
                                         <button
                                             type="button"
@@ -321,14 +444,22 @@ export default function MainTaskContentPanel({className, ...rest}: Props) {
 
                     {activeContentTab === 'mySolution' && selectedTask && <MainTaskSavedSolution/>}
                 </div>
+                {!isMinimized && isTaskSelected && (
+                    <button type="button" className={styles.startCoding} onClick={handleStartCoding}>
+                        Start coding
+                    </button>
+                )}
                 {!isMinimized && (
                     <div className={styles.solutionDisclosure}>
-                        <p className={styles.solutionDisclosureHint}>Compare your approach with the reference when you&apos;re ready.</p>
+                        {activeContentTab === 'solution'
+                            ? <p className={combineClassNames(styles.solutionDisclosureHint, styles.solutionDisclosureHintOpen)}>Reference solution is open. Press again to hide solution.</p>
+                            : <p className={styles.solutionDisclosureHint}>Compare your approach with the reference when you&apos;re ready.</p>}
                         <MainBtnShowSolution
                             isActive={activeContentTab === 'solution'}
                             isDisabled={!isTaskSelected}
                             onClick={handleShowSolution}
                             className={styles.mainBtnSolution}
+                            controlsId="referenceSolution"
                         />
                     </div>
                 )}
