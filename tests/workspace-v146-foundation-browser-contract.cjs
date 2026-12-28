@@ -793,6 +793,14 @@ test("Tzeentch Industrial integrates Appearance into each live header rail witho
 
     for (const width of [320, 360, 430, 622, 700, 834, 1600]) {
       await page.setViewportSize({width, height: 1100});
+      // Wait for the workspace resize measurement to reach the painted width.
+      await page.waitForFunction(() => {
+        const workspace = document.querySelector("[data-cattasks-workspace]");
+        const measured = workspace?.getAttribute("data-cattasks-workspace");
+        return measured !== null && measured !== undefined
+          && Math.abs(Number(measured) - Math.floor(workspace.getBoundingClientRect().width)) <= 1;
+      });
+      await settle(page);
       const taskFrame = await assertViewportFrame(page, width, `Tzeentch Industrial Task`);
       const taskHeader = page.locator("[data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial'][data-v146-mode='task']");
       await taskHeader.waitFor({state: "visible"});
@@ -859,13 +867,7 @@ test("Tzeentch Industrial integrates Appearance into each live header rail witho
       const header = page.locator(`[data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='${nextConstruction.toLowerCase()}'][data-v146-mode='task']`);
       await header.waitFor({state: "visible"});
       await chooser.waitFor({state: "visible"});
-      await page.waitForFunction(expected => {
-        const active = document.activeElement;
-        return active instanceof HTMLButtonElement
-          && active.textContent?.trim() === expected
-          && active.getAttribute("aria-pressed") === "true"
-          && active.closest('[role="group"][aria-label="Header construction"]') !== null;
-      }, nextConstruction, {timeout: 5_000});
+      await waitForFocus(page, constructionChoices.getByRole("button", {name: nextConstruction, exact: true}), `Tzeentch retains focus on ${nextConstruction} after activation`);
       assert.equal(await page.getByRole("button", {name: /Choose theme.*current:/i}).count(), 1, `Tzeentch ${nextConstruction} Task keeps one accessible Appearance control after rehosting`);
       assert.equal(await header.getByRole("button", {name: /Choose theme.*current:/i}).count(), nextConstruction === "Industrial" ? 1 : 0, `Tzeentch ${nextConstruction} Task uses the documented ${nextConstruction === "Industrial" ? "integrated" : "standalone"} Appearance placement`);
       assert.equal(await constructionChoices.getByRole("button", {name: nextConstruction, exact: true}).getAttribute("aria-pressed"), "true", `Tzeentch ${nextConstruction} exposes its live selected construction`);

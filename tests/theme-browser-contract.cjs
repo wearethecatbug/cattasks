@@ -137,6 +137,38 @@ async function themeTrigger(page) {
   return control;
 }
 
+async function assertCompactHeaderTargets(page, theme, originalViewport) {
+  const formerX = theme === "Nurgle" ? [285, 355, 395] : [278, 348, 388];
+  for (const [index, width] of [320, 390, 430].entries()) {
+    await page.setViewportSize({width, height: 844}); await nextPaint(page);
+    const appearance = await themeTrigger(page);
+    const next = page.getByRole("button", {name: "Select next task", exact: true});
+    assert.equal(await next.count(), 1, `${theme} ${width}px exposes one Next task control`);
+    assert.equal(await next.isEnabled(), true, `${theme} ${width}px Next task is enabled for the fixture`);
+    const result = await appearance.evaluate((a, {nextElement, x}) => {
+      const rect = element => {
+        const {left, right, top, bottom, width, height} = element.getBoundingClientRect();
+        return {left, right, top, bottom, width, height};
+      };
+      const b = nextElement, ar = rect(a), br = rect(b);
+      const owner = (x, y) => {
+        const hit = document.elementFromPoint(x, y);
+        return a.contains(hit) ? "appearance" : b.contains(hit) ? "next" : "other";
+      };
+      const inside = (r, x, y) => x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+      const former = [52.5, 53.5].map(y => ({y, expected: inside(ar, x, y) ? "appearance" : inside(br, x, y) ? "next" : "other", actual: owner(x, y)}));
+      return {appearance: ar, next: br, appearanceCenter: owner((ar.left + ar.right) / 2, (ar.top + ar.bottom) / 2), nextCenter: owner((br.left + br.right) / 2, (br.top + br.bottom) / 2), former};
+    }, {nextElement: await next.elementHandle(), x: formerX[index]});
+    const {appearance: a, next: b} = result;
+    assert.ok(a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0, `${theme} ${width}px both targets have visible bounds`);
+    assert.ok(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top, `${theme} ${width}px interactive bounds do not intersect: ${JSON.stringify(result)}`);
+    assert.equal(result.appearanceCenter, "appearance", `${theme} ${width}px Appearance owns its center hit`);
+    assert.equal(result.nextCenter, "next", `${theme} ${width}px Next owns its center hit`);
+    for (const point of result.former) assert.equal(point.actual, point.expected, `${theme} ${width}px former intersection at y=${point.y} resolves to its current target`);
+  }
+  await page.setViewportSize(originalViewport); await nextPaint(page);
+}
+
 async function chooseTheme(page, name) {
   const trigger = await themeTrigger(page);
   await trigger.click();
@@ -691,6 +723,7 @@ test("Nurgle is the fourth native choice with real Task/catalogue state, one rai
     await page.locator("[data-cattasks-theme='nurgle']").waitFor();
     await expectCurrentTheme(page, "Nurgle");
     assert.equal(await page.evaluate(key => localStorage.getItem(key), themeStorageKey), "nurgle", "the native Nurgle choice persists the valid preference");
+    await assertCompactHeaderTargets(page, "Nurgle", {width: 2560, height: 1200});
     const taskHeader = page.locator(`header${nurgle}[data-v146-header][data-khorne-header='task']`);
     const taskRail = page.locator(`${nurgle}[data-khorne-rail]`);
     assert.equal(await taskHeader.count(), 1, "Nurgle Task has one integrated live header");
@@ -2012,6 +2045,7 @@ test("Tzeentch is the sixth native theme with real v146 Task and catalogue surfa
     await page.locator("[data-cattasks-theme='tzeentch']").waitFor();
     await expectCurrentTheme(page, "Tzeentch");
     assert.equal(await page.evaluate(key => localStorage.getItem(key), themeStorageKey), "tzeentch", "the sixth native choice persists its valid preference");
+    await assertCompactHeaderTargets(page, "Tzeentch", {width: 1600, height: 1000});
 
     const taskHeader = page.locator(`header${variant}[data-v146-header][data-khorne-header='task']`);
     const taskArtwork = await v146Artwork(taskHeader, "Tzeentch Task");

@@ -100,7 +100,7 @@ export default function V146Header(props: Props) {
         : 'Back to task';
     const appearance = props.mode === 'catalogue' && back
         ? [Math.min(layout.width - 56, back[0] + back[2] + 8), back[1], 44, 44] as Rect
-        : [layout.width - 56, 10, 44, 44] as Rect;
+        : [layout.width - 56, props.construction === 'industrial' && layout.width <= 680 ? 6 : 10, 44, 44] as Rect;
     const decor = (layout as typeof layout & {decor?: {crest?: Rect; catalogCrown?: Rect}; rects: Record<string, Rect | undefined>}).decor;
     const crest = decor?.crest ?? rects.crest;
     const ambientPaints: readonly AmbientPaint[] = (() => {
