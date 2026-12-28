@@ -1326,10 +1326,9 @@ test("Tzeentch Industrial catalogue management remains fully reachable at 320px"
     const label = page.locator("label").filter({hasText: "Import tasks JSON"}).first();
     const exportTasks = page.getByRole("button", {name: "Export tasks", exact: true});
     const contextText = page.getByText("Task number, title, topic, description", {exact: true});
-    const targets = [["Search", search], ["New task", newTask], ["Import", label], ["Export", exportTasks]];
+    const targets = [["Search", search], ["New task", newTask], ["Import", label], ["Export", exportTasks], ["Task number context", contextText]];
     await Promise.all(targets.map(([, target]) => target.waitFor({state: "visible"})));
     // Measure all initial geometry before focus or scrolling can mask clipping.
-    if (await contextText.isVisible()) targets.push(["Task number context", contextText]);
     const boxes = [];
     for (const [name, target] of targets) {
       const geometry = await target.evaluate(node => {
@@ -1367,7 +1366,7 @@ test("Tzeentch Industrial catalogue management remains fully reachable at 320px"
       assert.ok(a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1, `${a.name} and ${b.name} do not overlap`);
     }
     const contextBox = boxes.find(box => box.name === "Task number context");
-    if (contextBox) for (const rect of contextBox.textRects) for (const control of boxes.filter(box => box !== contextBox)) {
+    for (const rect of contextBox.textRects) for (const control of boxes.filter(box => box !== contextBox)) {
       assert.ok(rect.right <= control.left + 1 || control.right <= rect.left + 1 || rect.bottom <= control.top + 1 || control.bottom <= rect.top + 1, `Task number context text and ${control.name} do not overlap: ${JSON.stringify({rect, control})}`);
     }
     for (const [name, target] of targets.filter(([name]) => name !== "Task number context")) {
@@ -1381,7 +1380,7 @@ test("Tzeentch Industrial catalogue management remains fully reachable at 320px"
       });
       assert.ok(hits.every(hit => hit.reachable), `${name} edge and center hits: ${JSON.stringify(hits)}`);
     }
-    await search.focus();
+    await focusWithKeyboard(page, search, "Tzeentch Industrial Search at 320px");
     for (const [index, [name, target]] of [["Search", search], ["New task", newTask], ["Import", file], ["Export", exportTasks]].entries()) {
       if (index > 0) await page.keyboard.press("Tab");
       assert.equal(await target.evaluate(node => node === document.activeElement), true, `${name} is the expected Tab destination`);
