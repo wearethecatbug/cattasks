@@ -257,6 +257,20 @@ async function waitForCanvasPaint(page, canvas, label) {
   assert.fail(`${label}: local Tyranid canvas never produced rendered pixels`);
 }
 
+async function assertNoTyranidCanvas(strip, label) {
+  const canvas = (await tyranidHost(strip)).locator("canvas");
+  await canvas.waitFor({state: "detached", timeout: 10_000});
+  assert.equal(await canvas.count(), 0, `${label}: no Tyranid canvas is initialized or drawable while ineligible`);
+}
+
+async function setDocumentHidden(page, hidden) {
+  await page.evaluate(value => {
+    Object.defineProperty(document, "hidden", {configurable: true, value});
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
 async function dropAt(page, strip, ratio) {
   await strip.scrollIntoViewIfNeeded();
   const before = await strip.locator("[data-pet='food']").evaluateAll(nodes => nodes.map(node => Number(node.dataset.petPosition)));
@@ -310,9 +324,9 @@ async function renderedCentre(page, canvas) {
   };
 }
 
-test("Tyranid Pixi is a local non-intercepting visual layer in every Chaos Task and All tasks layout", {timeout: 180_000}, async () => {
+test("Tyranid Pixi is a local non-intercepting visual layer in every enabled Chaos Task and All tasks layout", {timeout: 180_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
-  const context = await browser.newContext({viewport: {width: 390, height: 844}, reducedMotion: "reduce"});
+  const context = await browser.newContext({viewport: {width: 390, height: 844}, reducedMotion: "no-preference"});
   const page = await context.newPage();
   try {
     const {diagnostics, strip} = await prepare(context, page);
@@ -452,9 +466,9 @@ test("Tyranid keeps native Feed ordering and makes bite, acid, next-target and p
   }
 });
 
-test("Tyranid local renderer survives reduced motion, controlled visibility and rapid theme cancellation without duplicates", {timeout: 75_000}, async () => {
+test("Tyranid gates its Pixi canvas by eligibility and resumes without changing native Feed behavior", {timeout: 90_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
-  const context = await browser.newContext({viewport: {width: 700, height: 900}, reducedMotion: "reduce"});
+  const context = await browser.newContext({viewport: {width: 700, height: 900}, reducedMotion: "no-preference"});
   const page = await context.newPage();
   const assetPattern = "**/cattasks/themes/shared/tyranid/tyranid-all-actions-v3.png";
   let releaseAsset;
@@ -467,9 +481,15 @@ test("Tyranid local renderer survives reduced motion, controlled visibility and 
     await route.continue();
   };
   try {
-    await context.route(assetPattern, deferAsset);
     const {diagnostics, strip} = await prepare(context, page);
+    await selectTheme(page, "light");
+    await context.route(assetPattern, deferAsset);
     await selectTheme(page, "khorne");
+    await strip.scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => {
+      const box = document.querySelector("[aria-label='Pet feeding strip']")?.getBoundingClientRect();
+      return Boolean(box && box.top < window.innerHeight && box.bottom > 0);
+    }, undefined, {timeout: 10_000});
     const heldRoute = await Promise.race([
       assetRequest,
       new Promise((_, reject) => setTimeout(() => reject(new Error("Tyranid sprite request was not reached")), 10_000)),
@@ -481,23 +501,86 @@ test("Tyranid local renderer survives reduced motion, controlled visibility and 
     assert.equal(await (await tyranidHost(strip)).count(), 0, "late local sprite completion cannot resurrect an unmounted Tyranid host");
     await context.unroute(assetPattern, deferAsset);
     await selectTheme(page, "tzeentch");
-    await assertTyranidLayer(strip, "reduced-motion initial");
-    // Controlled browser-hidden approximation. The component observes the real
-    // visibilitychange event and document.hidden value; this is deliberately not
-    // presented as proof of an operating-system window minimisation.
-    await page.evaluate(() => {
-      Object.defineProperty(document, "hidden", {configurable: true, value: true});
-      document.dispatchEvent(new Event("visibilitychange"));
-      Object.defineProperty(document, "hidden", {configurable: true, value: false});
-      document.dispatchEvent(new Event("visibilitychange"));
-    });
+    const feed = strip.getByRole("button", {name: "Feed pet", exact: true});
+    const initial = await assertTyranidLayer(strip, "eligible initial");
+    await waitForCanvasPaint(page, initial.canvas, "eligible initial");
+
+    await page.emulateMedia({reducedMotion: "reduce"});
+    await assertNoTyranidCanvas(strip, "reduced-motion preference");
+    await feed.focus();
+    await feed.press("Enter");
+    await strip.locator("[data-pet='food']").waitFor({state: "attached", timeout: 2_000});
+    assert.equal(await feed.evaluate(element => document.activeElement === element), true, "Feed remains keyboard-operable while reduced motion disables Pixi");
+
+    await page.emulateMedia({reducedMotion: "no-preference"});
+    const resumedAfterReduced = await assertTyranidLayer(strip, "reduced-motion resume");
+    await waitForCanvasPaint(page, resumedAfterReduced.canvas, "reduced-motion resume");
+
+    await setDocumentHidden(page, true);
+    await assertNoTyranidCanvas(strip, "controlled hidden document");
+    await setDocumentHidden(page, false);
+    const resumedAfterHidden = await assertTyranidLayer(strip, "controlled visible document resume");
+    await waitForCanvasPaint(page, resumedAfterHidden.canvas, "controlled visible document resume");
+
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForFunction(() => {
+      const strip = document.querySelector("[aria-label='Pet feeding strip']");
+      const box = strip?.getBoundingClientRect();
+      return Boolean(box && (box.bottom <= 0 || box.top >= window.innerHeight));
+    }, undefined, {timeout: 10_000});
+    await assertNoTyranidCanvas(strip, "PetStrip outside the viewport");
+    await strip.scrollIntoViewIfNeeded();
+    const resumedAfterViewport = await assertTyranidLayer(strip, "PetStrip viewport re-entry");
+    await waitForCanvasPaint(page, resumedAfterViewport.canvas, "PetStrip viewport re-entry");
+
+    const appearance = page.getByRole("button", {name: /Choose theme \(current:/});
+    await appearance.click();
+    const motion = page.getByRole("button", {name: "Motion", exact: true});
+    assert.equal(await motion.getAttribute("aria-pressed"), "true", "Motion begins enabled for the eligibility contract");
+    await motion.click();
+    await appearance.click();
+    await assertNoTyranidCanvas(strip, "Motion-off preference");
+    await feed.press("Enter");
+    assert.ok(await strip.locator("[data-pet='food']").count() >= 1, "Feed remains functional while Motion-off disables Pixi");
+    await appearance.click();
+    await motion.click();
+    await appearance.click();
+    const resumedAfterMotion = await assertTyranidLayer(strip, "Motion-on resume");
+    await waitForCanvasPaint(page, resumedAfterMotion.canvas, "Motion-on resume");
+
     for (const theme of ["nurgle", "light", "slaanesh", "dark", "tzeentch"]) {
       await selectTheme(page, theme);
       if (capybaraThemes.includes(theme)) assert.equal(await (await tyranidHost(strip)).count(), 0, `${theme}: cancelled/unmounted Tyranid host is absent`);
-      else assert.equal(await (await tyranidHost(strip)).count(), 1, `${theme}: remounted Tyranid host is singular`);
+      else await assertTyranidLayer(strip, `${theme}: remounted Tyranid host`);
     }
-    await assertTyranidLayer(strip, "reduced-motion final");
+    await assertTyranidLayer(strip, "eligibility final");
     assertCleanDiagnostics(diagnostics, {allowTyranidAbort: true});
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("Tyranid bounds its backing store to DPR 1.5 while preserving an intersecting visible canvas", {timeout: 45_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1040, height: 900}, deviceScaleFactor: 2, reducedMotion: "no-preference"});
+  const page = await context.newPage();
+  try {
+    const {diagnostics, strip} = await prepare(context, page);
+    await selectTheme(page, "khorne");
+    const {canvas} = await assertTyranidLayer(strip, "DPR-two eligible canvas");
+    await waitForCanvasPaint(page, canvas, "DPR-two eligible canvas");
+    const dimensions = await canvas.evaluate(element => ({
+      cssWidth: element.getBoundingClientRect().width,
+      cssHeight: element.getBoundingClientRect().height,
+      backingWidth: element.width,
+      backingHeight: element.height,
+      devicePixelRatio: window.devicePixelRatio,
+    }));
+    assert.equal(dimensions.devicePixelRatio, 2, "the contract exercises a high-DPR browser");
+    assert.ok(dimensions.backingWidth <= Math.ceil(dimensions.cssWidth * 1.5) + 1, `DPR cap limits Tyranid backing width: ${JSON.stringify(dimensions)}`);
+    assert.ok(dimensions.backingHeight <= Math.ceil(dimensions.cssHeight * 1.5) + 1, `DPR cap limits Tyranid backing height: ${JSON.stringify(dimensions)}`);
+    assertCleanDiagnostics(diagnostics);
   } finally {
     await context.close();
     await browser.close();
@@ -583,7 +666,7 @@ test("an active meal keeps its projection with its owning pet through a Chaos an
 
 test("a completed Dark dog meal retains its independent pile clock through a God theme", {timeout: 75_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
-  const context = await browser.newContext({viewport: {width: 1040, height: 900}, reducedMotion: "reduce"});
+  const context = await browser.newContext({viewport: {width: 1040, height: 900}, reducedMotion: "no-preference"});
   const page = await context.newPage();
   try {
     const {diagnostics, strip} = await prepare(context, page);
@@ -652,13 +735,15 @@ test("Tyranid keeps a physical 30px bite anchor after a responsive viewport chan
       const page = await context.newPage();
       const {diagnostics, strip} = await prepare(context, page);
       await selectThemeDuringClock(page, "khorne");
-      const {canvas} = await assertTyranidLayer(strip, "responsive bite anchor");
+      await assertTyranidLayer(strip, "responsive bite anchor");
       await page.clock.install({time: new Date("2026-01-01T00:00:00Z")});
       await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 60_000);
       const feed = strip.getByRole("button", {name: "Feed pet", exact: true});
       await feed.focus();
       await feed.press("Enter");
       await page.setViewportSize({width: 623, height: 900});
+      await strip.scrollIntoViewIfNeeded();
+      const {canvas} = await assertTyranidLayer(strip, "responsive bite anchor after resize");
       await page.clock.runFor(80);
       await advanceUntil(page, () => strip.getAttribute("data-pet-state").then(state => state === "eating"), "Tyranid reaches the resized centre forearm", 20_000, 8);
       const forearm = strip.locator("[data-pet='food'][data-pet-position='50']");

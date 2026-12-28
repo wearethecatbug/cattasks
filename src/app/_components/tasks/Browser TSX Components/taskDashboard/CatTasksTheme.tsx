@@ -18,6 +18,7 @@ export function isWarhammerTheme(theme: CatTasksTheme): theme is WarhammerTheme 
 export type CatTasksThemeContextValue = {
     readonly theme: CatTasksTheme;
     readonly setTheme: (theme: CatTasksTheme) => void;
+    readonly motionEnabled: boolean;
 };
 
 export const CatTasksThemeContext = createContext<CatTasksThemeContextValue | null>(null);

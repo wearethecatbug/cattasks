@@ -1,11 +1,11 @@
 'use client';
 
-import {useEffect, useRef, useState} from 'react';
-import type {Application, CanvasSource, Container, Graphics, ImageSource, Matrix, Sprite, Texture} from 'pixi.js';
+import {useEffect, useLayoutEffect, useRef, useState} from 'react';
+import type {AccessibilitySystemOptions, Application, CanvasSource, Container, Graphics, ImageSource, Matrix, Sprite, Texture} from 'pixi.js';
 import type {CatTasksTheme} from '../../Browser TSX Components/taskDashboard/CatTasksTheme';
 import {measureAmbientGeometry, protectedAmbientElements, type AmbientGeometry, type AmbientPoint, type AmbientRect} from './ambient-anchors';
 import {createBroadButterflyRoute, createFallbackButterflyRoute, type ButterflyRoute} from './butterfly-route';
-import {CreatureMotion} from './creature-motion';
+import {CreatureMotion, type ChaosRenderPolicy} from './creature-motion';
 
 type Props = {theme: CatTasksTheme; motionEnabled: boolean};
 type Pixi = typeof import('pixi.js');
@@ -32,6 +32,60 @@ const palette: Record<CatTasksTheme, readonly [number, number]> = {
     light: [0xffc35b, 0x8db7a2], dark: [0xf1d96f, 0x98ce72], khorne: [0xe66538, 0x922c24],
     nurgle: [0xb4d85e, 0x467a52], slaanesh: [0xeaa1dd, 0xc6c0ed], tzeentch: [0x76d8ff, 0xcd9bff],
 };
+const CHAOS_THEMES = new Set<CatTasksTheme>(['khorne', 'nurgle', 'slaanesh', 'tzeentch']);
+const CHAOS_PAIRS: Readonly<Record<Exclude<CatTasksTheme, 'light' | 'dark'>, readonly [string, string]>> = {
+    khorne: ['juggernaut', 'scorpion'], nurgle: ['puzan', 'mokhovik'], slaanesh: ['fiend', 'moth'], tzeentch: ['familiar', 'screamer'],
+};
+const isChaosTheme = (theme: CatTasksTheme): theme is Exclude<CatTasksTheme, 'light' | 'dark'> => CHAOS_THEMES.has(theme);
+
+/**
+ * Chaos is admitted only into measured side bays. This deliberately lives
+ * beside the dashboard owner: Light/Dark retain their existing free-zone
+ * behavior, while a Chaos renderer is not even created when its full
+ * workspace envelope is unavailable.
+ */
+function chaosPolicy(theme: CatTasksTheme, root: HTMLElement, motionEnabled: boolean): ChaosRenderPolicy | null {
+    if (!isChaosTheme(theme) || !motionEnabled || document.hidden || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return null;
+    if (root.dataset.cattasksPage === 'all-tasks' || window.innerWidth < 900 || window.innerHeight < 740) return null;
+    if (root.querySelector('[data-capybara-compact="true"]')) return null;
+    const workspace = root.querySelector<HTMLElement>('[data-cattasks-workspace-content]');
+    if (!workspace) return null;
+    const rootRect = root.getBoundingClientRect(), workspaceRect = workspace.getBoundingClientRect();
+    if (!rootRect.width || !workspaceRect.width || workspaceRect.left < rootRect.left || workspaceRect.right > rootRect.right) return null;
+    const width = window.innerWidth, leftGutter = workspaceRect.left - rootRect.left, rightGutter = rootRect.right - workspaceRect.right;
+    const desiredPx = width < 1151 ? 48 : width < 1360 ? 60 : width < 1800 ? 68 : 88;
+    const minPx = width < 1151 ? 48 : width < 1360 ? 48 : width < 1800 ? 64 : 48;
+    // Keep complete measured paint, including translucent edge pixels, 16px
+    // from workspace controls. The inert outer viewport edge may use 8px.
+    const slotSize = (gutter: number) => Math.floor(Math.min(desiredPx, gutter - 24));
+    const slot = (side: 'left' | 'right', silhouettePx: number) => side === 'left'
+        ? {x: 8, y: Math.max(8, (window.innerHeight - silhouettePx) / 2), width: leftGutter - 24, height: silhouettePx + 4}
+        : {x: workspaceRect.right - rootRect.left + 16, y: Math.max(8, (window.innerHeight - silhouettePx) / 2), width: rightGutter - 24, height: silhouettePx + 4};
+    const overlapsProtected = (candidate: {x: number; y: number; width: number; height: number}) => protectedAmbientElements(root).some(element => {
+        const rect = element.getBoundingClientRect();
+        const protectedRect = {x: rect.left - rootRect.left - 16, y: rect.top - 16, width: rect.width + 32, height: rect.height + 32};
+        return candidate.x < protectedRect.x + protectedRect.width && candidate.x + candidate.width > protectedRect.x && candidate.y < protectedRect.y + protectedRect.height && candidate.y + candidate.height > protectedRect.y;
+    });
+    if (width >= 2200 && (window.innerHeight < 900 || leftGutter < 280 || rightGutter < 280)) return null;
+    const leftSize = slotSize(leftGutter);
+    if (leftSize < minPx || overlapsProtected(slot('left', leftSize))) return null;
+    const rightSize = slotSize(rightGutter);
+    const pairSize = Math.min(leftSize, rightSize);
+    const hasRight = width >= 1151 && rightSize >= minPx && !overlapsProtected(slot('right', pairSize));
+    const silhouettePx = hasRight ? pairSize : leftSize;
+    const actorIds = hasRight ? [...CHAOS_PAIRS[theme]] : [CHAOS_PAIRS[theme][0]];
+    const slots = [slot('left', silhouettePx)];
+    if (hasRight) slots.push(slot('right', silhouettePx));
+    return {actorIds, silhouettePx, slots, movingActorId: width >= 1360 && width < 1800 ? CHAOS_PAIRS[theme][0] : undefined};
+}
+
+function sameChaosPolicy(left: ChaosRenderPolicy | null, right: ChaosRenderPolicy | null) {
+    return left?.actorIds.join(',') === right?.actorIds.join(',')
+        && left?.silhouettePx === right?.silhouettePx
+        && left?.movingActorId === right?.movingActorId
+        && left?.slots.map(slot => `${slot.x},${slot.y},${slot.width},${slot.height}`).join('|')
+            === right?.slots.map(slot => `${slot.x},${slot.y},${slot.width},${slot.height}`).join('|');
+}
 const LIGHT_INSECT_MAX_ROTATION = .12;
 const BEE_ATLAS = '/cattasks/ambient/bee-flight-atlas.webp';
 const BEE_ATLAS_CROPS = {
@@ -662,6 +716,9 @@ function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme
         retainedBee.node.destroy({children: true});
     };
     scene.removeChildren().forEach(child => child.destroy({children: true, context: true}));
+    // Chaos figures are the separately bounded CreatureMotion layer. Do not
+    // add legacy ambient effects beside an approved side pair.
+    if (isChaosTheme(theme)) { disposeRetainedBee(); return []; }
     // A single measured, disjoint mask belongs only to butterfly paint. The
     // other ambient actors retain their established safe-zone routes. This
     // lets a broad butterfly stay on one continuous clock while it passes
@@ -677,7 +734,7 @@ function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme
         return butterflyLayer;
     };
     const narrow = geometry.width < 600;
-    const count = theme === 'dark' ? (narrow ? 5 : 9) : theme === 'khorne' ? (narrow ? 5 : 10) : theme === 'nurgle' ? 3 : theme === 'light' ? (narrow ? 2 : 4) : narrow ? 2 : 4;
+    const count = theme === 'dark' ? (narrow ? 5 : 9) : narrow ? 2 : 4;
     const zones = geometry.safeZones.filter(zone => zone.width >= 12 && zone.height >= 12);
     if (!zones.length) { disposeRetainedBee(); return []; }
     const fittingBeeZones = theme === 'light' && beeArt
@@ -1187,7 +1244,8 @@ function updateBee(entry: Motif, elapsed: number) {
 /** A dashboard-owned canvas with one private ticker callback and no pet ownership. */
 export default function AmbientCanvas({theme, motionEnabled}: Props) {
     const host = useRef<HTMLDivElement>(null);
-    const latest = useRef({theme, motionEnabled});
+    const [chaosRenderPolicy, setChaosRenderPolicy] = useState<ChaosRenderPolicy | null>(null);
+    const latest = useRef({theme, motionEnabled, chaosRenderPolicy: null as ChaosRenderPolicy | null});
     const pixiRef = useRef<Pixi | null>(null);
     const appRef = useRef<Application | null>(null);
     const sceneRef = useRef<Container | null>(null);
@@ -1202,15 +1260,60 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
     const fireflyArtRef = useRef<FireflyArt | null>(null);
     const startLightArtRef = useRef<(() => void) | null>(null);
     const activeElapsed = useRef(0);
+    const staticChaosGeometryKey = useRef<string | null>(null);
     const [ready, setReady] = useState(false);
     const [beeArtVersion, setBeeArtVersion] = useState(0);
     const [butterflyArtVersion, setButterflyArtVersion] = useState(0);
     const [catbeetleArtVersion, setCatbeetleArtVersion] = useState(0);
     const [boundTheme, setBoundTheme] = useState<CatTasksTheme>();
     const [running, setRunning] = useState(false);
-    latest.current = {theme, motionEnabled};
+    latest.current = {theme, motionEnabled, chaosRenderPolicy};
+
+    useLayoutEffect(() => {
+        const target = host.current, root = target?.parentElement;
+        if (!target || !root) return;
+        const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+        let frame = 0;
+        const commit = () => {
+            const next = chaosPolicy(theme, root, motionEnabled);
+            setChaosRenderPolicy(previous => sameChaosPolicy(previous, next) ? previous : next);
+        };
+        const sync = () => {
+            if (frame) cancelAnimationFrame(frame);
+            // Browsers can suspend rAF before delivering visibilitychange. Do
+            // not leave the old policy/canvas alive while the tab is hidden.
+            if (document.hidden) { commit(); return; }
+            frame = requestAnimationFrame(() => {
+                frame = 0;
+                commit();
+            });
+        };
+        if (!isChaosTheme(theme)) { setChaosRenderPolicy(null); return; }
+        const observer = new ResizeObserver(sync);
+        const mutations = new MutationObserver(sync);
+        observer.observe(root);
+        const workspace = root.querySelector<HTMLElement>('[data-cattasks-workspace-content]');
+        if (workspace) observer.observe(workspace);
+        mutations.observe(root, {subtree: true, childList: true, attributes: true, attributeFilter: ['hidden', 'aria-expanded', 'data-cattasks-page', 'data-capybara-compact']});
+        window.addEventListener('resize', sync); document.addEventListener('visibilitychange', sync); reduced.addEventListener('change', sync); window.addEventListener('focusin', sync);
+        sync();
+        return () => {
+            if (frame) cancelAnimationFrame(frame);
+            observer.disconnect(); mutations.disconnect(); window.removeEventListener('resize', sync); document.removeEventListener('visibilitychange', sync); reduced.removeEventListener('change', sync); window.removeEventListener('focusin', sync);
+        };
+    }, [theme, motionEnabled]);
+
+    const shouldInitialize = !isChaosTheme(theme) || Boolean(chaosRenderPolicy);
 
     useEffect(() => {
+        if (isChaosTheme(theme) && !chaosRenderPolicy) {
+            setBoundTheme(theme);
+            setRunning(false);
+        }
+    }, [theme, chaosRenderPolicy]);
+
+    useEffect(() => {
+        if (!shouldInitialize) return;
         const target = host.current, root = target?.parentElement;
         if (!target || !root) return;
         let disposed = false;
@@ -1226,18 +1329,27 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             if (disposed || !target.isConnected) return;
             const app = new pixi.Application();
             try {
-                await app.init({resizeTo: target, backgroundAlpha: 0, antialias: true, autoStart: false, preference: 'webgl'});
+                const resolution = isChaosTheme(latest.current.theme) ? latest.current.chaosRenderPolicy?.movingActorId ? Math.min(window.devicePixelRatio || 1, 1.5) : 1 : undefined;
+                const initOptions: Parameters<Application['init']>[0] & AccessibilitySystemOptions = {
+                    backgroundAlpha: 0, antialias: true, autoStart: false, preference: 'webgl', autoDensity: true,
+                    // Decorative layers must never install a global Tab or touch
+                    // activation path; semantic controls remain in the DOM.
+                    accessibilityOptions: {activateOnTab: false, enabledByDefault: false},
+                    ...(isChaosTheme(latest.current.theme) ? {} : {resizeTo: target}), ...(resolution ? {resolution} : {}),
+                };
+                await app.init(initOptions);
                 if (disposed || !target.isConnected) { app.destroy(true); return; }
                 app.ticker.remove(app.render, app);
-                app.canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none';
-                target.appendChild(app.canvas); app.ticker.start();
+                app.canvas.style.cssText = `position:absolute;inset:0;width:100%;height:100%;pointer-events:none;visibility:${isChaosTheme(latest.current.theme) ? 'hidden' : 'visible'}`;
+                target.appendChild(app.canvas);
                 const scene = new pixi.Container();
                 const creatureLayer = new pixi.Container();
                 app.stage.addChild(scene, creatureLayer);
                 ownedFireflyArt = createFireflyArt(pixi); fireflyArtRef.current = ownedFireflyArt;
                 ownedCreatures = new CreatureMotion(pixi, creatureLayer, () => {
-                    if (disposed || !target.isConnected || appRef.current !== app || tickRef.current || !latest.current.motionEnabled || document.hidden) return;
-                    app.render();
+                    const policy = latest.current.chaosRenderPolicy;
+                    if (disposed || !target.isConnected || appRef.current !== app || tickRef.current || !latest.current.motionEnabled || document.hidden || !policy || policy.movingActorId || !staticChaosGeometryKey.current) return;
+                    app.render(); app.canvas.style.visibility = 'visible';
                 }); creaturesRef.current = ownedCreatures;
                 pixiRef.current = pixi; appRef.current = app; sceneRef.current = scene; setReady(true);
                 let lightArtStarted = false;
@@ -1293,7 +1405,8 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             disposed = true; assetAbort.abort(); setReady(false);
             if (startLightArtRef.current === startLightArt) startLightArtRef.current = null;
             const app = appRef.current; if (app && tickRef.current) app.ticker.remove(tickRef.current);
-            tickRef.current = null; motifs.current = []; activeElapsed.current = 0; sceneRef.current?.destroy({children: true, context: true}); sceneRef.current = null; appRef.current = null; pixiRef.current = null;
+            app?.ticker.stop();
+            tickRef.current = null; motifs.current = []; activeElapsed.current = 0; staticChaosGeometryKey.current = null; sceneRef.current?.destroy({children: true, context: true}); sceneRef.current = null; appRef.current = null; pixiRef.current = null;
             if (beeArtRef.current === ownedBeeArt) beeArtRef.current = null;
             if (butterflyArtRef.current === ownedButterflyArt) butterflyArtRef.current = [];
             if (creaturesRef.current === ownedCreatures) creaturesRef.current = null;
@@ -1309,7 +1422,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             target.replaceChildren(); app?.destroy(true);
             root.style.setProperty('--cattasks-ambient-pulse', '0'); root.style.setProperty('--cattasks-ambient-pulse-a', '0'); root.style.setProperty('--cattasks-ambient-pulse-b', '0'); delete root.dataset.cattasksAmbientState;
         };
-    }, []);
+    }, [shouldInitialize]);
 
     useEffect(() => {
         if (ready && theme === 'light') startLightArtRef.current?.();
@@ -1327,17 +1440,67 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
         const rebuild = () => {
             frame = 0;
             if (disposed || !target.isConnected || appRef.current !== app || sceneRef.current !== scene || pixiRef.current !== pixi) return;
+            const canvas = app.canvas;
+            if (!canvas) return;
+            const chaos = isChaosTheme(latest.current.theme);
+            const policy = chaos ? chaosPolicy(latest.current.theme, root, latest.current.motionEnabled) : null;
+            // Measure policy before a Chaos canvas can become visible. A stale
+            // state update is hidden and retried with the new safe slots.
+            if (chaos && !sameChaosPolicy(latest.current.chaosRenderPolicy, policy)) {
+                staticChaosGeometryKey.current = null;
+                canvas.style.visibility = 'hidden';
+                setChaosRenderPolicy(policy);
+                return;
+            }
+            const staticChaos = Boolean(chaos && policy && !policy.movingActorId);
+            // Keep protected-element subscriptions current even with cached static geometry.
             const elements = protectedAmbientElements(root);
             syncProtectedObservers(elements);
-            geometry.current = measureAmbientGeometry(root, app.canvas, app.screen.width, app.screen.height, elements);
+            // This key is entirely DOM-measured. If the static safe slots and
+            // logical canvas dimensions did not change, do not resize, hide,
+            // or redraw on scroll/editor mutations.
+            const staticKey = staticChaos ? `${latest.current.theme}:${policy!.actorIds.join(',')}:${policy!.silhouettePx}:${policy!.slots.map(slot => `${slot.x},${slot.y},${slot.width},${slot.height}`).join('|')}:${target.clientWidth}x${target.clientHeight}` : null;
+            if (staticKey && staticChaosGeometryKey.current === staticKey) return;
+            if (chaos) {
+                // Pixi's runtime accepts a falsey target to detach its resize
+                // listener; its installed declaration exposes only targets.
+                Reflect.set(app, 'resizeTo', undefined);
+                const resolution = policy?.movingActorId ? Math.min(window.devicePixelRatio || 1, 1.5) : 1;
+                if (app.renderer.resolution !== resolution) app.renderer.resolution = resolution;
+                app.renderer.resize(target.clientWidth, target.clientHeight);
+            } else if (app.resizeTo !== target) {
+                // A renderer may have previously served Chaos, where manual
+                // sizing is required. Restore the existing Light/Dark owner.
+                app.resizeTo = target;
+            }
+            geometry.current = measureAmbientGeometry(root, canvas, app.screen.width, app.screen.height, elements);
             if (disposed || !geometry.current) return;
+            if (chaos && !policy) {
+                canvas.style.visibility = 'hidden';
+                staticChaosGeometryKey.current = null;
+                scene.removeChildren().forEach(child => child.destroy({children: true, context: true}));
+                creaturesRef.current?.sync(latest.current.theme, geometry.current, false);
+                setBoundTheme(latest.current.theme); setRunning(false);
+                return;
+            }
+            staticChaosGeometryKey.current = staticKey;
+            if (chaos) canvas.style.visibility = 'hidden';
             const capybaraCompact = root.querySelector('[data-cattasks-header="capybara"]')?.getAttribute('data-capybara-compact') === 'true';
             motifs.current = populate(pixi, scene, geometry.current, latest.current.theme, beeArtRef.current, butterflyArtRef.current, catbeetleArtRef.current, catbeetleActionArtRef.current, fireflyArtRef.current, capybaraCompact, motifs.current, activeElapsed.current);
-            creaturesRef.current?.sync(latest.current.theme, geometry.current, latest.current.motionEnabled);
+            creaturesRef.current?.sync(latest.current.theme, geometry.current, latest.current.motionEnabled, policy ?? undefined);
             for (const entry of motifs.current) { if (entry.bee) updateBee(entry, activeElapsed.current); else if (entry.butterfly) updateButterfly(entry, activeElapsed.current); else if (entry.catbeetle) updateCatbeetle(entry, activeElapsed.current); }
-            setBoundTheme(latest.current.theme); app.render();
+            setBoundTheme(latest.current.theme);
+            if (!staticChaos) { app.render(); canvas.style.visibility = 'visible'; }
+            else if (creaturesRef.current?.isSettled()) { app.render(); canvas.style.visibility = 'visible'; }
         };
-        const dirty = () => { if (!disposed && !frame) frame = requestAnimationFrame(rebuild); };
+        const dirty = () => {
+            if (disposed || appRef.current !== app) return;
+            if (document.hidden) {
+                if (isChaosTheme(latest.current.theme) && app.canvas) app.canvas.style.visibility = 'hidden';
+                return;
+            }
+            if (!disposed && !frame) frame = requestAnimationFrame(rebuild);
+        };
         const observer = new ResizeObserver(dirty);
         const changesLayout = (record: MutationRecord) => {
             const target = record.target.nodeType === Node.ELEMENT_NODE ? record.target as Element : record.target.parentElement;
@@ -1357,7 +1520,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
         mutations.observe(root, {subtree: true, childList: true, attributes: true, attributeFilter: ['hidden', 'aria-expanded', 'data-cattasks-theme', 'data-cattasks-page']});
         window.addEventListener('resize', dirty); window.addEventListener('scroll', dirty, {capture: true, passive: true}); dirty();
         return () => { disposed = true; if (frame) cancelAnimationFrame(frame); fonts.removeEventListener('loadingdone', afterFonts); observer.disconnect(); mutations.disconnect(); window.removeEventListener('resize', dirty); window.removeEventListener('scroll', dirty, true); };
-    }, [ready, theme, motionEnabled, beeArtVersion, butterflyArtVersion, catbeetleArtVersion]);
+    }, [ready, theme, motionEnabled, chaosRenderPolicy, beeArtVersion, butterflyArtVersion, catbeetleArtVersion]);
 
     useEffect(() => {
         const app = appRef.current, root = host.current?.parentElement;
@@ -1379,23 +1542,40 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                 entry.node.rotation = 0; entry.wings?.forEach(wing => { wing.scale.y = 1; });
             }
         };
-        const pause = () => { if (tickRef.current) app.ticker.remove(tickRef.current); tickRef.current = null; calm(); root.dataset.cattasksAmbientState = 'paused'; setRunning(false); app.render(); };
+        const pause = (hideCanvas: boolean) => {
+            const wasTicking = Boolean(tickRef.current);
+            if (tickRef.current) app.ticker.remove(tickRef.current);
+            tickRef.current = null; app.ticker.stop(); calm();
+            root.dataset.cattasksAmbientState = 'paused'; setRunning(false);
+            // A moving→static handoff must not expose an old animated frame;
+            // a static→static pause keeps its already-measured paint visible.
+            if ((hideCanvas || wasTicking) && isChaosTheme(latest.current.theme) && app.canvas) {
+                staticChaosGeometryKey.current = null;
+                app.canvas.style.visibility = 'hidden';
+            }
+            else if (!isChaosTheme(latest.current.theme)) app.render();
+        };
         const sync = () => {
-            if (!latest.current.motionEnabled || reduced.matches || document.hidden) return pause();
+            if (!latest.current.motionEnabled || reduced.matches || document.hidden) return pause(true);
+            const policy = latest.current.chaosRenderPolicy;
+            if (isChaosTheme(latest.current.theme) && !policy) return pause(true);
+            if (isChaosTheme(latest.current.theme) && !policy?.movingActorId) return pause(false);
             if (tickRef.current) return;
             const tick = (ticker: {deltaMS: number}) => {
                 const dt = Math.min(50, Math.max(0, ticker.deltaMS)) / 1000;
                 const elapsed = activeElapsed.current += dt;
                 const activeTheme = latest.current.theme;
+                const animationTheme: CatTasksTheme = latest.current.theme;
                 creaturesRef.current?.update(dt);
+                if (isChaosTheme(activeTheme)) { app.render(); return; }
                 for (const entry of motifs.current) {
-                    if (activeTheme === 'light' && updateBee(entry, elapsed)) continue;
-                    if (activeTheme === 'light' && updateButterfly(entry, elapsed)) continue;
-                    if (activeTheme === 'light' && updateCatbeetle(entry, elapsed)) continue;
-                    const speed = activeTheme === 'light' ? 8 : activeTheme === 'nurgle' ? 3 : activeTheme === 'khorne' ? 9 : 6;
+                    if (animationTheme === 'light' && updateBee(entry, elapsed)) continue;
+                    if (animationTheme === 'light' && updateButterfly(entry, elapsed)) continue;
+                    if (animationTheme === 'light' && updateCatbeetle(entry, elapsed)) continue;
+                    const speed = animationTheme === 'light' ? 8 : animationTheme === 'nurgle' ? 3 : animationTheme === 'khorne' ? 9 : 6;
                     let nextX = entry.node.x + Math.sin(elapsed + entry.phase) * speed * dt;
                     let nextY = entry.node.y + Math.cos(elapsed * .8 + entry.phase) * speed * dt;
-                    const rotation = activeTheme === 'khorne' || activeTheme === 'slaanesh' || activeTheme === 'tzeentch' ? 0 : Math.sin(elapsed * 1.2 + entry.phase) * LIGHT_INSECT_MAX_ROTATION;
+                    const rotation = animationTheme === 'khorne' || animationTheme === 'slaanesh' || animationTheme === 'tzeentch' ? 0 : Math.sin(elapsed * 1.2 + entry.phase) * LIGHT_INSECT_MAX_ROTATION;
                     if (entry.species === 'butterfly') {
                         nextX = entry.originX + Math.sin(elapsed * .78 + entry.phase) * Math.max(3, entry.zone.width * .17);
                         nextY = entry.originY + Math.cos(elapsed * .63 + entry.phase) * Math.max(2, entry.zone.height * .08) + Math.sin(elapsed * 1.56 + entry.phase) * 2;
@@ -1406,7 +1586,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                         nextX = current.x + (next.x - current.x) * move;
                         nextY = current.y + (next.y - current.y) * move;
                     }
-                    if (activeTheme === 'khorne') {
+                    if (animationTheme === 'khorne') {
                         // Sparks always rise. A too-short protected bay stays
                         // calm rather than repeatedly clipping or teleporting.
                         const upper = entry.zone.y + entry.halfHeight;
@@ -1424,7 +1604,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                         entry.wings[0].scale.y = beat;
                         entry.wings[1].scale.y = entry.species === 'butterfly' ? beat : 1.34 - beat;
                     }
-                    if (activeTheme === 'dark') {
+                    if (animationTheme === 'dark') {
                         const firefly = entry.firefly;
                         if (firefly) {
                             const pulse = Math.sin((elapsed / entry.pulsePeriod) * Math.PI * 2 + entry.phase);
@@ -1435,10 +1615,10 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                         } else entry.node.alpha = .54 + (Math.sin((elapsed / entry.pulsePeriod) * Math.PI * 2 + entry.phase) + 1) * .23;
                     } else if (entry.deity) {
                         const local = elapsed + entry.phase;
-                        if (activeTheme === 'nurgle') {
+                        if (animationTheme === 'nurgle') {
                             entry.deity.accent.alpha = .82 + (Math.sin(local * .7) + 1) * .08;
                             entry.deity.accent.position.y = Math.sin(local * .55) * 1.1;
-                        } else if (activeTheme === 'khorne') {
+                        } else if (animationTheme === 'khorne') {
                             const upper = entry.zone.y + entry.halfHeight;
                             const lower = entry.zone.y + entry.zone.height - entry.halfHeight;
                             const travel = lower - upper;
@@ -1459,14 +1639,14 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                                     entry.deity.secondary.position.set(0, Math.sin(local * 3.1) * .7);
                                 }
                             }
-                        } else if (activeTheme === 'tzeentch') {
+                        } else if (animationTheme === 'tzeentch') {
                             entry.deity.accent.alpha = .68 + (Math.sin(local * 1.35) + 1) * .13;
                             entry.deity.accent.scale.set(.92 + (Math.sin(local * .9) + 1) * .05);
                             if (entry.deity.secondary) {
                                 entry.deity.secondary.alpha = .58 + (Math.sin(local * 1.73 + 1.9) + 1) * .15;
                                 entry.deity.secondary.position.set(Math.sin(local * .74 + .8) * 1.1, Math.cos(local * 1.06 + .5) * 1.2);
                             }
-                        } else if (activeTheme === 'slaanesh') {
+                        } else if (animationTheme === 'slaanesh') {
                             entry.deity.accent.alpha = .62 + (Math.sin(local * .48) + 1) * .13;
                             entry.deity.accent.scale.y = .92 + Math.sin(local * .62) * .07;
                             entry.deity.secondary?.position.set(Math.sin(local * .7) * 1.5, Math.cos(local * .5) * 1.1);
@@ -1478,11 +1658,11 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                 root.style.setProperty('--cattasks-ambient-pulse-b', (.035 + (Math.sin(elapsed * .92 + 2.1) + 1) * .035).toFixed(3));
                 app.render();
             };
-            tickRef.current = tick; app.ticker.add(tick); root.dataset.cattasksAmbientState = 'running'; setRunning(true);
+            tickRef.current = tick; app.ticker.start(); app.ticker.add(tick); root.dataset.cattasksAmbientState = 'running'; setRunning(true);
         };
         reduced.addEventListener('change', sync); document.addEventListener('visibilitychange', sync); sync();
         return () => { reduced.removeEventListener('change', sync); document.removeEventListener('visibilitychange', sync); if (tickRef.current) app.ticker.remove(tickRef.current); tickRef.current = null; };
-    }, [ready, motionEnabled, theme]);
+    }, [ready, motionEnabled, theme, chaosRenderPolicy]);
 
     return <div ref={host} data-cattasks-ambient="" data-ambient-state={running ? 'running' : 'paused'} data-ambient-theme={boundTheme} aria-hidden="true" style={{position: 'fixed', zIndex: 1, inset: 0, pointerEvents: 'none', overflow: 'hidden'}}/>;
 }

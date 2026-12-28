@@ -198,44 +198,6 @@ async function khorneAssets(page) {
     .filter(name => name.includes("/cattasks/themes/khorne/")));
 }
 
-async function themeAssets(page, theme) {
-  return page.evaluate(activeTheme => performance.getEntriesByType("resource")
-    .map(entry => new URL(entry.name).pathname)
-    .filter(path => path.includes(`/cattasks/themes/${activeTheme}/`)), theme);
-}
-
-async function visibleGeometry(page, selector, attribute) {
-  return page.locator(selector).evaluateAll((elements, attributeName) => elements
-    .filter(element => {
-      const style = getComputedStyle(element), box = element.getBoundingClientRect();
-      return style.display !== "none" && style.visibility !== "hidden" && box.width > 0 && box.height > 0;
-    })
-    .map(element => {
-      const box = element.getBoundingClientRect();
-      return {
-        name: element.getAttribute(attributeName), x: box.x, y: box.y, width: box.width, height: box.height,
-        right: box.right, bottom: box.bottom, pointerEvents: getComputedStyle(element).pointerEvents,
-      };
-    }), attribute);
-}
-
-async function visibleKhorneGeometry(page, selector) {
-  return page.locator(selector).evaluateAll(elements => elements
-    .filter(element => {
-      const style = getComputedStyle(element), box = element.getBoundingClientRect();
-      return style.display !== "none" && style.visibility !== "hidden" && box.width > 0 && box.height > 0;
-    })
-    .map(element => {
-      const box = element.getBoundingClientRect();
-      return {
-        name: element.getAttribute("data-khorne-figure"),
-        x: box.x, y: box.y, width: box.width, height: box.height,
-        right: box.right, bottom: box.bottom,
-        pointerEvents: getComputedStyle(element).pointerEvents,
-      };
-    }));
-}
-
 async function v146Artwork(header, label) {
   assert.equal(await header.count(), 1, `${label} has one v146 header`);
   const decoration = header.locator("[data-cattasks-decoration]");
@@ -253,93 +215,6 @@ async function v146Artwork(header, label) {
 
 async function nextPaint(page) {
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-}
-
-async function paintDelta(page, visible, hidden) {
-  return page.evaluate(async ([visiblePng, hiddenPng]) => {
-    const decode = async encoded => {
-      const image = new Image();
-      image.src = `data:image/png;base64,${encoded}`;
-      await image.decode();
-      const canvas = document.createElement("canvas");
-      canvas.width = image.width; canvas.height = image.height;
-      canvas.getContext("2d").drawImage(image, 0, 0);
-      return canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
-    };
-    const [withFigures, withoutFigures] = await Promise.all([decode(visiblePng), decode(hiddenPng)]);
-    let changed = 0;
-    for (let index = 0; index < withFigures.length; index += 4) {
-      // Chromium may round an otherwise identical composited pixel by one 8-bit level.
-      // Treat only a perceptible channel delta as figure paint, preserving the zero-leak oracle.
-      if (Math.abs(withFigures[index] - withoutFigures[index]) > 1 || Math.abs(withFigures[index + 1] - withoutFigures[index + 1]) > 1 || Math.abs(withFigures[index + 2] - withoutFigures[index + 2]) > 1 || Math.abs(withFigures[index + 3] - withoutFigures[index + 3]) > 1) changed += 1;
-    }
-    return changed;
-  }, [visible.toString("base64"), hidden.toString("base64")]);
-}
-
-function cataloguePaintStrips(filters, list, allowance = 14) {
-  return {
-    leftRim: {x: Math.max(0, Math.floor(filters.x - 1)), y: Math.floor(filters.y), width: allowance + 1, height: Math.max(1, Math.floor(filters.height))},
-    leftInterior: {x: Math.floor(filters.x + allowance), y: Math.floor(filters.y), width: Math.max(1, Math.floor(filters.width - allowance)), height: Math.max(1, Math.floor(filters.height))},
-    rightRim: {x: Math.floor(list.x + list.width - allowance), y: Math.floor(list.y), width: allowance + 1, height: Math.max(1, Math.floor(list.height))},
-    rightInterior: {x: Math.floor(list.x), y: Math.floor(list.y), width: Math.max(1, Math.floor(list.width - allowance)), height: Math.max(1, Math.floor(list.height))},
-  };
-}
-
-async function figurePaintChanges(page, selector, strips) {
-  await page.locator(`${selector}:visible img`).evaluateAll(images => Promise.all(images.map(image => image.decode())));
-  const capture = async () => ({
-    viewport: await page.evaluate(() => ({width: window.innerWidth, height: window.innerHeight, x: window.scrollX, y: window.scrollY})),
-    image: await page.screenshot({caret: "hide", scale: "css"}),
-  });
-  const painted = await capture();
-  await page.locator(selector).evaluateAll(elements => elements.forEach(element => {
-    element.__themeOracleVisibility = {value: element.style.getPropertyValue("visibility"), priority: element.style.getPropertyPriority("visibility")};
-    element.style.setProperty("visibility", "hidden", "important");
-  }));
-  let unpainted;
-  try {
-    await nextPaint(page);
-    unpainted = await capture();
-  }
-  finally {
-    await page.locator(selector).evaluateAll(elements => elements.forEach(element => {
-      const saved = element.__themeOracleVisibility;
-      if (saved) element.style.setProperty("visibility", saved.value, saved.priority);
-      delete element.__themeOracleVisibility;
-    }));
-  }
-  return page.evaluate(async ([visiblePng, hiddenPng, visibleViewport, hiddenViewport, sampleStrips]) => {
-    const decode = async encoded => {
-      const image = new Image();
-      image.src = `data:image/png;base64,${encoded}`;
-      await image.decode();
-      const canvas = document.createElement("canvas");
-      canvas.width = image.width; canvas.height = image.height;
-      const context = canvas.getContext("2d");
-      context.drawImage(image, 0, 0);
-      return {width: canvas.width, height: canvas.height, data: context.getImageData(0, 0, canvas.width, canvas.height).data};
-    };
-    if (visibleViewport.width !== hiddenViewport.width || visibleViewport.height !== hiddenViewport.height || visibleViewport.x !== hiddenViewport.x || visibleViewport.y !== hiddenViewport.y) throw new Error("Nurgle figure paint frames changed viewport dimensions or scroll position");
-    const [withFigures, withoutFigures] = await Promise.all([decode(visiblePng), decode(hiddenPng)]);
-    if (withFigures.width !== withoutFigures.width || withFigures.height !== withoutFigures.height) throw new Error("Nurgle figure paint frames have different physical dimensions");
-    if (withFigures.width !== visibleViewport.width || withFigures.height !== visibleViewport.height) throw new Error("Nurgle figure paint frame does not match its CSS viewport");
-    return Object.fromEntries(Object.entries(sampleStrips).map(([name, clip]) => {
-      const left = Math.max(0, clip.x);
-      const top = Math.max(0, clip.y);
-      const right = Math.min(withFigures.width, clip.x + clip.width);
-      const bottom = Math.min(withFigures.height, clip.y + clip.height);
-      if (right <= left || bottom <= top) throw new Error(`Nurgle ${name} paint rectangle does not intersect the CSS viewport`);
-      let changed = 0;
-      for (let y = top; y < bottom; y += 1) for (let x = left; x < right; x += 1) {
-        const index = (y * withFigures.width + x) * 4;
-        // Chromium may round an otherwise identical composited pixel by one 8-bit level.
-        // Treat only a perceptible channel delta as figure paint, preserving the zero-leak oracle.
-        if (Math.abs(withFigures.data[index] - withoutFigures.data[index]) > 1 || Math.abs(withFigures.data[index + 1] - withoutFigures.data[index + 1]) > 1 || Math.abs(withFigures.data[index + 2] - withoutFigures.data[index + 2]) > 1 || Math.abs(withFigures.data[index + 3] - withoutFigures.data[index + 3]) > 1) changed += 1;
-      }
-      return [name, changed];
-    }));
-  }, [painted.image.toString("base64"), unpainted.image.toString("base64"), painted.viewport, unpainted.viewport, strips]);
 }
 
 async function sampledPanelColor(page, locator) {
@@ -592,7 +467,7 @@ test("Khorne is a keyboard-accessible persisted choice with distinct Task and ca
 
 test("fresh non-Khorne and compact Khorne boots do not transfer hidden Khorne figures", {timeout: 90_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
-  const figurePaths = [
+  const legacyFigurePaths = [
     "/cattasks/themes/khorne/task/marine.webp",
     "/cattasks/themes/khorne/task/daemon.webp",
     "/cattasks/themes/khorne/all-tasks/marine.webp",
@@ -600,16 +475,29 @@ test("fresh non-Khorne and compact Khorne boots do not transfer hidden Khorne fi
   ];
   const origin = new URL(baseUrl).origin;
   const scenarios = [
-    {name: "fresh Light desktop", viewport: {width: 1440, height: 900}, theme: null, figures: []},
-    {name: "fresh Dark desktop", viewport: {width: 1440, height: 900}, theme: "dark", figures: []},
-    {name: "fresh Khorne at 430px", viewport: {width: 430, height: 900}, theme: "khorne", figures: []},
-    {name: "visible Khorne desktop", viewport: {width: 2560, height: 1200}, theme: "khorne", figures: figurePaths.slice(0, 2)},
+    {name: "fresh Light desktop", viewport: {width: 1440, height: 900}, theme: null},
+    {name: "fresh Dark desktop", viewport: {width: 1440, height: 900}, theme: "dark"},
+    {name: "fresh Khorne at 390px", viewport: {width: 390, height: 900}, theme: "khorne", ambientCanvases: 0},
+    {name: "fresh Khorne at 430px", viewport: {width: 430, height: 900}, theme: "khorne", ambientCanvases: 0},
+    {name: "Khorne 1360px narrow gutter", viewport: {width: 1360, height: 900}, theme: "khorne", ambientCanvases: 0},
+    {name: "Khorne 1440px narrow gutter", viewport: {width: 1440, height: 900}, theme: "khorne", ambientCanvases: 0},
+    {name: "Khorne 1600px narrow gutter", viewport: {width: 1600, height: 900}, theme: "khorne", ambientCanvases: 0},
+    {name: "Khorne 2200px short Task", viewport: {width: 2200, height: 899}, theme: "khorne", ambientCanvases: 0, reducedMotion: "no-preference", motion: true},
+    {name: "Khorne 1799px eligible Task", viewport: {width: 1799, height: 900}, theme: "khorne", ambientCanvases: 1, reducedMotion: "no-preference", motion: true},
+    {name: "Nurgle 1799px eligible Task", viewport: {width: 1799, height: 900}, theme: "nurgle", ambientCanvases: 1, reducedMotion: "no-preference", motion: true},
+    {name: "Slaanesh 1799px eligible Task", viewport: {width: 1799, height: 900}, theme: "slaanesh", ambientCanvases: 1, reducedMotion: "no-preference", motion: true},
+    {name: "Tzeentch 1799px eligible Task", viewport: {width: 1799, height: 900}, theme: "tzeentch", ambientCanvases: 1, reducedMotion: "no-preference", motion: true},
+    {name: "Khorne 1800px eligible Task", viewport: {width: 1800, height: 900}, theme: "khorne", ambientCanvases: 1, reducedMotion: "no-preference", motion: true},
+    {name: "Khorne 1920px eligible Task", viewport: {width: 1920, height: 900}, theme: "khorne", ambientCanvases: 1, reducedMotion: "no-preference", motion: true},
+    {name: "Khorne 2200px eligible Task", viewport: {width: 2200, height: 900}, theme: "khorne", ambientCanvases: 1, reducedMotion: "no-preference", motion: true},
+    {name: "Khorne 2200px catalogue", viewport: {width: 2200, height: 900}, theme: "khorne", ambientCanvases: 0, reducedMotion: "no-preference", motion: true, catalogue: true},
   ];
   try {
     for (const scenario of scenarios) {
-      const context = await browser.newContext({viewport: scenario.viewport, reducedMotion: "reduce"});
+      const context = await browser.newContext({viewport: scenario.viewport, reducedMotion: scenario.reducedMotion || "reduce"});
       try {
         if (scenario.theme) await context.addInitScript(([key, theme]) => localStorage.setItem(key, theme), [themeStorageKey, scenario.theme]);
+        if (scenario.motion !== undefined) await context.addInitScript(([key, motion]) => localStorage.setItem(key, String(motion)), [motionStorageKey, scenario.motion]);
         const page = await context.newPage();
         const requests = new Set();
         page.on("request", request => {
@@ -618,10 +506,17 @@ test("fresh non-Khorne and compact Khorne boots do not transfer hidden Khorne fi
         });
         const diagnostics = await prepare(page);
         await nextPaint(page);
-        const requestedFigures = figurePaths.filter(path => requests.has(path));
-        assert.deepEqual(requestedFigures, scenario.figures, `${scenario.name} requests exactly the Khorne figure assets that can be visibly used at boot`);
-        if (scenario.name === "visible Khorne desktop") {
-          assert.equal((await visibleKhorneGeometry(page, "[data-khorne-figure]")).length, 3, "visible desktop Khorne renders its actual three-piece side composition");
+        if (scenario.catalogue) {
+          await page.getByRole("button", {name: "All tasks", exact: true}).click();
+          await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
+          await nextPaint(page);
+        }
+        assert.deepEqual(legacyFigurePaths.filter(path => requests.has(path)), [], `${scenario.name} never downloads superseded Khorne figure art`);
+        assert.equal(await page.locator("[data-khorne-figure]").count(), 0, `${scenario.name} leaves no legacy Khorne figure DOM`);
+        if (scenario.ambientCanvases !== undefined) {
+          const ambientCanvas = page.locator("[data-cattasks-ambient] canvas");
+          if (scenario.ambientCanvases) await ambientCanvas.waitFor({state: "attached"});
+          assert.equal(await ambientCanvas.count(), scenario.ambientCanvases, `${scenario.name} admits decorative canvas only at the approved Task/gutter policy boundary`);
         }
         assertDiagnostics(diagnostics);
       } finally { await context.close(); }
@@ -807,14 +702,7 @@ test("Nurgle is the fourth native choice with real Task/catalogue state, one rai
     assert.match(taskArtwork.markup, /#363a22/i, "Nurgle Task renders its distinct green material palette");
     const railHandle = await taskRail.elementHandle();
     const taskHeaderBox = await taskHeader.boundingBox();
-    const taskFigures = await visibleGeometry(page, figureSelector, "data-nurgle-figure");
-    assert.equal(taskFigures.length, 2, "wide Nurgle Task exposes its indivisible marine and daemon/fly figures only");
-    assert.ok(taskFigures.every(figure => figure.bottom >= 1140 && figure.bottom <= 1220 && figure.pointerEvents === "none"), "wide Nurgle Task figures are grounded and click-through");
-    const taskFigureImages = page.locator(`${figureSelector}:visible img`);
-    assert.equal(await taskFigureImages.count(), 2, "wide Nurgle Task exposes exactly two decoded figure images");
-    assert.deepEqual((await taskFigureImages.evaluateAll(images => images.map(image => new URL(image.currentSrc || image.src).pathname).sort())), ["/cattasks/themes/nurgle/task/daemon.webp", "/cattasks/themes/nurgle/task/marine.webp"], "wide Nurgle Task uses the two supplied Task figure paths");
-    await taskFigureImages.evaluateAll(images => Promise.all(images.map(image => image.decode())));
-    assert.ok((await themeAssets(page, "nurgle")).some(path => path === "/cattasks/themes/nurgle/task/background-desktop.webp"), "Nurgle Task paints its real supplied desktop backdrop");
+    assert.equal(await page.locator(figureSelector).count(), 0, "wide Nurgle Task omits superseded decorative figure DOM");
     assert.equal(await page.locator("[class*='taskShelf']:visible, [class*='catalogueShelf']:visible, [class*='mascotCanvas']:visible, [class*='mobileFoxBody']:visible, [class*='shelfStickers']:visible").count(), 0, "Nurgle Task leaves no painted legacy shelf or mascot composition");
     const taskPanel = page.locator("[class*='taskDetailsContainer']");
     const taskReadability = await taskPanel.evaluate(panel => {
@@ -851,20 +739,8 @@ test("Nurgle is the fourth native choice with real Task/catalogue state, one rai
     assert.equal(await railHandle.evaluate((rail, selector) => rail === document.querySelector(selector), `${nurgle}[data-khorne-rail]`), true, "Task to catalogue retains the same shared beam element");
     const catalogueHeaderBox = await catalogueHeader.boundingBox();
     assert.ok(taskHeaderBox && catalogueHeaderBox && Math.abs(taskHeaderBox.y + taskHeaderBox.height - (catalogueHeaderBox.y + catalogueHeaderBox.height)) <= 1, "Task and catalogue headers share their lower edge");
-    const catalogueFigures = await visibleGeometry(page, figureSelector, "data-nurgle-figure");
-    assert.equal(catalogueFigures.length, 2, "wide Nurgle catalogue exposes its indivisible marine and plaguebearer/nurglings group");
-    assert.ok(catalogueFigures.every(figure => figure.bottom >= 1140 && figure.bottom <= 1220 && figure.pointerEvents === "none"), "wide Nurgle catalogue figures are grounded and click-through");
-    await page.locator(`${figureSelector}:visible img`).evaluateAll(images => Promise.all(images.map(image => image.decode())));
-    assert.deepEqual((await page.locator(`${figureSelector}:visible img`).evaluateAll(images => images.map(image => new URL(image.currentSrc || image.src).pathname).sort())), ["/cattasks/themes/nurgle/all-tasks/daemon.webp", "/cattasks/themes/nurgle/all-tasks/marine.webp"], "wide Nurgle catalogue uses the two supplied catalogue figure paths");
-    assert.ok((await themeAssets(page, "nurgle")).some(path => path === "/cattasks/themes/nurgle/all-tasks/background-desktop.webp"), "Nurgle catalogue paints its real supplied desktop backdrop");
-    const [filtersBox, listBox] = await Promise.all([
-      page.getByLabel("Task filters", {exact: true}).boundingBox(),
-      page.locator("[aria-labelledby='taskListTitle']").boundingBox(),
-    ]);
-    assert.ok(filtersBox && listBox, "Nurgle's live catalogue panes provide paint bounds");
-    const paintChanges = await figurePaintChanges(page, figureSelector, cataloguePaintStrips(filtersBox, listBox));
-    assert.ok(paintChanges.leftRim + paintChanges.rightRim > 0, `Nurgle figures visibly enter at least one approved catalogue pane rim (${JSON.stringify(paintChanges)})`);
-    assert.equal(paintChanges.leftInterior + paintChanges.rightInterior, 0, `Nurgle figures never paint the catalogue interiors beyond the rim allowance (${JSON.stringify(paintChanges)})`);
+    assert.equal(await page.locator(figureSelector).count(), 0, "Nurgle catalogue never renders decorative figure DOM");
+    assert.equal(await page.locator("[data-cattasks-ambient] canvas").count(), 0, "Nurgle catalogue never initializes decorative canvas");
     const catalogueList = page.locator("[aria-labelledby='taskListTitle']");
     const catalogueReadability = await catalogueList.evaluate(panel => {
       const heading = panel.querySelector("li h3");
@@ -889,19 +765,14 @@ test("Nurgle is the fourth native choice with real Task/catalogue state, one rai
 
     for (const width of [1920, 1440]) {
       await page.setViewportSize({width, height: 1200}); await nextPaint(page);
-      const strip = await page.getByLabel("Pet feeding strip", {exact: true}).boundingBox();
-      const figures = await visibleGeometry(page, figureSelector, "data-nurgle-figure");
-      assert.ok(strip && figures.length === 2 && figures.every(figure => figure.y >= strip.y + strip.height - 1), `${width}px Nurgle uses the normal-flow lower scene rather than narrowing the workspace`);
+      assert.equal(await page.locator(figureSelector).count(), 0, `${width}px Nurgle leaves legacy figures omitted`);
     }
     await page.setViewportSize({width: 768, height: 900}); await nextPaint(page);
-    assert.match(await page.locator("[data-cattasks-theme='nurgle'] [data-nurgle-scene='task']").evaluate(element => getComputedStyle(element).backgroundImage), /nurgle\/task\/background-tablet\.webp/, "Nurgle Task uses its supplied tablet backdrop at tablet width");
     await page.setViewportSize({width: 430, height: 932}); await nextPaint(page);
-    assert.equal((await visibleGeometry(page, figureSelector, "data-nurgle-figure")).length, 0, "430px Nurgle Task hides decorative figures");
-    assert.match(await page.locator("[data-cattasks-theme='nurgle'] [data-nurgle-scene='task']").evaluate(element => getComputedStyle(element).backgroundImage), /nurgle\/task\/background-mobile\.webp/, "Nurgle Task uses its supplied mobile backdrop at compact width");
+    assert.equal(await page.locator(figureSelector).count(), 0, "430px Nurgle Task omits decorative figures");
     await page.getByRole("button", {name: "All tasks", exact: true}).click();
     await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
     await page.setViewportSize({width: 800, height: 900}); await nextPaint(page);
-    assert.match(await page.locator("[data-cattasks-theme='nurgle'] [data-nurgle-scene='all-tasks']").evaluate(element => getComputedStyle(element).backgroundImage), /nurgle\/all-tasks\/background-tablet\.webp/, "Nurgle catalogue uses its supplied tablet backdrop at tablet width");
     const radio = page.getByRole("radio", {name: "All topics", exact: true});
     if (!await radio.isVisible()) await page.getByRole("button", {name: "Filters", exact: true}).click();
     const label = await radio.evaluate(element => {
@@ -914,10 +785,9 @@ test("Nurgle is the fourth native choice with real Task/catalogue state, one rai
     await page.emulateMedia({forcedColors: "none"});
     for (const viewport of [{width: 430, height: 932}, {width: 320, height: 820}]) {
       await page.setViewportSize(viewport); await nextPaint(page);
-      assert.equal((await visibleGeometry(page, figureSelector, "data-nurgle-figure")).length, 0, `${viewport.width}px Nurgle catalogue hides decorative figures`);
+      assert.equal(await page.locator(figureSelector).count(), 0, `${viewport.width}px Nurgle catalogue omits decorative figures`);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0, `${viewport.width}px Nurgle catalogue has no horizontal overflow`);
     }
-    assert.match(await page.locator("[data-cattasks-theme='nurgle'] [data-nurgle-scene='all-tasks']").evaluate(element => getComputedStyle(element).backgroundImage), /nurgle\/all-tasks\/background-mobile\.webp/, "Nurgle catalogue uses its supplied mobile backdrop at compact width");
     assertDiagnostics(diagnostics, 1);
   } finally { await context.close(); await browser.close(); }
 });
@@ -925,7 +795,7 @@ test("Nurgle is the fourth native choice with real Task/catalogue state, one rai
 test("only active visible-or-near Nurgle page figures transfer", {timeout: 120_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const origin = new URL(baseUrl).origin;
-  const figures = [
+  const legacyFigures = [
     "/cattasks/themes/nurgle/task/marine.webp", "/cattasks/themes/nurgle/task/daemon.webp",
     "/cattasks/themes/nurgle/all-tasks/marine.webp", "/cattasks/themes/nurgle/all-tasks/daemon.webp",
   ];
@@ -934,11 +804,11 @@ test("only active visible-or-near Nurgle page figures transfer", {timeout: 120_0
     "/cattasks/themes/khorne/all-tasks/background-desktop.webp", "/cattasks/themes/khorne/all-tasks/marine.webp", "/cattasks/themes/khorne/all-tasks/daemon.webp",
   ];
   const scenarios = [
-    {name: "Light", theme: null, viewport: {width: 1440, height: 900}, expected: []},
-    {name: "Dark", theme: "dark", viewport: {width: 1440, height: 900}, expected: []},
-    {name: "Khorne", theme: "khorne", viewport: {width: 2560, height: 1200}, expected: []},
-    {name: "Nurgle compact", theme: "nurgle", viewport: {width: 430, height: 932}, expected: []},
-    {name: "Nurgle wide Task", theme: "nurgle", viewport: {width: 2560, height: 1200}, expected: figures.slice(0, 2)},
+    {name: "Light", theme: null, viewport: {width: 1440, height: 900}},
+    {name: "Dark", theme: "dark", viewport: {width: 1440, height: 900}},
+    {name: "Khorne", theme: "khorne", viewport: {width: 2560, height: 1200}},
+    {name: "Nurgle compact", theme: "nurgle", viewport: {width: 430, height: 932}},
+    {name: "Nurgle wide Task", theme: "nurgle", viewport: {width: 2560, height: 1200}},
   ];
   try {
     for (const scenario of scenarios) {
@@ -948,7 +818,7 @@ test("only active visible-or-near Nurgle page figures transfer", {timeout: 120_0
         const page = await context.newPage(), requests = new Set();
         page.on("request", request => { const url = new URL(request.url()); if (url.origin === origin) requests.add(url.pathname); });
         const diagnostics = await prepare(page); await nextPaint(page);
-        assert.deepEqual(figures.filter(path => requests.has(path)), scenario.expected, `${scenario.name} transfers only Nurgle figures usable at boot`);
+        assert.deepEqual(legacyFigures.filter(path => requests.has(path)), [], `${scenario.name} never transfers superseded Nurgle figure art`);
         if (scenario.theme === "nurgle") assert.deepEqual(inactiveKhorneScene.filter(path => requests.has(path)), [], `${scenario.name} never transfers an inactive Khorne backdrop or figure`);
         assertDiagnostics(diagnostics);
       } finally { await context.close(); }
@@ -1077,14 +947,7 @@ test("Khorne keeps a 1600px workspace, aligned beam and grounded desktop scene t
     assert.match(taskArtwork.markup, /#ba351d/i, "Khorne Task renders its ember rune glow");
     assert.match(taskArtwork.markup, /#3a2520/i, "Khorne Task renders its distinct ember material palette");
 
-    const taskFigures = await visibleKhorneGeometry(page, "[data-khorne-figure]");
-    assert.deepEqual(taskFigures.map(figure => figure.name).sort(), ["task-hound-lower", "task-hound-upper", "task-marine"], "Task exposes three independently placed decorations");
-    const figure = name => taskFigures.find(candidate => candidate.name === name);
-    const marine = figure("task-marine"), upperHound = figure("task-hound-upper"), lowerHound = figure("task-hound-lower");
-    assert.ok(Math.abs(marine.bottom - 1172) <= 16, "Task marine is grounded on the painted floor rather than floating");
-    assert.ok(Math.abs(lowerHound.bottom - 1176) <= 16, "Task lower hound is grounded on the painted floor rather than floating");
-    assert.ok(upperHound.bottom <= lowerHound.bottom - 120, "Task upper hound remains significantly above the lower hound on its parapet");
-    assert.ok(taskFigures.every(candidate => candidate.pointerEvents === "none"), "Task decorative figures do not intercept real controls");
+    assert.equal(await page.locator("[data-khorne-figure]").count(), 0, "Task omits superseded Khorne figure DOM");
 
     await page.getByRole("button", {name: "All tasks", exact: true}).click();
     await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
@@ -1115,38 +978,7 @@ test("Khorne keeps a 1600px workspace, aligned beam and grounded desktop scene t
     assert.ok(catalogueTitle && catalogueBack, "catalogue title and real return action are visible over the inert v146 artwork");
     assert.ok(catalogueBack.x + catalogueBack.width <= catalogueTitle.x, "catalogue keeps Back to task left of its live title");
 
-    const catalogueFigures = await visibleKhorneGeometry(page, "[data-khorne-figure]");
-    assert.deepEqual(catalogueFigures.map(candidate => candidate.name).sort(), ["catalogue-daemon", "catalogue-marine"], "catalogue exposes its two independent side figures");
-    const catalogueMarine = catalogueFigures.find(candidate => candidate.name === "catalogue-marine"), catalogueDaemon = catalogueFigures.find(candidate => candidate.name === "catalogue-daemon");
-    assert.ok(Math.abs(catalogueMarine.bottom - 1172) <= 16 && Math.abs(catalogueDaemon.bottom - 1176) <= 16, "catalogue side figures are grounded on the painted floor");
-    assert.ok(catalogueFigures.every(candidate => candidate.pointerEvents === "none"), "catalogue figures are click-through decoration");
-    const [filtersBox, listBox] = await Promise.all([
-      page.getByLabel("Task filters", {exact: true}).boundingBox(),
-      page.locator("[aria-labelledby='taskListTitle']").boundingBox(),
-    ]);
-    assert.ok(filtersBox && listBox, "the live filter and task-list panes provide paint bounds for the catalogue scene");
-    const strips = cataloguePaintStrips(filtersBox, listBox);
-    await page.locator("[data-khorne-figure]:visible img").evaluateAll(images => Promise.all(images.map(image => image.decode())));
-    const capture = async () => Object.fromEntries(await Promise.all(Object.entries(strips)
-      .map(async ([name, clip]) => [name, await page.screenshot({clip, caret: "hide"})])));
-    const painted = await capture();
-    await page.locator("[data-khorne-figure]").evaluateAll(elements => elements.forEach(element => {
-      element.__khorneOracleVisibility = {value: element.style.getPropertyValue("visibility"), priority: element.style.getPropertyPriority("visibility")};
-      element.style.setProperty("visibility", "hidden", "important");
-    }));
-    let unpainted;
-    try { unpainted = await capture(); }
-    finally {
-      await page.locator("[data-khorne-figure]").evaluateAll(elements => elements.forEach(element => {
-        const saved = element.__khorneOracleVisibility;
-        if (saved) element.style.setProperty("visibility", saved.value, saved.priority);
-        delete element.__khorneOracleVisibility;
-      }));
-    }
-    const paintChanges = Object.fromEntries(await Promise.all(Object.keys(strips)
-      .map(async name => [name, await paintDelta(page, painted[name], unpainted[name])])));
-    assert.ok(paintChanges.leftRim + paintChanges.rightRim > 0, "at least one catalogue figure visibly enters its narrow allowed pane rim");
-    assert.equal(paintChanges.leftInterior + paintChanges.rightInterior, 0, `figure paint never enters the work interior beyond the 14px allowance (${JSON.stringify(paintChanges)})`);
+    assert.equal(await page.locator("[data-khorne-figure]").count(), 0, "catalogue never renders decorative Khorne figure DOM");
 
     await page.getByRole("button", {name: "Back to task", exact: true}).click();
     await page.getByRole("heading", {name: catalog.tasks[0].title, exact: true}).waitFor({state: "visible"});
@@ -1225,10 +1057,7 @@ test("Khorne moves scenes below the pet strip on constrained desktop and hides t
     for (const width of [1920, 1440]) {
       await page.setViewportSize({width, height: 1200});
       await nextPaint(page);
-      const strip = await page.getByLabel("Pet feeding strip", {exact: true}).boundingBox();
-      const figures = await visibleKhorneGeometry(page, "[data-khorne-figure]");
-      assert.ok(strip && figures.length === 3, `${width}px Task retains the three decorations in normal document flow`);
-      assert.ok(figures.every(figure => figure.y >= strip.y + strip.height - 1), `${width}px Task decorations sit below the pet strip instead of narrowing the workspace`);
+      assert.equal(await page.locator("[data-khorne-figure]").count(), 0, `${width}px Task omits legacy Khorne figure DOM`);
     }
 
     await page.setViewportSize({width: 800, height: 900});
@@ -1261,12 +1090,12 @@ test("Khorne moves scenes below the pet strip on constrained desktop and hides t
     await page.keyboard.press(" ");
     assert.equal(await filters.getAttribute("aria-expanded"), "false", "430px compact Filters closes from the keyboard");
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0, "430px catalogue has no horizontal overflow");
-    assert.equal((await visibleKhorneGeometry(page, "[data-khorne-figure]")).length, 0, "430px catalogue hides decorative figures");
+    assert.equal(await page.locator("[data-khorne-figure]").count(), 0, "430px catalogue omits decorative figures");
 
     await page.setViewportSize({width: 320, height: 844});
     await nextPaint(page);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0, "320px catalogue has no horizontal overflow");
-    assert.equal((await visibleKhorneGeometry(page, "[data-khorne-figure]")).length, 0, "320px catalogue hides decorative figures");
+    assert.equal(await page.locator("[data-khorne-figure]").count(), 0, "320px catalogue omits decorative figures");
     assertDiagnostics(diagnostics);
   } finally { await context.close(); await browser.close(); }
 });
@@ -1430,9 +1259,7 @@ test("Slaanesh is the fifth keyboard-native theme with distinct trigger, option,
     const taskHeader = page.locator(`header${variant}[data-v146-header][data-khorne-header='task']`);
     const taskArtwork = await v146Artwork(taskHeader, "Slaanesh Task");
     assert.ok(taskArtwork.images.includes("/cattasks-art/v146/industrial/crest-gem.png"), "Slaanesh Task retains the native central v146 crest");
-    assert.ok((await visibleGeometry(page, figureSelector, "data-slaanesh-figure")).length === 2, "wide Slaanesh Task exposes exactly its supplied two decorative figures");
-    assert.deepEqual((await page.locator(`${figureSelector}:visible img`).evaluateAll(images => images.map(image => new URL(image.currentSrc || image.src).pathname).sort())), ["/cattasks/themes/slaanesh/task/daemon.webp", "/cattasks/themes/slaanesh/task/marine.webp"], "Slaanesh Task uses only the supplied Task WebP figures");
-    assert.match(await page.locator("[data-cattasks-theme='slaanesh'] [data-slaanesh-scene='task']").evaluate(element => getComputedStyle(element).backgroundImage), /slaanesh\/task\/background-desktop\.webp/, "Slaanesh Task paints its supplied desktop WebP backdrop");
+    assert.equal(await page.locator(figureSelector).count(), 0, "wide Slaanesh Task omits superseded decorative figure DOM");
     const models = (await surface(page)).models;
     await page.getByRole("tab", {name: "Hints (1)", exact: true}).click();
     assert.equal(await page.getByRole("tab", {name: "Hints (1)", exact: true}).getAttribute("aria-selected"), "true", "Slaanesh preserves the real task tab controls");
@@ -1441,8 +1268,8 @@ test("Slaanesh is the fifth keyboard-native theme with distinct trigger, option,
     await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
     const catalogueHeader = page.locator(`header${variant}[data-v146-header][data-khorne-header='catalogue']`);
     await v146Artwork(catalogueHeader, "Slaanesh catalogue");
-    assert.deepEqual((await page.locator(`${figureSelector}:visible img`).evaluateAll(images => images.map(image => new URL(image.currentSrc || image.src).pathname).sort())), ["/cattasks/themes/slaanesh/all-tasks/daemon.webp", "/cattasks/themes/slaanesh/all-tasks/marine.webp"], "Slaanesh catalogue uses only the supplied catalogue WebP figures");
-    assert.match(await page.locator("[data-cattasks-theme='slaanesh'] [data-slaanesh-scene='all-tasks']").evaluate(element => getComputedStyle(element).backgroundImage), /slaanesh\/all-tasks\/background-desktop\.webp/, "Slaanesh catalogue paints its supplied desktop WebP backdrop");
+    assert.equal(await page.locator(figureSelector).count(), 0, "Slaanesh catalogue never renders decorative figure DOM");
+    assert.equal(await page.locator("[data-cattasks-ambient] canvas").count(), 0, "Slaanesh catalogue never initializes decorative canvas");
     const search = page.getByRole("searchbox", {name: "Search tasks", exact: true});
     await search.fill("fixture 1");
     await page.getByRole("radio", {name: "Not started", exact: true}).check();
@@ -2168,7 +1995,6 @@ test("Tzeentch is the sixth native theme with real v146 Task and catalogue surfa
   const context = await browser.newContext({viewport: {width: 1600, height: 1000}, reducedMotion: "reduce"});
   const page = await context.newPage();
   const variant = "[data-warhammer-variant='tzeentch']";
-  const figureSelector = "[data-tzeentch-figure]";
   const constructions = ["Industrial", "Gothic", "Armor"];
   try {
     const diagnostics = await prepare(page);
@@ -2192,17 +2018,7 @@ test("Tzeentch is the sixth native theme with real v146 Task and catalogue surfa
     assert.ok(taskArtwork.images.includes("/cattasks-art/v146/classic/panel-armor-blue.png"), "wide Tzeentch Task includes its authored blue shared panel material through the shared renderer");
     assert.equal(await taskArtwork.ariaHidden, "true", "Tzeentch Task decoration is excluded from the accessibility tree");
     assert.equal(await taskArtwork.pointerEvents, "none", "Tzeentch Task decoration stays click-through");
-    const taskScene = page.locator("[data-cattasks-theme='tzeentch'] [data-tzeentch-scene='task']");
-    const taskFigures = page.locator(`${figureSelector}:visible img`);
-    await taskScene.waitFor({state: "visible"});
-    await taskFigures.nth(1).waitFor({state: "visible"});
-    assert.deepEqual(
-      (await taskFigures.evaluateAll(images => images.map(image => new URL(image.currentSrc || image.src).pathname).sort())),
-      ["/cattasks/themes/tzeentch/task/daemon.webp", "/cattasks/themes/tzeentch/task/marine.webp"],
-      "wide Tzeentch Task exposes the supplied Grey Knight and one intact two-Flamer layer",
-    );
-    assert.equal(await page.locator(`${figureSelector}:visible`).count(), 2, "the two Flamers remain one decorative Task layer rather than split figures");
-    assert.match(await taskScene.evaluate(element => getComputedStyle(element).backgroundImage), /tzeentch\/task\/background-desktop\.webp/, "Tzeentch Task paints its supplied desktop background");
+    assert.equal(await page.locator("[data-tzeentch-figure]").count(), 0, "Tzeentch Task omits superseded decorative figure DOM");
 
     for (const construction of constructions) {
       await t.test(`${construction} keeps live Task controls and the mapped Tzeentch header`, async () => {
@@ -2276,17 +2092,7 @@ test("Tzeentch is the sixth native theme with real v146 Task and catalogue surfa
     const catalogueHeader = page.locator(`header${variant}[data-v146-header][data-khorne-header='catalogue']`);
     const catalogueArtwork = await v146Artwork(catalogueHeader, "Tzeentch catalogue");
     assert.ok(catalogueArtwork.images.includes("/cattasks-art/v146/industrial/tzeentch-left.png"), "wide Industrial Tzeentch catalogue includes its supplied deity left ornament through the shared renderer");
-    const catalogueScene = page.locator("[data-cattasks-theme='tzeentch'] [data-tzeentch-scene='all-tasks']");
-    const catalogueFigures = page.locator(`${figureSelector}:visible img`);
-    await catalogueScene.waitFor({state: "visible"});
-    await catalogueFigures.nth(1).waitFor({state: "visible"});
-    assert.deepEqual(
-      (await catalogueFigures.evaluateAll(images => images.map(image => new URL(image.currentSrc || image.src).pathname).sort())),
-      ["/cattasks/themes/tzeentch/all-tasks/daemon.webp", "/cattasks/themes/tzeentch/all-tasks/marine.webp"],
-      "wide Tzeentch catalogue uses its supplied Lord of Change and Ultramarine figure layers",
-    );
-    assert.equal(await page.locator(`${figureSelector}:visible`).count(), 2, "Tzeentch catalogue keeps one intact daemon artwork layer");
-    assert.match(await catalogueScene.evaluate(element => getComputedStyle(element).backgroundImage), /tzeentch\/all-tasks\/background-desktop\.webp/, "Tzeentch catalogue paints its supplied desktop background");
+    assert.equal(await page.locator("[data-tzeentch-figure]").count(), 0, "Tzeentch catalogue omits superseded decorative figure DOM");
     const catalogueSurface = page.locator("main[data-cattasks-workspace-content]");
     assert.equal(await catalogueSurface.count(), 1, "Tzeentch catalogue exposes one owning workspace surface");
     assert.equal(await page.locator("[aria-labelledby='taskListTitle']").count(), 1, "Tzeentch catalogue retains the real task list section");

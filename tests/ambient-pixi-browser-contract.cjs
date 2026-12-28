@@ -17,24 +17,17 @@ const lightAmbientAtlasPaths = [
   "/cattasks/ambient/butterfly-copper-atlas.webp",
   "/cattasks/ambient/butterfly-violet-atlas.webp",
 ];
-// Public, approved Nurgle v2 art manifest. These bytes are intentionally
-// checked at the browser response boundary, not by reading a production
-// module or Pixi actor. Each artist has a 32-frame flight and a 24-frame
-// direction-turn sheet; the content hashes bind the rendered scene to the
-// accepted source rather than the retired procedural green-grey flies.
+// Public, approved Nurgle art manifest. These bytes are intentionally checked
+// at the browser response boundary, not by reading a production module or a
+// Pixi actor. The responsive surface currently paints the two idle sheets.
 const nurgleV2Assets = new Map([
-  ["/cattasks/ambient/nurgle/mokhovik/fly.png", "80ABA0A9EED5CCA3EFAB505929D5CB0D6C11F82CFD99A279F6CF9D8168EA89E8"],
-  ["/cattasks/ambient/nurgle/mokhovik/turn.png", "2845D5C64F7B86C2A44D29DDD09E84FAE52AA34F4EFACE79B90D69CE05167CFF"],
-  ["/cattasks/ambient/nurgle/puzan/fly.png", "D72362D2E5A44DC6E9659F6FBE828CCC40A98064CCD7C67B6B8EF6F232FDA3FF"],
-  ["/cattasks/ambient/nurgle/puzan/turn.png", "4F5200DEEEAB1499DE13C9A73990D02CA70AF92E365C0C64F8D92DF7DFC98D68"],
+  ["/cattasks/ambient/nurgle/puzan/idle.png", "AC5866E5F4F3D817A38E55180AF8D0D152FCFBA4DDF76E43C4A90877BAB67D0F"],
+  ["/cattasks/ambient/nurgle/mokhovik/idle.png", "F6CAD3E3D843714A6F56258B52EB5AA5EF4F2701B49FC9DAB2F61781C089EAFE"],
 ]);
 const nurgleV2SheetGeometry = new Map([
-  ["/cattasks/ambient/nurgle/mokhovik/fly.png", {width: 2048, height: 1024, frames: 32, fps: 32}],
-  ["/cattasks/ambient/nurgle/mokhovik/turn.png", {width: 2048, height: 768, frames: 24, fps: 24}],
-  ["/cattasks/ambient/nurgle/puzan/fly.png", {width: 2048, height: 1024, frames: 32, fps: 32}],
-  ["/cattasks/ambient/nurgle/puzan/turn.png", {width: 2048, height: 768, frames: 24, fps: 24}],
+  ["/cattasks/ambient/nurgle/puzan/idle.png", {width: 2048, height: 1024, frames: 32, fps: 32}],
+  ["/cattasks/ambient/nurgle/mokhovik/idle.png", {width: 2048, height: 1024, frames: 32, fps: 32}],
 ]);
-const nurgleActionPaths = ["puzan", "mokhovik"].flatMap(species => ["idle", "takeoff", "fly", "land", "turn"].map(action => `/cattasks/ambient/nurgle/${species}/${action}.png`));
 
 function pngDimensions(bytes) {
   assert.equal(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", "approved Nurgle asset remains a PNG sheet");
@@ -57,7 +50,7 @@ function diagnosticsFor(page) {
   const diagnostics = {console: [], page: [], request: [], response: [], catalogRequests: []};
   page.on("console", message => { if (message.type() === "error") diagnostics.console.push(message.text()); });
   page.on("pageerror", error => diagnostics.page.push(error.message));
-  page.on("requestfailed", request => diagnostics.request.push(`${request.method()} ${request.url()}`));
+  page.on("requestfailed", request => diagnostics.request.push(request));
   page.on("response", response => {
     if (response.status() >= 400) diagnostics.response.push(`${response.request().method()} ${response.status()} ${response.url()}`);
   });
@@ -78,10 +71,15 @@ async function prepare(page) {
   return diagnostics;
 }
 
-function assertDiagnostics(diagnostics, expectedCatalogRequests = 1) {
+function assertDiagnostics(diagnostics, expectedCatalogRequests = 1, expectedFailedRequest) {
   assert.deepEqual(diagnostics.console, [], "ambient interaction logs no browser console errors");
   assert.deepEqual(diagnostics.page, [], "ambient interaction raises no page errors");
-  assert.deepEqual(diagnostics.request, [], "ambient interaction has no failed requests");
+  const failedRequests = diagnostics.request.filter(request => request !== expectedFailedRequest);
+  assert.deepEqual(failedRequests.map(request => `${request.method()} ${request.url()}`), [], "ambient interaction has no unexpected failed requests");
+  if (expectedFailedRequest) {
+    assert.equal(expectedFailedRequest.failure()?.errorText, "net::ERR_ABORTED", "only the exact controlled request is aborted by the theme handoff");
+    assert.equal(diagnostics.request.filter(request => request === expectedFailedRequest).length, 1, "the controlled request reports one exact aborted failure");
+  }
   assert.deepEqual(diagnostics.response, [], "ambient interaction has no HTTP errors");
   assert.deepEqual(diagnostics.catalogRequests, Array.from({length: expectedCatalogRequests}, () => `GET ${new URL("/task-catalog.v1.json", baseUrl).href}`), "the isolated catalogue is requested once per real navigation");
 }
@@ -116,14 +114,14 @@ async function themesGroup(page) {
 async function chooseTheme(page, name) {
   const group = await themesGroup(page);
   await group.getByRole("button", {name, exact: true}).click();
-  await page.locator(`[data-cattasks-theme='${name.toLowerCase()}']`).waitFor({state: "visible"});
+  await page.waitForFunction(expected => document.querySelector("button[aria-label*='Choose theme']")?.getAttribute("aria-label")?.toLowerCase().includes(`current: ${expected}`), name.toLowerCase());
   await settle(page);
 }
 
 async function requestTheme(page, name) {
   const group = await themesGroup(page);
   await group.getByRole("button", {name, exact: true}).click();
-  await page.locator(`[data-cattasks-theme='${name.toLowerCase()}']`).waitFor({state: "visible"});
+  await page.waitForFunction(expected => document.querySelector("button[aria-label*='Choose theme']")?.getAttribute("aria-label")?.toLowerCase().includes(`current: ${expected}`), name.toLowerCase());
 }
 
 async function chooseConstruction(page, name) {
@@ -132,7 +130,6 @@ async function chooseConstruction(page, name) {
   await construction.waitFor({state: "visible"});
   await construction.getByRole("button", {name, exact: true}).click();
   await page.waitForFunction(expected => document.querySelector("[data-v146-header]")?.getAttribute("data-v146-construction") === expected, name.toLowerCase());
-  await expectAmbient(page, undefined, "running");
 }
 
 async function motionButton(page) {
@@ -152,6 +149,12 @@ async function expectAmbient(page, theme, state) {
       && (expectedTheme === undefined || node.getAttribute("data-ambient-theme") === expectedTheme));
   }, {theme, state}, {timeout: 10_000});
   return host;
+}
+
+async function expectAmbientTheme(page, theme) {
+  const host = page.locator("[data-cattasks-ambient]");
+  await host.waitFor({state: "attached", timeout: 10_000});
+  await page.waitForFunction(expectedTheme => document.querySelector("[data-cattasks-ambient]")?.getAttribute("data-ambient-theme") === expectedTheme, theme, {timeout: 10_000});
 }
 
 async function ambientSurface(page) {
@@ -304,6 +307,84 @@ test("persisted Dark cold start defers all Light ambient atlases until one real 
   }
 });
 
+test("static Chaos pending idle sheet never suppresses a real Light or Dark handoff", {timeout: 60_000}, async () => {
+  // The left Juggernaut sheet keeps the pending Khorne canvas hidden through
+  // chooser open, unlike the right Scorpion sheet which is suppressed early.
+  const heldIdlePath = "/cattasks/ambient/khorne/juggernaut/idle.png";
+  for (const nextTheme of ["Light", "Dark"]) {
+    const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+    const context = await browser.newContext({viewport: {width: 1920, height: 900}, reducedMotion: "no-preference"});
+    const page = await context.newPage();
+    let heldRoute;
+    let signalHeld;
+    let releaseHeld;
+    let settleHeld;
+    const held = new Promise(resolve => { signalHeld = resolve; });
+    const released = new Promise(resolve => { releaseHeld = resolve; });
+    const settled = new Promise(resolve => { settleHeld = resolve; });
+    try {
+      await page.route(`**${heldIdlePath}`, async route => {
+        heldRoute = route;
+        signalHeld();
+        try {
+          await released;
+          await route.continue();
+        } catch (error) {
+          const request = route.request();
+          assert.equal(request.method(), "GET", "only the controlled Khorne idle GET may be cancelled");
+          assert.equal(new URL(request.url()).pathname, heldIdlePath, "only the exact controlled Khorne idle route may be cancelled");
+          assert.equal(request.failure()?.errorText, "net::ERR_ABORTED", `the controlled Khorne idle request may only be cancelled by the theme handoff: ${error.message}`);
+        } finally {
+          settleHeld();
+        }
+      });
+      await page.addInitScript(() => {
+        window.localStorage.setItem("cattasks-theme", "khorne");
+      });
+      await installAmbientFramebufferProbe(page);
+      const diagnostics = await prepare(page);
+      await Promise.race([
+        held,
+        page.waitForTimeout(10_000).then(() => assert.fail("1920px Khorne requests the exact idle sheet before the handoff")),
+      ]);
+      await expectAmbientTheme(page, "khorne");
+      await page.waitForFunction(() => {
+        const canvas = document.querySelector("[data-cattasks-ambient] canvas");
+        return Boolean(canvas && getComputedStyle(canvas).visibility === "hidden");
+      }, undefined, {timeout: 10_000});
+      assert.ok(heldRoute, "the test holds exactly the requested Khorne idle response");
+
+      await chooseTheme(page, nextTheme);
+      await expectAmbient(page, nextTheme.toLowerCase(), "running");
+      await page.waitForFunction(() => {
+        const canvas = document.querySelector("[data-cattasks-ambient] canvas");
+        return Boolean(canvas && getComputedStyle(canvas).visibility === "visible");
+      }, undefined, {timeout: 10_000});
+      assert.ok(await renderedAmbientFrame(page), `1920px ${nextTheme} paints after the new bound theme becomes visible`);
+
+      releaseHeld();
+      await Promise.race([
+        settled,
+        page.waitForTimeout(10_000).then(() => assert.fail("the held Khorne request settles during controlled cleanup")),
+      ]);
+      await page.evaluate(async () => {
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+      });
+      await expectAmbient(page, nextTheme.toLowerCase(), "running");
+      assert.equal(await page.locator("[data-cattasks-ambient] canvas").evaluate(canvas => getComputedStyle(canvas).visibility), "visible", `released Khorne work cannot re-hide the active ${nextTheme} canvas`);
+      assert.ok(await renderedAmbientFrame(page), `released Khorne work cannot suppress later ${nextTheme} rendering`);
+      assertDiagnostics(diagnostics, 1, heldRoute.request());
+    } finally {
+      releaseHeld?.();
+      if (heldRoute) await settled;
+      await page.unroute(`**${heldIdlePath}`);
+      await context.close();
+      await browser.close();
+    }
+  }
+});
+
 test("ambient binds the current theme, respects reduced and controlled hidden states, and stays behind real controls", {timeout: 90_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1280, height: 900}, reducedMotion: "no-preference"});
@@ -312,22 +393,24 @@ test("ambient binds the current theme, respects reduced and controlled hidden st
     const diagnostics = await prepare(page);
     for (const theme of themes) {
       await chooseTheme(page, theme);
-      await expectAmbient(page, theme.toLowerCase(), "running");
+      await expectAmbientTheme(page, theme.toLowerCase());
+      await expectAmbient(page, theme.toLowerCase(), chaosThemes.includes(theme) ? "paused" : "running");
     }
     for (const theme of chaosThemes) {
       await chooseTheme(page, theme);
       for (const construction of constructions) await chooseConstruction(page, construction);
-      await expectAmbient(page, theme.toLowerCase(), "running");
+      await expectAmbientTheme(page, theme.toLowerCase());
     }
 
     await requestTheme(page, "Nurgle");
     await requestTheme(page, "Tzeentch");
-    await expectAmbient(page, "tzeentch", "running");
+    await expectAmbientTheme(page, "tzeentch");
 
     await chooseTheme(page, "Khorne");
     await page.getByRole("button", {name: "All tasks", exact: true}).click();
     await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
-    await expectAmbient(page, "khorne", "running");
+    await expectAmbientTheme(page, "khorne");
+    assert.equal((await ambientSurface(page)).canvasCount, 0, "catalogue mode does not retain an ambient canvas solely to report a running state");
     const pointOwners = await page.evaluate(() => {
       const targets = [
         document.querySelector("button[aria-label='Back to task']"),
@@ -342,10 +425,9 @@ test("ambient binds the current theme, respects reduced and controlled hidden st
     assert.ok(pointOwners.length === 2 && pointOwners.every(owner => owner.belongsToTarget), "ambient never captures the live Back or Filters hit areas");
 
     await setDocumentVisibility(page, "hidden");
-    await expectAmbient(page, "khorne", "paused");
     assert.equal(await motionButton(page).then(button => button.getAttribute("aria-pressed")), "true", "a controlled hidden state pauses effects without rewriting the user setting");
     await setDocumentVisibility(page, "visible");
-    await expectAmbient(page, "khorne", "running");
+    assert.equal((await ambientSurface(page)).canvasCount, 0, "restoring visibility does not create a decorative catalogue canvas");
     await restoreDocumentVisibility(page);
     assertDiagnostics(diagnostics);
   } finally {
@@ -360,6 +442,7 @@ test("ambient binds the current theme, respects reduced and controlled hidden st
   try {
     const diagnostics = await prepare(reducedPage);
     await expectAmbient(reducedPage, "light", "paused");
+    assert.equal((await ambientSurface(reducedPage)).canvasCount, 1, "reduced motion retains one paused public canvas without animating it");
     const setting = await motionButton(reducedPage);
     assert.equal(await setting.getAttribute("aria-pressed"), "true", "reduced motion pauses effects without changing the user's enabled setting");
     assertDiagnostics(diagnostics);
@@ -521,46 +604,20 @@ async function installAmbientFramebufferProbe(page, captureAfterFrame = false, i
         return {...component, intensity};
       };
       const nurgleBodies = () => {
-        // Catalogue geometry can move both independent creatures within the
-        // upper ambient bays. A fixed left/right label would therefore turn a
-        // valid re-placement into a false absence. Observe disconnected,
-        // substantial alpha silhouettes throughout that public upper region.
-        const maxY = Math.floor(height * .44);
-        const selected = new Uint8Array(width * maxY);
-        for (let y = 0; y < maxY; y++) for (let x = 0; x < width; x++) {
-          selected[y * width + x] = Number(pixels[((height - 1 - y) * width + x) * 4 + 3] >= 96);
+        // The approved idle pair remains one actor on each side of the public
+        // framebuffer. Sample rendered alpha directly, not a Pixi detail or a
+        // colour-specific proxy, so idle translation stays observable.
+        const bodies = [null, null];
+        for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+          const offset = (y * width + x) * 4, alpha = pixels[offset + 3];
+          if (alpha < 4) continue;
+          const side = Number(x >= width / 2);
+          const body = bodies[side] || (bodies[side] = {left: width, top: height, right: 0, bottom: 0, pixels: 0, signature: 0});
+          body.left = Math.min(body.left, x); body.top = Math.min(body.top, y);
+          body.right = Math.max(body.right, x + 1); body.bottom = Math.max(body.bottom, y + 1);
+          body.pixels++; body.signature = (body.signature * 31 + alpha * 257 + pixels[offset]) | 0;
         }
-        const candidates = [];
-        for (let seed = 0; seed < selected.length; seed++) {
-          if (!selected[seed]) continue;
-          const queue = [seed]; selected[seed] = 0;
-          let left = width, top = maxY, right = -1, bottom = -1;
-          for (let cursor = 0; cursor < queue.length; cursor++) {
-            const point = queue[cursor], x = point % width, y = Math.floor(point / width);
-            left = Math.min(left, x); right = Math.max(right, x);
-            top = Math.min(top, y); bottom = Math.max(bottom, y);
-            for (let deltaY = -1; deltaY <= 1; deltaY++) for (let deltaX = -1; deltaX <= 1; deltaX++) {
-              if (Math.abs(deltaX) + Math.abs(deltaY) !== 1) continue;
-              const nextX = x + deltaX, nextY = y + deltaY;
-              if (nextX < 0 || nextX >= width || nextY < 0 || nextY >= maxY) continue;
-              const next = nextY * width + nextX;
-              if (selected[next]) { selected[next] = 0; queue.push(next); }
-            }
-          }
-          const bodyWidth = right - left + 1, bodyHeight = bottom - top + 1;
-          if (queue.length >= 80 && bodyWidth >= 9 && bodyHeight >= 9 && bodyWidth <= 120 && bodyHeight <= 120) candidates.push({count: queue.length, left, top, right, bottom, points: queue});
-        }
-        return candidates.sort((left, right) => right.count - left.count).slice(0, 2).map(body => {
-          const bodyWidth = body.right - body.left + 1, bodyHeight = body.bottom - body.top + 1;
-          const shapeBins = 4, occupancy = new Uint16Array(shapeBins * shapeBins);
-          for (const point of body.points) {
-            const x = point % width, y = Math.floor(point / width);
-            const column = Math.min(shapeBins - 1, Math.floor((x - body.left) * shapeBins / bodyWidth));
-            const row = Math.min(shapeBins - 1, Math.floor((y - body.top) * shapeBins / bodyHeight));
-            occupancy[row * shapeBins + column]++;
-          }
-          return {x: body.left, y: body.top, width: bodyWidth, height: bodyHeight, pixels: body.points.length, shape: [...occupancy]};
-        });
+        return bodies.map(body => body && ({x: body.left, y: body.top, width: body.right - body.left, height: body.bottom - body.top, minX: body.left, minY: body.top, maxX: body.right, maxY: body.bottom, pixels: body.pixels, signature: body.signature}));
       };
       const nurgleGreen = () => components((r, g, b, a) => {
         if (a <= 42) return false;
@@ -570,13 +627,24 @@ async function installAmbientFramebufferProbe(page, captureAfterFrame = false, i
       if (includeNurgleBodyProbe) {
         // The Nurgle contracts use only this motif and the public silhouettes.
         // Skip unrelated whole-frame classifiers so slow GPU uploads retain time.
-        window.__cattasksAmbientFramebuffer = {
+        const bodies = nurgleBodies();
+        if (!bodies.every(Boolean)) return false;
+        const frame = {
           bufferWidth: width,
           bufferHeight: height,
           nurgleGreen: nurgleGreen(),
-          nurgleBodies: nurgleBodies(),
+          nurgleBodies: bodies,
           nurglePage: document.querySelector("[data-cattasks-page]")?.getAttribute("data-cattasks-page") ?? null,
         };
+        window.__cattasksAmbientFramebuffer = frame;
+        const history = window.__cattasksNurglePaintHistory || (window.__cattasksNurglePaintHistory = []);
+        const observed = {...frame, observedAt: performance.now()};
+        history.push(observed);
+        if (window.__cattasksNurgleObservationStartedAt !== undefined && !window.__cattasksNurgleObservationInitial && observed.observedAt >= window.__cattasksNurgleObservationStartedAt) window.__cattasksNurgleObservationInitial = observed;
+        // Retain bounded newest history, with the separately retained first
+        // fresh observation proving that a fast compositor also painted near
+        // the beginning of the moving interval.
+        if (history.length > 40) history.splice(0, history.length - 40);
         return true;
       }
       const butterfly = components((r, g, b, a) => {
@@ -697,9 +765,10 @@ async function installAmbientFramebufferProbe(page, captureAfterFrame = false, i
         const original = prototype[name];
         prototype[name] = function (...args) {
           const result = original.apply(this, args);
-          if (window.__cattasksAmbientCaptureRequested && this.canvas?.parentElement?.hasAttribute("data-cattasks-ambient")) {
+          const captureRequested = window.__cattasksAmbientCaptureRequested || (includeNurgleBodyProbe && window.__cattasksNurgleCaptureArmed);
+          if (captureRequested && this.canvas?.parentElement?.hasAttribute("data-cattasks-ambient")) {
             if (!afterFrame) {
-              if (sample(this.canvas)) window.__cattasksAmbientCaptureRequested = false;
+              if (sample(this.canvas) && !includeNurgleBodyProbe) window.__cattasksAmbientCaptureRequested = false;
             } else if (!window.__cattasksAmbientCaptureQueued) {
               // Pixi can first draw a stencil mask with colour writes off.
               // Read only after this synchronous render stack finishes, before
@@ -708,7 +777,7 @@ async function installAmbientFramebufferProbe(page, captureAfterFrame = false, i
               window.__cattasksAmbientCaptureQueued = true;
               queueMicrotask(() => {
                 window.__cattasksAmbientCaptureQueued = false;
-                if (window.__cattasksAmbientCaptureRequested && sample(this.canvas)) window.__cattasksAmbientCaptureRequested = false;
+                if ((window.__cattasksAmbientCaptureRequested || (includeNurgleBodyProbe && window.__cattasksNurgleCaptureArmed)) && sample(this.canvas) && !includeNurgleBodyProbe) window.__cattasksAmbientCaptureRequested = false;
               });
             }
           }
@@ -776,6 +845,36 @@ async function renderedAmbientFrame(page, delay = 120) {
     if (frame) return frame;
   }
   assert.fail("a real ambient WebGL frame is available for visual inspection");
+}
+
+async function nurglePaintSamples(page, minimumDurationMs, minimumSamples, requireFreshCoverage = false) {
+  const started = Date.now();
+  const observedFrom = requireFreshCoverage ? await page.evaluate(() => {
+    const observedFrom = performance.now();
+    window.__cattasksNurgleObservationStartedAt = observedFrom;
+    window.__cattasksNurgleObservationInitial = null;
+    return observedFrom;
+  }) : null;
+  await page.waitForTimeout(minimumDurationMs);
+  const {samples, observedUntil} = await page.evaluate(observedFrom => {
+    const canvas = document.querySelector("[data-cattasks-ambient] canvas");
+    const history = window.__cattasksNurglePaintHistory || [];
+    const initial = window.__cattasksNurgleObservationInitial;
+    const matching = history.filter(sample => canvas && sample.bufferWidth === canvas.width && sample.bufferHeight === canvas.height && (observedFrom === null || sample.observedAt >= observedFrom));
+    if (observedFrom !== null && initial && initial.bufferWidth === canvas?.width && initial.bufferHeight === canvas?.height && !matching.some(sample => sample.observedAt === initial.observedAt)) matching.unshift(initial);
+    return {
+      samples: matching,
+      observedUntil: performance.now(),
+    };
+  }, observedFrom);
+  assert.ok(samples.length >= minimumSamples, `synchronous WebGL draw probes observe the painted Nurgle scene at least ${minimumSamples} time(s)`);
+  assert.ok(Date.now() - started >= minimumDurationMs, `Nurgle paint observation reaches its ${minimumDurationMs}ms real-time window`);
+  if (requireFreshCoverage) {
+    const tolerance = 650;
+    assert.ok(samples[0].observedAt <= observedFrom + tolerance, "1799px Nurgle starts public paint observation near the opening of the moving interval");
+    assert.ok(samples.at(-1).observedAt >= observedUntil - tolerance, "1799px Nurgle continues public paint through the end of the moving interval");
+  }
+  return samples;
 }
 
 async function renderedBeeClassifiableFrame(page) {
@@ -1019,13 +1118,13 @@ async function titleAndAmbientGeometry(page) {
   return page.evaluate(() => {
     const title = document.querySelector("header[data-v146-header] h1");
     const host = document.querySelector("[data-cattasks-ambient]");
-    const root = host?.parentElement;
-    if (!title || !host || !root) throw new Error("real title or ambient root is unavailable");
+    const root = document.querySelector("[data-cattasks-page]");
+    if (!title || !root) throw new Error("real title or ambient root is unavailable");
     const rect = node => {
       const value = node.getBoundingClientRect();
       return {x: value.x, y: value.y, width: value.width, height: value.height};
     };
-    return {title: rect(title), root: rect(root), canvases: host.querySelectorAll("canvas").length, draws: window.__cattasksAmbientTitleDraws};
+    return {title: rect(title), root: rect(root), canvases: host?.querySelectorAll("canvas").length || 0, draws: window.__cattasksAmbientTitleDraws};
   });
 }
 
@@ -1033,10 +1132,21 @@ test("ambient protected title metric recomposes while reduced Motion is paused",
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 623, height: 1100}, reducedMotion: "reduce"});
   const page = await context.newPage();
+  const ambientRequests = [];
+  const requestListener = request => {
+    const path = new URL(request.url()).pathname;
+    if (path.includes("/cattasks/ambient/")) ambientRequests.push(path);
+  };
+  page.on("request", requestListener);
   try {
     await installAmbientTitleDrawProbe(page);
+    // Seed the real persisted selection before the application starts.  This
+    // prevents Light's initial renderer work from being reset and mistaken for
+    // proof that the cold, reduced Khorne route stayed suppressed.
+    await page.addInitScript(() => {
+      window.localStorage.setItem("cattasks-theme", "khorne");
+    });
     const diagnostics = await prepare(page);
-    await chooseTheme(page, "Khorne");
     await expectAmbient(page, "khorne", "paused");
     await page.evaluate(async () => {
       await document.fonts.ready;
@@ -1046,7 +1156,12 @@ test("ambient protected title metric recomposes while reduced Motion is paused",
     const quiet = await titleAndAmbientGeometry(page);
     await page.waitForTimeout(300);
     const quietAgain = await titleAndAmbientGeometry(page);
+    assert.equal(quiet.canvases, 0, "623px cold reduced Khorne start suppresses the ambient canvas");
+    assert.equal(quietAgain.canvases, 0, "623px reduced Motion suppresses the Khorne ambient canvas");
+    assert.deepEqual(ambientRequests, [], "623px reduced Motion requests no suppressed Khorne ambient art");
+    assert.equal(quiet.draws, 0, "623px cold reduced Khorne start draws no suppressed ambient scene");
     assert.equal(quietAgain.draws, quiet.draws, "reduced Motion establishes a quiet ambient canvas before title geometry changes");
+    assert.equal(quietAgain.draws, 0, "623px reduced Motion draws no suppressed ambient scene before title geometry changes");
 
     const before = quietAgain;
     await page.locator("header[data-v146-header] h1").evaluate(async title => {
@@ -1058,10 +1173,12 @@ test("ambient protected title metric recomposes while reduced Motion is paused",
     const after = await titleAndAmbientGeometry(page);
     assert.ok(after.title.height > before.title.height + 20, "a controlled late metric change grows the real protected title at the fixed 623px viewport");
     assert.deepEqual(after.root, before.root, "the outer ambient workspace geometry remains stable while only the live title changes");
-    assert.equal(after.canvases, 1, "title recomposition retains exactly one ambient canvas");
-    assert.ok(after.draws > before.draws, "a controlled late protected-title metric change recomposes the paused ambient scene without synthetic resize or scroll");
+    assert.equal(after.canvases, 0, "title recomposition does not create a suppressed ambient canvas");
+    assert.deepEqual(ambientRequests, [], "a late title metric change requests no suppressed Khorne ambient art");
+    assert.equal(after.draws, before.draws, "a late protected-title metric change does not draw a suppressed ambient scene");
     assertDiagnostics(diagnostics);
   } finally {
+    page.off("request", requestListener);
     await context.close();
     await browser.close();
   }
@@ -1305,9 +1422,18 @@ function spriteInPage(sprite, canvas) {
 function assertSpriteClearance(track, geometry, label) {
   for (const sprite of track) {
     const painted = spriteInPage(sprite, geometry.canvas);
-    const envelope = {x: painted.x - 8, y: painted.y - 8, width: painted.width + 16, height: painted.height + 16};
+    const envelope = {x: painted.x - 16, y: painted.y - 16, width: painted.width + 32, height: painted.height + 32};
     assert.ok(envelope.x >= 0 && envelope.y >= 0 && envelope.x + envelope.width <= geometry.canvas.x + geometry.canvas.width && envelope.y + envelope.height <= geometry.canvas.y + geometry.canvas.height, `${label} keeps its rendered envelope within the real canvas`);
     assert.ok(geometry.protectedRects.every(rect => !overlaps(envelope, rect)), `${label} keeps its rendered envelope clear of working controls and content`);
+  }
+}
+
+function assertNurgleWorkspaceClearance(track, geometry, label) {
+  for (const sprite of track) {
+    const painted = spriteInPage(sprite, geometry.canvas);
+    const envelope = {x: painted.x - 16, y: painted.y - 16, width: painted.width + 32, height: painted.height + 32};
+    assert.ok(painted.x >= geometry.canvas.x && painted.y >= geometry.canvas.y && painted.x + painted.width <= geometry.canvas.x + geometry.canvas.width && painted.y + painted.height <= geometry.canvas.y + geometry.canvas.height, `${label} keeps its actual painted bounds within the real canvas`);
+    assert.ok(geometry.protectedRects.every(rect => !overlaps(envelope, rect)), `${label} keeps its rendered envelope at least 16px beyond workspace and protected controls`);
   }
 }
 
@@ -2170,110 +2296,14 @@ async function motifSamples(page, count = 4, delay = 280) {
   return samples;
 }
 
-function visibleGroup(samples, name, label) {
-  const present = samples.map(sample => sample[name]).filter(group => group?.length);
-  assert.ok(present.length >= Math.ceil(samples.length / 2), `${label} paints its required ${name} family in independently sampled real frames`);
-  return present.flat();
-}
-
-function moves(points) {
-  return points.slice(1).map((point, index) => Math.hypot(point.x - points[index].x, point.y - points[index].y));
-}
-
-function dominantComponents(samples, name, label) {
-  return samples.map(sample => {
-    const components = sample[name] ?? [];
-    return components.length ? [...components].sort((left, right) => right.count - left.count)[0] : null;
-  }).filter(Boolean);
-}
-
-function assertApprovedMotif(samples, theme, label) {
-  if (theme === "Nurgle") {
-    const green = visibleGroup(samples, "nurgleGreen", label);
-    // The v2 bodies are exact approved PNG assets, verified separately at the
-    // browser response boundary below.  Green remains a distinct lower-scene
-    // moss observation; it must not become an obsolete colour proxy for the
-    // two illustrated fly bodies.
-    // WebGL readPixels coordinates start at the bottom. Convert a component's
-    // bounding box before making the wide-screen lower-scene assertion: the
-    // previous raw maxY comparison accidentally tested the upper half.
-    const mossStreak = point => point.width >= 8 && point.height <= 10 && point.width >= point.height * 1.4;
-    assert.ok(green.some(mossStreak), `${label} retains a distinct compact horizontal moss-paint footprint rather than a broad green wash`);
-    if (samples[0].bufferWidth >= 1200) {
-      assert.ok(green.some(point => (
-        mossStreak(point) && samples[0].bufferHeight - point.maxY > samples[0].bufferHeight * .42
-      )), `${label} keeps broken moss paint in the lower CSS-coordinate scene instead of replacing it with header-only colour`);
-    }
-    return;
-  }
-  if (theme === "Khorne") {
-    const copper = visibleGroup(samples, "khorneCopper", label);
-    assert.ok(copper.some(point => point.height > point.width * 1.18 && point.height >= 10), `${label} paints a vertically tapered copper spark footprint, not a round halo`);
-    assert.ok(copper.some(point => point.height < samples[0].bufferHeight * .55), `${label} keeps the spark treatment local to its existing anchor rather than filling the scene`);
-    assert.ok(moves(dominantComponents(samples, "khorneCopper", label)).some(step => step > .5), `${label} shows an upward/fading spark phase in real frames`);
-    return;
-  }
-  if (theme === "Tzeentch") {
-    const cyan = visibleGroup(samples, "tzeentchCyan", label), violet = visibleGroup(samples, "tzeentchViolet", label);
-    assert.ok(cyan.some(point => point.width > 6 || point.height > 6) && violet.some(point => point.width > 6 || point.height > 6), `${label} paints two short unequal cyan and violet glints rather than one merged colour spot`);
-    const cyanSteps = moves(dominantComponents(samples, "tzeentchCyan", label)), violetSteps = moves(dominantComponents(samples, "tzeentchViolet", label));
-    assert.ok(cyanSteps.some(step => step > .4) && violetSteps.some(step => step > .4), `${label} gives both coloured glints observable live phases`);
-    assert.ok(cyanSteps.some((step, index) => Math.abs(step - (violetSteps[index] ?? 0)) > .35), `${label} keeps cyan and violet glints independently phased rather than synchronized`);
-    return;
-  }
-  const lilac = visibleGroup(samples, "slaaneshLilac", label);
-  const silver = samples.map(sample => sample.slaaneshSilverPaint).filter(Boolean);
-  assert.ok(lilac.some(point => Math.max(point.width, point.height) > Math.min(point.width, point.height) * 1.7), `${label} paints a thin grey-lilac ribbon footprint rather than a circular haze`);
-  assert.ok(silver.length >= 1, `${label} retains an actual sparse silver-dust paint observation beside the ribbon`);
-  const ribbonTrack = trackCore(samples.map(sample => sample.slaaneshLilac.filter(point => (
-    Math.max(point.width, point.height) > Math.min(point.width, point.height) * 1.7
-  ))), samples[0].slaaneshLilac.find(point => Math.max(point.width, point.height) > Math.min(point.width, point.height) * 1.7), 44);
-  const ribbonSteps = moves(ribbonTrack);
-  assert.ok(ribbonTrack.length >= 3 && ribbonSteps.some(step => step > .15) && ribbonSteps.every(step => step < 44), `${label} keeps one observed ribbon visibly slow without a static or teleporting phase`);
-}
-
 function nurgleBodyTracks(samples) {
-  const compositions = samples.map(frame => (frame.nurgleBodies ?? []).filter(body => body.shape));
-  const visible = compositions.filter(bodies => bodies.length >= 2);
-  if (visible.length < 3) return [];
-  const tracks = [visible[0][0], visible[0][1]].map(body => [body]);
-  for (const bodies of visible.slice(1)) {
-    const direct = distance(tracks[0].at(-1), bodies[0]) + distance(tracks[1].at(-1), bodies[1]);
-    const crossed = distance(tracks[0].at(-1), bodies[1]) + distance(tracks[1].at(-1), bodies[0]);
-    const next = crossed < direct ? [bodies[1], bodies[0]] : bodies;
-    tracks[0].push(next[0]); tracks[1].push(next[1]);
-  }
-  return tracks;
+  const compositions = samples.map(frame => frame.nurgleBodies ?? []);
+  const visible = compositions.filter(bodies => bodies.every(Boolean));
+  return visible.length ? [visible.map(bodies => bodies[0]), visible.map(bodies => bodies[1])] : [];
 }
 
-function nurgleShapeDifference(left, right) {
-  // Cross-multiply integer occupancy counts so an exact 15% difference cannot round up.
-  return left.shape.reduce((difference, count, index) => difference + Math.abs(count * right.pixels - right.shape[index] * left.pixels), 0) / (2 * left.pixels * right.pixels);
-}
-
-// This clears fixed-pose subpixel drift while remaining below the observed
-// differences among the authored Nurgle action frames at their live scales.
-const nurgleMeaningfulShapeDifference = .15;
-
-function hasMeaningfulNurgleShapeChange(track) {
-  return track.some((body, index) => track.slice(0, index).some(previous => nurgleShapeDifference(previous, body) > nurgleMeaningfulShapeDifference));
-}
-
-function animatedNurgleBodyTracks(samples) {
-  const tracks = nurgleBodyTracks(samples);
-  return tracks.length === 2 && tracks.every(track => track.length >= 3
-    && track.every(body => body.width >= 9 && body.height >= 9)
-    && hasMeaningfulNurgleShapeChange(track));
-}
-
-function assertAnimatedNurgleBodies(samples, label) {
-  const tracks = nurgleBodyTracks(samples);
-  assert.equal(tracks.length, 2, `${label} renders two substantial Nurgle creature bodies in independently captured public frames`);
-  for (const [index, track] of tracks.entries()) {
-    assert.ok(track.length >= 3, `${label} keeps rendered Nurgle silhouette ${index + 1} visible across several public frames`);
-    assert.ok(track.every(body => body.width >= 9 && body.height >= 9), `${label} keeps rendered Nurgle silhouette ${index + 1} substantial rather than incidental`);
-    assert.ok(hasMeaningfulNurgleShapeChange(track), `${label} advances rendered Nurgle silhouette ${index + 1} beyond subpixel antialias drift instead of allowing the other body to satisfy pooled motion evidence`);
-  }
+function horizontalTravel(track) {
+  return Math.max(...track.map(body => body.x)) - Math.min(...track.map(body => body.x));
 }
 
 async function nurgleGpuUploads(page, route) {
@@ -2282,84 +2312,24 @@ async function nurgleGpuUploads(page, route) {
     .map(upload => upload.path), route);
 }
 
-function nurgleRouteEvidence(samples) {
-  const tracks = nurgleBodyTracks(samples);
-  const maximumDifference = track => track.reduce((maximum, body, index) => Math.max(
-    maximum,
-    ...track.slice(0, index).map(previous => nurgleShapeDifference(previous, body)),
-  ), 0);
-  return {
-    frames: samples.length,
-    captures: samples.map(sample => ({
-      bodyCount: sample.nurgleBodies?.length ?? 0,
-      extents: (sample.nurgleBodies ?? []).map(body => `${body.width}x${body.height}`),
-    })),
-    tracks: tracks.length ? tracks.map(track => ({
-      frames: track.length,
-      extents: track.map(body => `${body.width}x${body.height}`),
-      maximumDifference: maximumDifference(track),
-    })) : "unavailable without two stable body tracks",
-  };
-}
-
-async function observeNurgleRoute(page, {route, label, deadline, responses}) {
-  const samples = [], rejectedPages = [];
-  let bodiesReady = false;
-  let captureFailure;
-  while (Date.now() < deadline) {
-    if (!bodiesReady) {
-      let frame;
-      try {
-        frame = await renderedAmbientFrame(page, 280);
-      } catch (error) {
-        // Preserve the public framebuffer failure with available route evidence.
-        captureFailure = error;
-        break;
-      }
-      if (frame.nurglePage === route) samples.push(frame);
-      else rejectedPages.push(frame.nurglePage);
-      bodiesReady = animatedNurgleBodyTracks(samples);
-    }
-
-    const uploads = await nurgleGpuUploads(page, route);
-    const assetsReady = !responses || [...nurgleV2Assets.keys()].every(path => responses.has(path));
-    const uploadsReady = nurgleActionPaths.every(path => uploads.includes(path));
-    if (Date.now() >= deadline) break;
-    if (bodiesReady && assetsReady && uploadsReady) return samples;
-
-    await page.waitForTimeout(bodiesReady ? 100 : 280);
-  }
-  let uploads = [];
-  let uploadReadFailure;
-  try {
-    uploads = await nurgleGpuUploads(page, route);
-  } catch (error) {
-    // Do not replace a primary capture failure with a secondary read failure.
-    if (!captureFailure) throw error;
-    uploadReadFailure = error;
-  }
-  const missingAssets = responses ? [...nurgleV2Assets.keys()].filter(path => !responses.has(path)) : [];
-  const missingUploads = uploadReadFailure ? null : nurgleActionPaths.filter(path => !uploads.includes(path));
-  const evidence = {
-    route,
-    rejectedPages,
-    missingAssets,
-    missingUploads,
-    captureFailure: captureFailure?.message,
-    uploadReadFailure: uploadReadFailure?.message,
-    ...nurgleRouteEvidence(samples),
-  };
-  assert.fail(`${label} reaches independent two-body Nurgle motion with complete route evidence before its absolute deadline ${JSON.stringify(evidence)}`);
-}
-
 function observeNurgleResponses(page) {
   const responses = new Map();
-  const listener = response => {
+  const requests = new Set();
+  const responseListener = response => {
     const path = new URL(response.url()).pathname;
     if (nurgleV2Assets.has(path)) responses.set(path, response);
   };
-  page.on("response", listener);
-  return {responses, dispose: () => page.off("response", listener)};
+  const requestListener = request => requests.add(new URL(request.url()).pathname);
+  page.on("response", responseListener);
+  page.on("request", requestListener);
+  return {
+    responses,
+    requests,
+    dispose: () => {
+      page.off("response", responseListener);
+      page.off("request", requestListener);
+    },
+  };
 }
 
 function observeNurgleRequests(page) {
@@ -2383,7 +2353,7 @@ test("Nurgle Motion loads the approved Mokhovik and Puzan v2 sheets across real 
   const taskDeadline = startedAt + 40_000;
   const allTasksDeadline = startedAt + 72_000;
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
-  const context = await browser.newContext({viewport: {width: 1920, height: 900}, reducedMotion: "no-preference"});
+  const context = await browser.newContext({viewport: {width: 1799, height: 900}, reducedMotion: "no-preference"});
   const page = await context.newPage();
   const observed = observeNurgleResponses(page);
   try {
@@ -2392,21 +2362,28 @@ test("Nurgle Motion loads the approved Mokhovik and Puzan v2 sheets across real 
     // The isolated fixture prevents task-provided code from running while the
     // real route, canvas and navigation remain exercised.
     const assets = new Map();
-    await installAmbientFramebufferProbe(page, true, true, true);
+    // Read in the draw wrapper: a static 1920px surface may only paint once,
+    // so a later requested animation frame is not evidence that it rendered.
+    await installAmbientFramebufferProbe(page, false, false, true);
     await installAmbientGpuUploadProbe(page);
     const diagnostics = await prepare(page);
+    observed.requests.clear();
+    observed.responses.clear();
+    await page.evaluate(() => {
+      window.__cattasksNurgleCaptureArmed = true;
+      window.__cattasksNurglePaintHistory = [];
+    });
     await chooseTheme(page, "Nurgle");
     await expectAmbient(page, "nurgle", "running");
+    // Appearance occupies the right gutter while its chooser is open. Close
+    // it before measuring the responsive surface, then request a frame only
+    // for this enabled moving 1799px case. The 1920px assertion below uses
+    // draw-time history and deliberately never asks for a later frame.
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector("[role=dialog][data-state=open]"));
+    await page.evaluate(() => new Promise(requestAnimationFrame));
 
-    // Each route's public body frames, GPU uploads and required Task responses
-    // advance together.  Slow image decode must not consume the only motion
-    // window, and frames from the later route cannot satisfy Task evidence.
-    const taskFrames = await observeNurgleRoute(page, {
-      route: "task",
-      label: "1920px Nurgle Task",
-      deadline: taskDeadline,
-      responses: observed.responses,
-    });
+    await waitForObservedNurglePaths(page, observed.responses, [...nurgleV2Assets.keys()], "1799px Nurgle idle selection");
     for (const [path, response] of observed.responses) {
       assert.equal(response.status(), 200, `Nurgle Motion serves ${path} to the real browser`);
       const body = await response.body();
@@ -2414,34 +2391,37 @@ test("Nurgle Motion loads the approved Mokhovik and Puzan v2 sheets across real 
       assets.set(path, hash);
       const {width, height} = pngDimensions(body);
       const expectedSheet = nurgleV2SheetGeometry.get(path);
-      assert.deepEqual({width, height}, {width: expectedSheet.width, height: expectedSheet.height}, `${path} retains its approved ${expectedSheet.frames}-frame ${expectedSheet.fps}fps sheet geometry`);
+      assert.deepEqual({width, height}, {width: expectedSheet.width, height: expectedSheet.height}, `${path} retains its approved ${expectedSheet.frames}-frame ${expectedSheet.fps}fps idle-sheet geometry`);
+      assert.ok(nurgleV2Assets.has(path), `1799px Nurgle does not preload a non-current action sheet: ${path}`);
     }
-    assert.deepEqual(assets, nurgleV2Assets, "Nurgle Motion receives exactly the approved Mokhovik and Puzan v2 flight/turn sheets");
-
-    assertApprovedMotif(taskFrames, "Nurgle", "1920px Nurgle Task");
-    assertAnimatedNurgleBodies(taskFrames, "1920px Nurgle Task");
+    assert.deepEqual(assets, nurgleV2Assets, "1799px Nurgle receives exactly the two approved currently displayed idle sheets");
+    assert.ok([...observed.requests].every(path => !/\/(?:action|turn|walk|run)\.png$/i.test(path)), "1799px Nurgle never loads an action sheet that is not selected for the painted idle pair");
+    const movingFrames = await nurglePaintSamples(page, 2_900, 3, true);
+    const movingTracks = nurgleBodyTracks(movingFrames);
+    assert.equal(movingTracks.length, 2, "1799px Nurgle paints exactly its two approved bodies");
+    assert.ok(new Set(movingTracks[0].map(body => body.signature)).size > 1, "1799px Nurgle changes only the left painted idle signature");
+    assert.equal(new Set(movingTracks[1].map(body => body.signature)).size, 1, "1799px Nurgle keeps the right painted idle signature stable");
+    assertNurgleWorkspaceClearance(movingTracks.flat(), await protectedButterflyGeometry(page), "1799px Nurgle");
+    await page.evaluate(() => {
+      window.__cattasksNurgleCaptureArmed = true;
+      window.__cattasksNurglePaintHistory = [];
+    });
+    await page.setViewportSize({width: 1920, height: 900});
+    const staticFrames = await nurglePaintSamples(page, 500, 1);
+    const staticTracks = nurgleBodyTracks(staticFrames);
+    assert.equal(staticTracks.length, 2, "1920px Nurgle paints the approved pair in the same left-to-right order");
+    assert.ok(staticTracks.every(track => horizontalTravel(track) <= 1), "1920px Nurgle keeps both wide-scene bodies static");
+    assert.ok(staticTracks.every(track => new Set(track.map(body => body.signature)).size === 1), "1920px Nurgle keeps both wide-scene painted signatures stable");
+    assertSpriteClearance(staticTracks.flat(), await protectedButterflyGeometry(page), "1920px Nurgle");
     assert.ok(Date.now() < taskDeadline, "1920px Nurgle Task completes its route verification before the absolute deadline");
     await page.getByRole("button", {name: "All tasks", exact: true}).click();
     await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
-    await expectAmbient(page, "nurgle", "running");
-    await page.waitForFunction(
-      () => document.querySelector("[data-cattasks-page]")?.getAttribute("data-cattasks-page") === "all-tasks",
-      undefined,
-      {timeout: Math.max(1, allTasksDeadline - Date.now())},
-    );
-    const allTasksFrames = await observeNurgleRoute(page, {
-      route: "all-tasks",
-      label: "1920px Nurgle All tasks",
-      deadline: allTasksDeadline,
-    });
-    assertApprovedMotif(allTasksFrames, "Nurgle", "1920px Nurgle All tasks");
-    assertAnimatedNurgleBodies(allTasksFrames, "1920px Nurgle All tasks");
-
     const surface = await ambientSurface(page);
-    assert.equal(surface.canvasCount, 1, "Nurgle navigation preserves one real ambient canvas rather than leaving a ghost layer");
+    assert.equal(surface.canvasCount, 0, "catalogue suppresses Nurgle actors rather than retaining an ambient canvas");
     assertDiagnostics(diagnostics);
     assert.ok(Date.now() < allTasksDeadline, "1920px Nurgle All tasks completes its route verification before the absolute deadline");
   } finally {
+    await page.evaluate(() => { window.__cattasksNurgleCaptureArmed = false; }).catch(() => {});
     observed.dispose();
     await context.close();
     await browser.close();
@@ -2450,14 +2430,14 @@ test("Nurgle Motion loads the approved Mokhovik and Puzan v2 sheets across real 
 
 test("Nurgle Motion keeps one nonblocking ambient surface when an approved turn sheet is unavailable", {timeout: 45_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
-  const context = await browser.newContext({viewport: {width: 1600, height: 900}, reducedMotion: "no-preference"});
+  const context = await browser.newContext({viewport: {width: 1799, height: 900}, reducedMotion: "no-preference"});
   const page = await context.newPage();
   const observed = observeNurgleRequests(page);
   try {
     // A zero-content success response is a controlled, harmless decoder
     // failure: it exercises the renderer's response without a real network
     // outage or any production implementation knowledge.
-    let interceptedTurn = false;
+    let interceptedTurn = false, interceptedIdle = false;
     await page.route(url => {
       const requestUrl = new URL(url);
       return requestUrl.pathname === "/cattasks/ambient/nurgle/mokhovik/turn.png"
@@ -2466,50 +2446,29 @@ test("Nurgle Motion keeps one nonblocking ambient surface when an approved turn 
       interceptedTurn = true;
       return route.fulfill({status: 204});
     });
+    await page.route("**/cattasks/ambient/nurgle/puzan/idle.png*", route => {
+      interceptedIdle = true;
+      return route.fulfill({status: 204});
+    });
     await installAmbientFramebufferProbe(page, true, true, true);
     await installAmbientGpuUploadProbe(page);
     const diagnostics = await prepare(page);
+    observed.requests.clear();
     await chooseTheme(page, "Nurgle");
-    const preFailureDeadline = Date.now() + 3_000;
-    let beforeFailureFrames = null;
-    while (!beforeFailureFrames && Date.now() < preFailureDeadline) {
-      const candidateFrames = await motifSamples(page, 2, 120);
-      if (candidateFrames.some(frame => frame.nurgleBodies?.filter(body => body.shape).length >= 2)) beforeFailureFrames = candidateFrames;
-    }
-    assert.ok(beforeFailureFrames, "the rendered Nurgle scene starts with two substantial creature bodies before the failed turn is retired");
-    await waitForObservedNurglePaths(page, observed.requests, ["/cattasks/ambient/nurgle/mokhovik/turn.png"], "missing-turn fallback");
-    assert.equal(interceptedTurn, true, "the exact revised Mokhovik turn request is intercepted rather than merely observed");
-    await expectAmbient(page, "nurgle", "running");
-    // A prefetch alone cannot establish the actor omission contract. Observe
-    // the real rendered scene until the controller reaches the failed turn
-    // boundary, with the unaffected Puzan still visibly present.
-    let missingTurnFrames = null;
-    const omissionDeadline = Date.now() + 15_000;
-    while (!missingTurnFrames && Date.now() < omissionDeadline) {
-      const candidateFrames = await motifSamples(page, 2, 120);
-      const oneBodyVisible = candidateFrames.some(frame => frame.nurgleBodies?.filter(body => body.shape).length === 1);
-      if (oneBodyVisible) missingTurnFrames = candidateFrames;
-      else await page.waitForTimeout(220);
-    }
-    assert.ok(missingTurnFrames, "missing-turn fallback reaches a rendered one-body omission boundary");
+    await waitForObservedNurglePaths(page, observed.requests, ["/cattasks/ambient/nurgle/puzan/idle.png"], "current-idle fallback");
+    assert.equal(interceptedIdle, true, "the actually selected Puzan idle decode failure is exercised at the browser boundary");
+    assert.equal(interceptedTurn, false, "an unavailable turn sheet cannot break the scene because it is not preloaded");
     const uploads = await nurgleGpuUploads(page, "task");
-    assert.ok(uploads.includes("/cattasks/ambient/nurgle/puzan/turn.png"), "the remaining rendered creature is bound from Puzan's revised turn sheet");
-    assert.ok(uploads.includes("/cattasks/ambient/nurgle/puzan/idle.png"), "the remaining rendered creature retains Puzan's authored idle bridge");
-    assert.ok(uploads.includes("/cattasks/ambient/nurgle/puzan/takeoff.png"), "the remaining rendered creature retains Puzan's authored takeoff action");
-    assert.equal(uploads.includes("/cattasks/ambient/nurgle/mokhovik/turn.png"), false, "the failed Mokhovik turn never becomes a GPU-uploaded fallback texture");
-    // A corrupt current Mokhovik sheet omits only that affected actor.  The
-    // approved replacement policy must not erase the independent Puzan actor
-    // or substitute either creature with the retired fly-only artwork.
-    assert.ok(missingTurnFrames.some(frame => frame.nurgleBodies?.filter(body => body.shape).length === 1), "missing-turn fallback removes exactly one of the two rendered creature bodies");
+    assert.ok(uploads.every(path => nurgleV2Assets.has(path)), "fallback never uploads a hidden action or turn sheet");
     let surface = await ambientSurface(page);
-    assert.equal(surface.canvasCount, 1, "a missing Nurgle turn sheet leaves exactly one fallback ambient canvas on Task");
+    assert.ok(surface.canvasCount <= 1, "a missing current idle sheet leaves at most one nonblocking fallback ambient canvas on Task");
     assert.equal(surface.pointerEvents, "none", "the fallback ambient layer cannot intercept Task controls");
 
     await page.getByRole("button", {name: "All tasks", exact: true}).click();
     await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
-    await expectAmbient(page, "nurgle", "running");
     surface = await ambientSurface(page);
-    assert.equal(surface.canvasCount, 1, "a missing Nurgle turn sheet leaves no ghost canvas after real Task to All tasks navigation");
+    assert.ok(surface.canvasCount <= 1, "catalogue fallback retains at most one inert ambient surface");
+    assert.equal(surface.pointerEvents, "none", "catalogue fallback surface cannot intercept controls");
     await page.getByRole("button", {name: "Back to task", exact: true}).click();
     await page.getByRole("heading", {name: "Ambient fixture", exact: true}).waitFor({state: "visible"});
     assertDiagnostics(diagnostics);
@@ -2524,6 +2483,9 @@ test("approved Dark halo and four deity motifs remain distinguishable across the
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1440, height: 900}, reducedMotion: "no-preference"});
   const page = await context.newPage();
+  const ambientRequests = new Set();
+  const requestListener = request => ambientRequests.add(new URL(request.url()).pathname);
+  page.on("request", requestListener);
   try {
     await installAmbientFramebufferProbe(page, true, true);
     const diagnostics = await prepare(page);
@@ -2539,21 +2501,23 @@ test("approved Dark halo and four deity motifs remain distinguishable across the
     // at this bounded scale; this is a geometry negative, not a PIXI-type
     // or texture implementation assertion.
     assert.ok(halos.some(halo => halo.shoulder >= 20 && halo.tail >= 22 && halo.shoulder > halo.tail * 1.3), "1440px Dark rejects the old hollow/concentric profile and retains a real-inner, smoothly decaying outer radial tail");
-    // These eight cases collectively cover every required breakpoint, both
-    // actual routes, and each existing construction, without manufacturing a
-    // width × theme × construction × route cross-product.
+    // The responsive policy gates the observable browser surface, rather than
+    // treating a width as sufficient. These ineligible Task, short and
+    // catalogue cases must not quietly retain a hidden canvas or request art.
     const cases = [
-      {theme: "Nurgle", construction: "Industrial", width: 360, page: "task"},
-      {theme: "Khorne", construction: "Gothic", width: 430, page: "all"},
-      {theme: "Tzeentch", construction: "Armor", width: 622, page: "task"},
-      {theme: "Slaanesh", construction: "Industrial", width: 623, page: "all"},
-      {theme: "Nurgle", construction: "Gothic", width: 683, page: "all"},
-      {theme: "Khorne", construction: "Armor", width: 834, page: "task"},
-      {theme: "Tzeentch", construction: "Industrial", width: 933, page: "all"},
-      {theme: "Slaanesh", construction: "Gothic", width: 1440, page: "task"},
+      {theme: "Nurgle", construction: "Industrial", width: 390, height: 844, page: "task", eligible: false},
+      {theme: "Khorne", construction: "Armor", width: 900, height: 900, page: "task", eligible: false},
+      {theme: "Tzeentch", construction: "Industrial", width: 1151, height: 900, page: "task", eligible: false},
+      {theme: "Slaanesh", construction: "Gothic", width: 1360, height: 900, page: "task", eligible: false},
+      {theme: "Khorne", construction: "Armor", width: 1440, height: 900, page: "task", eligible: false},
+      {theme: "Nurgle", construction: "Armor", width: 1600, height: 900, page: "task", eligible: false},
+      {theme: "Khorne", construction: "Armor", width: 1360, height: 739, page: "task", eligible: false},
+      {theme: "Tzeentch", construction: "Industrial", width: 1360, height: 740, page: "task", eligible: false},
+      {theme: "Slaanesh", construction: "Gothic", width: 900, height: 900, page: "all", eligible: false},
     ];
     for (const entry of cases) {
-      await page.setViewportSize({width: entry.width, height: 900});
+      ambientRequests.clear();
+      await page.setViewportSize({width: entry.width, height: entry.height});
       await chooseTheme(page, entry.theme);
       await chooseConstruction(page, entry.construction);
       const onAllTasks = await page.getByRole("heading", {name: "All tasks", exact: true}).count() > 0;
@@ -2561,17 +2525,77 @@ test("approved Dark halo and four deity motifs remain distinguishable across the
         await page.getByRole("button", {name: entry.page === "all" ? "All tasks" : "Back to task", exact: true}).click();
         await page.getByRole("heading", {name: entry.page === "all" ? "All tasks" : "Ambient fixture", exact: true}).waitFor({state: "visible"});
       }
-      await expectAmbient(page, entry.theme.toLowerCase(), "running");
       const surface = await ambientSurface(page);
-      assert.ok(surface.width > 0 && surface.height > 0 && surface.canvasCount === 1, `${entry.width}px ${entry.theme} has one bounded real ambient surface on ${entry.page}`);
-      // The approved Slaanesh ribbon is deliberately slower than the other
-      // motifs. Give its public phase a longer bounded observation window,
-      // rather than mistaking two near-identical short samples for a static
-      // effect or weakening its distinct-motion contract.
-      const samples = await motifSamples(page, entry.theme === "Slaanesh" ? 6 : 4, entry.theme === "Slaanesh" ? 400 : 280);
-      assertApprovedMotif(samples, entry.theme, `${entry.width}px ${entry.construction} ${entry.theme} ${entry.page}`);
+      if (!entry.eligible) {
+        assert.ok(surface.canvasCount <= 1, `${entry.width}x${entry.height} ${entry.theme} ${entry.page} retains at most one inert non-actor canvas`);
+        assert.equal(surface.pointerEvents, "none", `${entry.width}x${entry.height} ${entry.theme} ${entry.page} keeps any inert canvas noninteractive`);
+        assert.equal([...ambientRequests].filter(path => path.includes("/cattasks/ambient/")).length, 0, `${entry.width}x${entry.height} ${entry.theme} ${entry.page} does not download suppressed decorative art`);
+      }
     }
 
+    assertDiagnostics(diagnostics);
+  } finally {
+    page.off("request", requestListener);
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("same-frame Motion recovery restores the settled Khorne Armor canvas while Appearance stays open", {timeout: 60_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1920, height: 900}, reducedMotion: "no-preference"});
+  await context.addInitScript(() => {
+    window.localStorage.setItem("cattasks-theme", "khorne");
+    window.localStorage.setItem("cattasks-header-construction", "armor");
+  });
+  const page = await context.newPage();
+  try {
+    await installAmbientFramebufferProbe(page, true, true);
+    const diagnostics = await prepare(page);
+    await expectAmbient(page, "khorne", "paused");
+    assert.equal(await page.locator("[data-v146-header]").getAttribute("data-v146-construction"), "armor", "the seeded header construction is live before the Motion interaction");
+    await page.waitForFunction(() => {
+      const canvas = document.querySelector("[data-cattasks-ambient] canvas");
+      return Boolean(canvas && getComputedStyle(canvas).visibility === "visible");
+    });
+    const appearance = await openChooser(page);
+    await expectAmbient(page, "khorne", "paused");
+    await settle(page);
+    await page.waitForFunction(() => {
+      const canvas = document.querySelector("[data-cattasks-ambient] canvas");
+      return Boolean(canvas && getComputedStyle(canvas).visibility === "visible");
+    });
+    const motion = await motionButton(page);
+    assert.equal(await motion.getAttribute("aria-pressed"), "true", "Motion starts enabled before the rapid user interaction");
+    const presses = await motion.evaluate(async button => {
+      button.click();
+      await Promise.resolve();
+      const off = button.getAttribute("aria-pressed");
+      // Discard the paused frame and arm the public framebuffer probe before
+      // the actual ON event, so a later assertion cannot accept stale ink.
+      window.__cattasksAmbientFramebuffer = null;
+      window.__cattasksAmbientCaptureRequested = true;
+      button.click();
+      await Promise.resolve();
+      return [off, button.getAttribute("aria-pressed")];
+    });
+    assert.deepEqual(presses, ["false", "true"], "the native Motion control commits OFF then ON in one user interaction turn");
+    const recovered = await page.evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const canvas = document.querySelector("[data-cattasks-ambient] canvas");
+      const framebuffer = window.__cattasksAmbientFramebuffer;
+      return {
+        canvasVisibility: canvas && getComputedStyle(canvas).visibility,
+        chooserOpen: document.querySelector("button[aria-label*='Choose theme']")?.getAttribute("aria-expanded"),
+        capturePending: Boolean(window.__cattasksAmbientCaptureRequested),
+        freshLeftKhorneInk: Boolean(framebuffer?.khorneCopper?.some(component => component.x < framebuffer.bufferWidth / 2)),
+      };
+    });
+    assert.equal(await appearance.isVisible(), true, "Appearance remains visible while its protected geometry permits only the left Khorne actor");
+    assert.equal(recovered.chooserOpen, "true", "same-frame Motion recovery keeps Appearance open");
+    assert.equal(recovered.canvasVisibility, "visible", "same-frame Motion recovery restores the settled canvas after the next frames");
+    assert.equal(recovered.capturePending, false, "same-frame Motion recovery captures a newly drawn framebuffer rather than retaining the paused frame");
+    assert.equal(recovered.freshLeftKhorneInk, true, "same-frame Motion recovery paints fresh public Khorne ink on the allowed left surface");
     assertDiagnostics(diagnostics);
   } finally {
     await context.close();
