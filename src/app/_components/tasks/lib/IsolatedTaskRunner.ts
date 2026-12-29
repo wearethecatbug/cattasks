@@ -129,10 +129,12 @@ self.onmessage = ({data}) => {
   const postMessage = self.postMessage.bind(self), arrayIsArray = Array.isArray, numberIsFinite = Number.isFinite, numberIsNaN = Number.isNaN, ownKeys = Reflect.ownKeys, objectNames = Object.getOwnPropertyNames, objectDescriptor = Object.getOwnPropertyDescriptor, objectPrototypeOf = Object.getPrototypeOf, objectPrototype = Object.prototype, isPrototypeOf = Object.prototype.isPrototypeOf, reflectApply = Reflect.apply, arrayPush = Array.prototype.push, arrayMap = Array.prototype.map, arrayJoin = Array.prototype.join, arrayFind = Array.prototype.find, string = String, stringSlice = String.prototype.slice, jsonStringify = JSON.stringify, mathMin = Math.min, mathMax = Math.max, mathRound = Math.round, promisePrototype = Promise.prototype, errorConstructor = Error, set = Set, now = performance.now.bind(performance);
   const cloneArguments = self.structuredClone;
   const hasOwnProperty = Object.prototype.hasOwnProperty;
+  const objectConstructor = Object, promiseResolve = Promise.resolve, promiseThen = Promise.prototype.then;
+  const nonRecordBrandChecks = [Map.prototype.has, Set.prototype.has, Date.prototype.getTime];
   const hasOwnValue = descriptor => reflectApply(hasOwnProperty, descriptor, ['value']);
   const text = value => { try { return reflectApply(stringSlice, string(value), [0, MAX_LOG_LENGTH]); } catch { return '[unprintable]'; } };
   const errorText = error => { try { return error && typeof error === 'object' && typeof error.message === 'string' ? reflectApply(stringSlice, error.message, [0, MAX_LOG_LENGTH]) : text(error); } catch { return 'Unknown error'; } };
-  const isPlainRecord = value => {
+  const hasRecordPrototype = value => {
     const prototype = objectPrototypeOf(value);
     return prototype === objectPrototype || prototype === null;
   };
@@ -150,7 +152,7 @@ self.onmessage = ({data}) => {
     if (actual === null || expected === null || kind === 'string' || kind === 'boolean') return actual === expected;
     if (kind !== 'object') return false;
     const isArray = arrayIsArray(actual);
-    if (isArray !== arrayIsArray(expected) || (!isArray && (!isPlainRecord(actual) || !isPlainRecord(expected)))) return false;
+    if (isArray !== arrayIsArray(expected) || (!isArray && (!hasRecordPrototype(actual) || !hasRecordPrototype(expected)))) return false;
     const actualKeys = ownKeys(actual), expectedKeys = ownKeys(expected);
     if (actualKeys.length !== expectedKeys.length) return false;
     if (isArray) {
@@ -165,7 +167,17 @@ self.onmessage = ({data}) => {
       const key = expectedKeys[index];
       if (typeof key !== 'string' || !equalDataProperty(actual, expected, key, true)) return false;
     }
-    return true;
+    // The expected value comes from a JSON fixture. Probe the actual value only
+    // after the cheaper checks because these intrinsics throw on an ordinary record.
+    for (let index = 0; index < nonRecordBrandChecks.length; index += 1) {
+      try {
+        reflectApply(nonRecordBrandChecks[index], actual, []);
+        return false;
+      } catch {
+        // This intrinsic rejected the receiver's brand.
+      }
+    }
+    return !isNativePromise(actual);
   };
   const display = value => {
     const uninspectable = '[Uninspectable]';
@@ -202,7 +214,27 @@ self.onmessage = ({data}) => {
     try { return cut(inspect(value, 0)); } catch { return uninspectable; }
   };
   const isNativePromise = value => {
-    try { return reflectApply(isPrototypeOf, promisePrototype, [value]); } catch { return false; }
+    try {
+      if (reflectApply(isPrototypeOf, promisePrototype, [value])) return true;
+      if (value === null || typeof value !== 'object') return false;
+      const prototype = objectPrototypeOf(value);
+      if (prototype !== objectPrototype && prototype !== null) return false;
+      const descriptor = objectDescriptor(value, 'constructor') ??
+        (prototype === objectPrototype ? objectDescriptor(objectPrototype, 'constructor') : undefined);
+      if (descriptor && !hasOwnValue(descriptor)) return false;
+      const constructor = descriptor?.value;
+      if (constructor === objectConstructor) {
+        // Resolve returns a Promise with this constructor unchanged. For other receivers,
+        // Object cannot supply resolve/reject callbacks, so it fails before reading then.
+        return reflectApply(promiseResolve, objectConstructor, [value]) === value;
+      }
+      if (constructor !== undefined) return false;
+      // The intrinsic checks the brand first. An undefined constructor skips species
+      // lookup, and neither handler forwards a value to the derived Promise.
+      const ignore = () => undefined;
+      reflectApply(promiseThen, value, [ignore, ignore]);
+      return true;
+    } catch { return false; }
   };
   const safeEqual = (actual, expected) => { try { return equal(actual, expected); } catch { return false; } };
   const report = (status, message, extra = {}) => postMessage({nonce, requestId, status, message: text(message), logs, ...extra});

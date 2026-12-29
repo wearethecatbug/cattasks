@@ -247,14 +247,63 @@ test("CatTasks worker compares only structural JSON results", {timeout: 45_000},
       assert.equal(result.run?.actualText, ["[[[Getter]]]", '{"value": [Getter]}', '{"then": [Getter]}'][index]);
       assert.deepEqual(result.logs, [], "neither known fixture comparison nor display executes accessors");
     }
+
+    const emptyRecordCases = [
+      ["ordinary record", "return {};", true],
+      ["null-prototype record", "return Object.create(null);", true],
+      ["null-prototype Map", "return Object.setPrototypeOf(new Map([['value', 1]]), null);", false],
+      ["object-prototype Map", "return Object.setPrototypeOf(new Map([['value', 1]]), Object.prototype);", false],
+      ["null-prototype Set", "return Object.setPrototypeOf(new Set([1]), null);", false],
+      ["object-prototype Set", "return Object.setPrototypeOf(new Set([1]), Object.prototype);", false],
+      ["null-prototype Date", "return Object.setPrototypeOf(new Date(0), null);", false],
+      ["object-prototype Date", "return Object.setPrototypeOf(new Date(0), Object.prototype);", false],
+      ["empty record in array", "return [{}];", true, [{}]],
+      ["empty record in record", "return {value: {}};", true, {value: {}}],
+      ["object-prototype Promise in array", "return [Object.setPrototypeOf(Promise.resolve({}), Object.prototype)];", false, [{}]],
+      ["null-prototype Promise in array", "return [Object.setPrototypeOf(Promise.resolve({}), null)];", false, [{}]],
+      ["object-prototype Promise in record", "return {value: Object.setPrototypeOf(Promise.resolve({}), Object.prototype)};", false, {value: {}}],
+      ["null-prototype Promise in record", "return {value: Object.setPrototypeOf(Promise.resolve({}), null)};", false, {value: {}}],
+    ];
+    const recordReports = await page.evaluate(async fixtures => {
+      const reports = [];
+      for (const [label, body, expected] of fixtures) {
+        const request = {entryPoint: "value", code: `function value() { ${body} }`, tests: [{args: [], expected}]};
+        const tested = await window.runContractTask({...request, requestId: `test-${label}`, mode: "test"});
+        const previewed = await window.runContractTask({...request, requestId: `run-${label}`, mode: "run", args: []});
+        reports.push({
+          tested,
+          previewed: {
+            requestId: previewed.requestId, status: previewed.status, logs: previewed.logs,
+            matchesExpected: previewed.run?.matchesExpected,
+          },
+        });
+      }
+      return reports;
+    }, emptyRecordCases.map(([label, body, , expected = {}]) => [label, body, expected]));
+
+    assert.deepEqual(recordReports, emptyRecordCases.map(([label, , matchesExpected]) => ({
+      tested: {
+        requestId: `test-${label}`, status: matchesExpected ? "completed" : "test-failed",
+        message: matchesExpected ? "All tests passed: 1/1" : "Test 1 failed.",
+        logs: [], passedCount: matchesExpected ? 1 : 0, totalTests: 1,
+      },
+      previewed: {requestId: `run-${label}`, status: "completed", logs: [], matchesExpected},
+    })), "Test and known Run accept only JSON records for the empty object expectation");
   });
 });
 
 test("CatTasks worker agrees on signed zero in Test and Run", {timeout: 30_000}, async () => {
   await withWorker(async page => {
-    const reports = await page.evaluate(async () => {
+    const reports = await page.evaluate(async thenGetter => {
       const code = "function value(number) { return number * -1; }";
       const run = (requestId, options) => window.runContractTask({requestId, mode: "run", entryPoint: "value", code, ...options});
+      const compareWithEmptyRecord = async (label, body) => {
+        const options = {code: `function value() { ${body} }`, tests: [{args: [], expected: {}}]};
+        return {
+          tested: await run(`${label}-test`, {...options, mode: "test"}),
+          known: await run(`${label}-known`, {...options, args: []}),
+        };
+      };
       return {
         tested: await run("signed-zero-test", {mode: "test", tests: [{args: [0], expected: 0}, {args: [-0], expected: -0}]}),
         known: await run("signed-zero-known", {args: [-0], tests: [{args: [0], expected: -0}]}),
@@ -263,18 +312,36 @@ test("CatTasks worker agrees on signed zero in Test and Run", {timeout: 30_000},
         unknown: await run("signed-zero-unknown", {args: [2], tests: [{args: [0], expected: 0}]}),
         asyncValue: await run("promise-run", {args: [0], tests: [{args: [0], expected: 0}], code: "function value() { return Promise.resolve(0); }"}),
         asyncTest: await run("promise-test", {mode: "test", tests: [{args: [0], expected: 0}], code: "async function value() { return 0; }"}),
+        objectPrototypePromise: await compareWithEmptyRecord("promise-object-prototype", "return Object.setPrototypeOf(Promise.resolve({}), Object.prototype);"),
+        nullPrototypePromise: await compareWithEmptyRecord("promise-null-prototype", "return Object.setPrototypeOf(Promise.resolve({}), null);"),
+        getterRecord: await compareWithEmptyRecord("record-then-getter", thenGetter),
       };
-    });
+    }, getterThen);
     checkWorkerTest(reports.tested, "signed-zero-test", "All tests passed: 2/2", 2, 2);
     const details = result => [result.status, result.run?.inputText, result.run?.actualText, result.run?.expectedText, result.run?.matchesExpected];
     assert.deepEqual(details(reports.known), ["completed", "[0]", "0", "0", true]);
     assert.deepEqual(details(reports.reverse), ["completed", "[0]", "0", "0", true]);
     assert.deepEqual(details(reports.wrong), ["completed", "[0]", "0", "1", false]);
     assert.deepEqual(details(reports.unknown), ["completed", "[2]", "-2", undefined, undefined]);
-    for (const result of [reports.asyncValue, reports.asyncTest]) {
-      assert.equal(result.status, "runtime-error");
-      assert.equal(result.message, "Runtime error: Async solutions are not supported.");
+    for (const [requestId, result] of [
+      ["promise-run", reports.asyncValue],
+      ["promise-test", reports.asyncTest],
+      ["promise-object-prototype-test", reports.objectPrototypePromise.tested],
+      ["promise-object-prototype-known", reports.objectPrototypePromise.known],
+      ["promise-null-prototype-test", reports.nullPrototypePromise.tested],
+      ["promise-null-prototype-known", reports.nullPrototypePromise.known],
+    ]) {
+      assert.equal(result.requestId, requestId);
+      assert.equal(result.status, "runtime-error", requestId);
+      assert.equal(result.message, "Runtime error: Async solutions are not supported.", requestId);
+      assert.deepEqual(result.logs, [], requestId);
     }
+    checkWorkerTest(reports.getterRecord.tested, "record-then-getter-test", "Test 1 failed.", 0, 1);
+    assert.equal(reports.getterRecord.known.requestId, "record-then-getter-known");
+    assert.equal(reports.getterRecord.known.status, "completed");
+    assert.equal(reports.getterRecord.known.run?.matchesExpected, false);
+    assert.equal(reports.getterRecord.known.run?.actualText, '{"then": [Getter]}');
+    assert.deepEqual(reports.getterRecord.known.logs, []);
   });
 });
 
