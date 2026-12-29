@@ -64,6 +64,24 @@ async function setActiveDraft(page, starterCode, value) {
   }, value);
 }
 
+async function waitForDraftWorker(page) {
+  // Complete the real worker's in-flight CDN startup before replacing or closing its document.
+  await page.waitForFunction(async () => {
+    const input = document.querySelector('.monaco-editor textarea[aria-label="User JavaScript code"]');
+    const monaco = window.monaco;
+    const model = monaco?.editor.getEditors().find(editor => editor.getDomNode()?.contains(input))?.getModel();
+    if (!model) return false;
+    const connect = await monaco.languages.typescript.getJavaScriptWorker();
+    const worker = await connect(model.uri);
+    return Array.isArray(await worker.getSyntacticDiagnostics(model.uri.toString()));
+  }, undefined, {timeout: 10_000});
+}
+
+async function reloadDraftTab(page) {
+  await waitForDraftWorker(page);
+  await page.reload({waitUntil: "domcontentloaded"});
+}
+
 async function assertHintProgress(page, revealed, total, message) {
   const progress = page.getByRole("status", {name: "Hint progress", exact: true});
   await progress.waitFor({state: "visible"});
@@ -762,7 +780,7 @@ test("CatTasks restores the latest per-task draft and exposes one truthful autos
     const storage = Storage.prototype;
     const originalSetItem = storage.setItem;
     storage.setItem = function(key, value) {
-      if (window.__blockDraftWrites && String(key).startsWith("cattasks:task-draft:v1:")) {
+      if (window.__blockDraftWrites && String(key).startsWith("cattasks:task-draft:v2:")) {
         throw new DOMException("quota", "QuotaExceededError");
       }
       return originalSetItem.call(this, key, value);
@@ -787,29 +805,36 @@ test("CatTasks restores the latest per-task draft and exposes one truthful autos
     await setActiveDraft(page, catalog.tasks[0].starterCode, durableDraft);
     await page.getByRole("status", {name: "Draft autosave status", exact: true}).filter({hasText: "Draft saved automatically"}).waitFor();
     const stored = await page.evaluate(() => Object.entries(localStorage)
-      .filter(([key]) => key.startsWith("cattasks:task-draft:v1:"))
+      .filter(([key]) => key.startsWith("cattasks:task-draft:"))
       .map(([key, value]) => ({key, value: JSON.parse(value)})));
     assert.deepEqual(stored.map(({key, value}) => ({key, version: value.version, taskId: value.taskId, draft: value.draft})), [{
-      key: `cattasks:task-draft:v1:${encodeURIComponent(catalog.tasks[0].id)}`,
-      version: 1,
+      key: `cattasks:task-draft:v2:${encodeURIComponent(catalog.tasks[0].id)}`,
+      version: 2,
       taskId: catalog.tasks[0].id,
       draft: durableDraft,
     }], "the latest edited task owns one versioned durable draft envelope");
 
     await autosave.evaluate(node => {
       window.__autosaveNode = node;
-      window.__autosaveMutated = false;
-      new MutationObserver(() => { window.__autosaveMutated = true; }).observe(node, {childList: true, characterData: true, subtree: true});
+      window.__autosaveUpdates = [];
+      new MutationObserver(() => {
+        window.__autosaveUpdates.push(node.textContent.trim());
+      }).observe(node, {childList: true, characterData: true, subtree: true});
     });
     const secondDurableDraft = "function echo(value) { return `latest:${value}`; }";
     await setActiveDraft(page, durableDraft, secondDurableDraft);
     await page.waitForFunction(({key, draft}) => JSON.parse(localStorage.getItem(key)).draft === draft, {
-      key: `cattasks:task-draft:v1:${encodeURIComponent(catalog.tasks[0].id)}`,
+      key: `cattasks:task-draft:v2:${encodeURIComponent(catalog.tasks[0].id)}`,
       draft: secondDurableDraft,
     });
-    assert.equal(await page.evaluate(() => window.__autosaveMutated), false, "another successful edit does not recreate or reannounce an unchanged saved state");
+    await autosave.filter({hasText: "Draft saved automatically"}).waitFor();
+    assert.equal(await autosave.evaluate(node => node === window.__autosaveNode), true, "a later save retains the same live region");
+    assert.equal(await autosave.count(), 1, "a later save retains one autosave announcement surface");
+    const updates = await page.evaluate(() => window.__autosaveUpdates);
+    assert.ok(updates.every(text => /Saving draft|Draft saved automatically/.test(text)), "a later save announces only a real save transition");
+    assert.ok(updates.filter(text => text.includes("Draft saved automatically")).length <= 1, "a later save never announces the same completed transition twice");
 
-    await page.reload({waitUntil: "domcontentloaded"});
+    await reloadDraftTab(page);
     await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
     await page.waitForFunction(expected => (window.monaco?.editor.getModels() ?? []).some(model => model.getValue() === expected), secondDurableDraft);
     await page.waitForFunction(expected => document.querySelector(".monaco-editor .view-lines")?.textContent?.replace(/\s/g, "") === expected.replace(/\s/g, ""), secondDurableDraft);
@@ -834,10 +859,14 @@ test("CatTasks ignores a malformed initial draft without replacing it before the
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext();
   const page = await context.newPage();
-  const draftKey = `cattasks:task-draft:v1:${encodeURIComponent(catalog.tasks[0].id)}`;
+  const draftKey = `cattasks:task-draft:v2:${encodeURIComponent(catalog.tasks[0].id)}`;
+  const legacyKey = `cattasks:task-draft:v1:${encodeURIComponent(catalog.tasks[0].id)}`;
   const malformed = "{not valid JSON";
   const savedKey = `cattasks:saved-solution:v1:${encodeURIComponent(catalog.tasks[0].id)}`;
-  await context.addInitScript(({draftKey, malformed}) => localStorage.setItem(draftKey, malformed), {draftKey, malformed});
+  await context.addInitScript(({draftKey, legacyKey, malformed}) => {
+    localStorage.setItem(draftKey, malformed);
+    localStorage.setItem(legacyKey, malformed);
+  }, {draftKey, legacyKey, malformed});
   await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
 
   try {
@@ -846,6 +875,7 @@ test("CatTasks ignores a malformed initial draft without replacing it before the
     await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
     await page.waitForFunction(() => Boolean(window.monaco?.editor.getModels().length));
     assert.equal(await page.evaluate(key => localStorage.getItem(key), draftKey), malformed, "initial hydration leaves malformed browser data untouched");
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), legacyKey), malformed, "initial hydration leaves malformed legacy data untouched");
     assert.equal((await visibleEditorText(page)).replace(/\s/g, ""), catalog.tasks[0].starterCode.replace(/\s/g, ""), "malformed initial data falls back to the selected task starter draft");
 
     const automaticDraft = "function echo(value) { return `manual-snapshot:${value}`; }";
@@ -856,6 +886,7 @@ test("CatTasks ignores a malformed initial draft without replacing it before the
     const storage = await page.evaluate(({draftKey, savedKey}) => ({draft: JSON.parse(localStorage.getItem(draftKey)), saved: localStorage.getItem(savedKey)}), {draftKey, savedKey});
     assert.equal(storage.draft.draft, automaticDraft, "autosave keeps its own versioned envelope after the manual snapshot is saved");
     assert.equal(storage.saved, automaticDraft, "manual Save keeps its independent per-task snapshot key");
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), legacyKey), malformed, "the explicit edit leaves malformed legacy data untouched");
 
     const argumentsInput = page.locator("#task-run-arguments");
     await argumentsInput.fill('["manual"]');
@@ -875,12 +906,12 @@ test("CatTasks retains a live draft while reads fail and resumes autosave after 
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext();
   const page = await context.newPage();
-  const draftKey = `cattasks:task-draft:v1:${encodeURIComponent(catalog.tasks[0].id)}`;
+  const draftKey = `cattasks:task-draft:v2:${encodeURIComponent(catalog.tasks[0].id)}`;
   await context.addInitScript(() => {
     const storage = Storage.prototype;
     const originalGetItem = storage.getItem;
     storage.getItem = function(key) {
-      if (window.__blockDraftReads && String(key).startsWith("cattasks:task-draft:v1:")) {
+      if (window.__blockDraftReads && String(key).startsWith("cattasks:task-draft:")) {
         throw new DOMException("denied", "SecurityError");
       }
       return originalGetItem.call(this, key);
@@ -905,9 +936,856 @@ test("CatTasks retains a live draft while reads fail and resumes autosave after 
     await setActiveDraft(page, liveDraft, recoveredDraft);
     await page.getByRole("status", {name: "Draft autosave status", exact: true}).filter({hasText: "Draft saved automatically"}).waitFor();
     const stored = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), draftKey);
-    assert.deepEqual({version: stored.version, taskId: stored.taskId, draft: stored.draft}, {version: 1, taskId: catalog.tasks[0].id, draft: recoveredDraft}, "the next user edit resumes durable autosave after browser storage recovers");
+    assert.deepEqual({version: stored.version, taskId: stored.taskId, draft: stored.draft}, {version: 2, taskId: catalog.tasks[0].id, draft: recoveredDraft}, "the next user edit resumes durable autosave after browser storage recovers");
   } finally {
     await context.close();
+    await browser.close();
+  }
+});
+
+function draftStatus(page, message) {
+  return page.getByRole("status", {name: "Draft autosave status", exact: true}).filter({hasText: message});
+}
+
+async function openDraftTab(context, page) {
+  page ??= await context.newPage();
+  const diagnostics = [];
+  page.on("pageerror", error => diagnostics.push(error.message));
+  page.on("console", message => { if (message.type() === "error") diagnostics.push(message.text()); });
+  page.on("requestfailed", request => diagnostics.push(`${request.method()} ${request.url()} ${request.failure()?.errorText}`));
+  page.on("response", response => { if (response.status() >= 400) diagnostics.push(`${response.status()} ${response.url()}`); });
+  const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
+  assert.equal(response?.status(), 200, "each disposable same-origin tab loads the real application");
+  await page.getByLabel("User JavaScript code", {exact: true}).waitFor();
+  await page.waitForFunction(() => {
+    const input = document.querySelector('textarea[aria-label="User JavaScript code"]');
+    return Boolean(window.monaco?.editor.getEditors().find(editor => editor.getDomNode()?.contains(input))?.getModel());
+  });
+  return {page, diagnostics};
+}
+
+async function openDraftTabFromOpener(context, opener) {
+  const [popup] = await Promise.all([
+    opener.waitForEvent("popup", {timeout: 10_000}),
+    opener.evaluate(() => {
+      sessionStorage.setItem("draft-test:opener-probe", "copied from A");
+      window.open("about:blank", "_blank");
+    }),
+  ]);
+  const tab = await openDraftTab(context, popup);
+  assert.equal(await popup.evaluate(() => sessionStorage.getItem("draft-test:opener-probe")), "copied from A", "the new tab inherits the opener's session storage");
+  return tab;
+}
+
+async function draftCodeInView(page) {
+  return page.getByLabel("User JavaScript code", {exact: true}).evaluate(input => {
+    const editor = window.monaco?.editor.getEditors().find(candidate => candidate.getDomNode()?.contains(input));
+    const model = editor?.getModel();
+    if (!model) throw new Error("the active user editor has no Monaco model");
+    return model.getValue();
+  });
+}
+
+async function verifyDraftRecoveryControls(page, expected) {
+  await draftStatus(page, "Draft conflict: multiple versions are saved.").waitFor();
+  const disclosure = page.getByText("Draft versions", {exact: true});
+  await disclosure.click();
+  const recoveries = page.getByRole("button", {name: /^Use draft [0-9]+$/});
+  assert.equal(await recoveries.count(), expected.length, "each retained version has exactly one accessible recovery control");
+  const previews = await page.getByRole("region", {name: /^Draft [0-9]+$/}).locator("pre").allTextContents();
+  assert.deepEqual(previews.sort(), [...expected].sort(), "both exact drafts remain discoverable after reload");
+  let current = await draftCodeInView(page);
+  assert.ok(expected.includes(current), "reload selects one of the exact retained versions");
+  const startingCode = current;
+  for (let index = 0; index < expected.length; index++) {
+    const action = recoveries.and(page.locator("button:not([aria-disabled='true'])"));
+    assert.equal(await action.count(), 1, "the user can choose the version outside the active editor");
+    const next = expected.find(draft => draft !== current);
+    await action.click();
+    await page.waitForFunction(expectedCode => {
+      const input = document.querySelector('textarea[aria-label="User JavaScript code"]');
+      const model = window.monaco?.editor.getEditors().find(editor => editor.getDomNode()?.contains(input))?.getModel();
+      return model?.getValue() === expectedCode;
+    }, next);
+    current = await draftCodeInView(page);
+    assert.equal(current, next, "the chosen version reaches the visible editor unchanged");
+    assert.equal(await recoveries.count(), expected.length, "selecting a version leaves both recovery actions available");
+  }
+  assert.equal(current, startingCode, "selecting the other copy then returning does not remove a version");
+}
+
+async function editAndReadDraftSaveStatus(page, currentCode, newCode) {
+  // Wait for a new announcement so the hydrated draft's saved status cannot satisfy this edit.
+  await page.getByRole("status", {name: "Draft autosave status", exact: true}).evaluate(status => {
+    window.__draftSaveAnnouncement = null;
+    const observer = new MutationObserver(() => {
+      const message = status.textContent.trim();
+      if (message === "Draft saved automatically" || message === "Draft conflict: multiple versions are saved.") {
+        window.__draftSaveAnnouncement = message;
+        observer.disconnect();
+      }
+    });
+    observer.observe(status, {childList: true, characterData: true, subtree: true});
+  });
+  await setActiveDraft(page, currentCode, newCode);
+  const announcement = await page.waitForFunction(() => window.__draftSaveAnnouncement, undefined, {timeout: 10_000});
+  return announcement.jsonValue();
+}
+
+test("CatTasks protects workspace status when another tab saves the untouched starter text", {timeout: 60_000}, async t => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({reducedMotion: "reduce"});
+  const task = catalog.tasks[0];
+  const draftKey = `cattasks:task-draft:v2:${encodeURIComponent(task.id)}`;
+  const distinct = "// a different draft in the other tab\n" + task.starterCode;
+  let live;
+  let writer;
+  try {
+    await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+    live = await openDraftTab(context);
+    writer = await openDraftTab(context);
+    const autosave = live.page.getByRole("status", {name: "Draft autosave status", exact: true});
+    const keep = live.page.getByRole("button", {name: "Keep this draft", exact: true});
+    await draftStatus(live.page, "No saved draft yet").waitFor();
+    assert.equal(await draftCodeInView(live.page), task.starterCode, "the live tab opens on the untouched starter");
+
+    await setActiveDraft(writer.page, task.starterCode, distinct);
+    await draftStatus(writer.page, "Draft saved automatically").waitFor();
+    await draftStatus(live.page, "Current code is not saved. Another draft is available.").waitFor();
+    await keep.waitFor();
+    assert.equal(await draftCodeInView(live.page), task.starterCode, "a different foreign save leaves the untouched starter in the live editor");
+
+    await setActiveDraft(writer.page, distinct, task.starterCode);
+    await writer.page.waitForFunction(({key, code}) => JSON.parse(localStorage.getItem(key))?.draft === code,
+      {key: draftKey, code: task.starterCode}, {timeout: 10_000});
+    await draftStatus(live.page, "Draft saved automatically").waitFor({timeout: 10_000}).catch(async error => {
+      const actual = await autosave.innerText({timeout: 1_000}).catch(() => "unavailable");
+      t.diagnostic(`Live status after the other tab durably saved the matching starter: ${actual}`);
+      throw error;
+    });
+    assert.equal(await draftCodeInView(live.page), task.starterCode, "the matching foreign save leaves the exact starter in the live editor");
+    assert.equal(await keep.count(), 0, "matching saved text has no Keep this draft action");
+    assert.deepEqual([...live.diagnostics, ...writer.diagnostics], []);
+  } finally {
+    writeBrowserDiagnostics("workspace-matching-foreign-starter", {live: live?.diagnostics, writer: writer?.diagnostics});
+    await context.close();
+    await browser.close();
+  }
+});
+
+async function reloadObservingDraftWarning(page) {
+  const controller = new AbortController();
+  let observeDialog;
+  const dialogOpened = new Promise(resolve => { observeDialog = resolve; });
+  page.once("dialog", observeDialog);
+  try {
+    const outcome = await Promise.race([
+      dialogOpened.then(dialog => ({dialog})),
+      page.reload({waitUntil: "domcontentloaded", timeout: 10_000, signal: controller.signal})
+        .then(response => ({http: response?.status() ?? null})),
+    ]);
+    if (outcome.dialog) {
+      const type = outcome.dialog.type();
+      await outcome.dialog.dismiss();
+      return {dialog: type};
+    }
+    return outcome;
+  } finally {
+    page.off("dialog", observeDialog);
+    // A dismissed beforeunload has no navigation for Playwright to finish waiting on.
+    controller.abort();
+  }
+}
+
+test("CatTasks protects workspace edits from reload while a draft write is pending on another task", {timeout: 60_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({reducedMotion: "reduce"});
+  const [task, otherTask] = catalog.tasks;
+  const draftKey = `cattasks:task-draft:v2:${encodeURIComponent(task.id)}`;
+  const durable = "// previously saved\n" + task.starterCode;
+  const pending = "// latest pending edit\n" + task.starterCode;
+  const evidence = {};
+  let tab;
+  try {
+    await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+    const holderUrl = new URL("/__test_draft_lock_holder", baseUrl).href;
+    await context.route(holderUrl, route => route.fulfill({contentType: "text/html", body: "<!doctype html><title>Draft lock holder</title>"}));
+    const holder = await context.newPage();
+    assert.equal((await holder.goto(holderUrl))?.status(), 200, "the inert same-origin lock holder loads");
+    tab = await openDraftTab(context);
+    const {page} = tab;
+    await waitForDraftWorker(page);
+    await setActiveDraft(page, task.starterCode, durable);
+    await draftStatus(page, "Draft saved automatically").waitFor();
+    const previousRecord = await page.evaluate(key => localStorage.getItem(key), draftKey);
+    assert.equal(JSON.parse(previousRecord)?.draft, durable, "the first edit is durable before the lock is held");
+
+    const acquired = await holder.evaluate(key => new Promise((resolve, reject) => {
+      navigator.locks.request(key, {ifAvailable: true}, lock => {
+        resolve(Boolean(lock));
+        // The browser releases this lock when the disposable holder page closes.
+        if (lock) return new Promise(() => {});
+      }).catch(reject);
+    }), draftKey);
+    assert.equal(acquired, true, "the holder acquires the real lock used for this task's storage write");
+    await setActiveDraft(page, durable, pending);
+    await draftStatus(page, "Saving draft…").waitFor();
+    await page.waitForFunction(async key => {
+      const {held, pending} = await navigator.locks.query();
+      return held.some(lock => lock.name === key) && pending.some(lock => lock.name === key);
+    }, draftKey, {timeout: 10_000});
+    assert.equal(await draftCodeInView(page), pending, "the edit reaches the live editor while its write waits for the lock");
+
+    await selectTaskFromCatalogue(page, otherTask.title);
+    await page.getByRole("heading", {name: otherTask.title, exact: true}).waitFor();
+    await draftStatus(page, "No saved draft yet").waitFor();
+    assert.equal(await draftCodeInView(page), otherTask.starterCode, "the pending edit belongs to the task now out of view");
+    assert.equal(await page.evaluate(() => navigator.userActivation.hasBeenActive), true, "the real task selection supplies the browser activation needed to show a departure warning");
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), draftKey), previousRecord, "the pending edit has not reached durable storage at the reload attempt");
+    const originalDocument = await page.evaluate(() => performance.timeOrigin);
+
+    evidence.pendingReload = await reloadObservingDraftWarning(page);
+    assert.deepEqual(evidence.pendingReload, {dialog: "beforeunload"}, "a user reload warns before an outstanding edit on another task can be lost");
+    assert.equal(await page.evaluate(() => performance.timeOrigin), originalDocument, "dismissing the warning keeps the same document");
+    await selectTaskFromCatalogue(page, task.title);
+    await draftStatus(page, "Saving draft…").waitFor();
+    assert.equal(await draftCodeInView(page), pending, "after cancelling reload, the original task still contains the exact pending text");
+
+    await holder.close();
+    await draftStatus(page, "Draft saved automatically").waitFor();
+    assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key))?.draft, draftKey), pending, "releasing the lock persists the exact retained edit");
+    evidence.savedReload = await reloadObservingDraftWarning(page);
+    assert.deepEqual(evidence.savedReload, {http: 200}, "a durable edit allows a normal reload without a stale beforeunload warning");
+    assert.notEqual(await page.evaluate(() => performance.timeOrigin), originalDocument, "the normal reload creates a fresh document");
+    await waitForDraftWorker(page);
+    await draftStatus(page, "Draft saved automatically").waitFor();
+    assert.equal(await draftCodeInView(page), pending, "the reloaded editor restores the exact latest durable text");
+    assert.deepEqual(tab.diagnostics, []);
+  } finally {
+    writeBrowserDiagnostics("workspace-pending-reload", {...evidence, browser: tab?.diagnostics});
+    await context.close();
+    await browser.close();
+  }
+});
+
+for (const [scenario, dropDraftNotice] of [["without a storage notification", true], ["with copied session storage", false]]) {
+  test(`CatTasks late-joining tab preserves both draft versions ${scenario}`, {timeout: 75_000}, async () => {
+    const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+    const context = await browser.newContext({reducedMotion: "reduce"});
+    const task = catalog.tasks[0];
+    const initial = "// one-tab draft\n" + task.starterCode;
+    const draftA = "// original tab's draft\n" + task.starterCode;
+    const draftB = "// late-joining tab's draft\n" + task.starterCode;
+    try {
+      await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+      if (dropDraftNotice) {
+        await context.addInitScript(() => {
+          window.__suppressedDraftNotices = 0;
+          window.addEventListener("storage", event => {
+            if (event.storageArea !== localStorage) return;
+            if (event.key?.startsWith("cattasks:task-draft:")) window.__suppressedDraftNotices++;
+            event.stopImmediatePropagation();
+          }, true);
+        });
+      }
+
+      const tabA = await openDraftTab(context);
+      await setActiveDraft(tabA.page, task.starterCode, initial);
+      await draftStatus(tabA.page, "Draft saved automatically").waitFor();
+      await reloadDraftTab(tabA.page);
+      await draftStatus(tabA.page, "Draft saved automatically").waitFor();
+      assert.equal(await draftCodeInView(tabA.page), initial, "the original tab restores its exact single saved draft");
+      assert.equal(await editAndReadDraftSaveStatus(tabA.page, initial, draftA), "Draft saved automatically", "editing after a single-tab reload does not create a conflict");
+      assert.equal(await tabA.page.getByText("Draft versions", {exact: true}).count(), 0, "one editing tab has no competing version to recover");
+
+      const tabB = dropDraftNotice ? await openDraftTab(context) : await openDraftTabFromOpener(context, tabA.page);
+      assert.equal(await draftCodeInView(tabB.page), draftA, "the late-joining tab first restores the original tab's exact code");
+      await draftStatus(tabB.page, "Draft saved automatically").waitFor();
+      const noticeCount = dropDraftNotice ? await tabA.page.evaluate(() => window.__suppressedDraftNotices) : 0;
+      const announcement = await editAndReadDraftSaveStatus(tabB.page, draftA, draftB);
+      if (dropDraftNotice) {
+        await tabA.page.waitForFunction(count => window.__suppressedDraftNotices > count, noticeCount, {timeout: 10_000});
+      }
+      assert.equal(await draftCodeInView(tabA.page), draftA, "the second save leaves the original tab's active editor intact");
+      assert.equal(await draftCodeInView(tabB.page), draftB, "the late joiner's exact edited code remains in its editor");
+
+      await reloadDraftTab(tabA.page);
+      await verifyDraftRecoveryControls(tabA.page, [draftA, draftB]);
+      assert.equal(announcement, "Draft conflict: multiple versions are saved.", "the late-joining tab reports the conflict before any recovery action");
+      assert.deepEqual([...tabA.diagnostics, ...tabB.diagnostics], []);
+    } finally {
+      await context.close();
+      await browser.close();
+    }
+  });
+}
+
+for (const [scenario, {joinsBeforeReload, denyInitialSessionWrites, denyReloadSessionReads, useOpener}] of [
+  ["B joins before reload", {joinsBeforeReload: true}],
+  ["B joins after reload", {}],
+  ["B joins after reload with A's initial session storage writes denied", {denyInitialSessionWrites: true}],
+  ["B joins after reload with A's reload session storage reads denied", {denyReloadSessionReads: true}],
+  ["B inherits A's session storage with A's reload session storage reads denied", {denyReloadSessionReads: true, useOpener: true}],
+]) {
+  test(`CatTasks keeps both drafts when a remote edit arrives after reload before task reselection (${scenario})`, {timeout: 75_000}, async () => {
+    const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+    const context = await browser.newContext({reducedMotion: "reduce"});
+    const [defaultTask, secondTask] = catalog.tasks;
+    const draftA = "// Persisted from A\n" + secondTask.starterCode;
+    const draftB = "// Later edit from B\n" + secondTask.starterCode;
+    try {
+      await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+      const pageA = await context.newPage();
+      if (denyInitialSessionWrites) {
+        await pageA.addInitScript(() => {
+          if (window !== window.top || performance.getEntriesByType("navigation")[0]?.type === "reload") return;
+          const setItem = Storage.prototype.setItem;
+          window.__deniedSessionWrites = 0;
+          Storage.prototype.setItem = function (key, value) {
+            if (this === sessionStorage) {
+              window.__deniedSessionWrites++;
+              throw new DOMException("test session storage quota", "QuotaExceededError");
+            }
+            return setItem.call(this, key, value);
+          };
+        });
+      }
+      if (denyReloadSessionReads) {
+        await pageA.addInitScript(() => {
+          if (window !== window.top || performance.getEntriesByType("navigation")[0]?.type !== "reload") return;
+          const getItem = Storage.prototype.getItem;
+          window.__deniedSessionReads = 0;
+          Storage.prototype.getItem = function (key) {
+            if (this === sessionStorage) {
+              window.__deniedSessionReads++;
+              throw new DOMException("test session storage read denied", "SecurityError");
+            }
+            return getItem.call(this, key);
+          };
+        });
+      }
+      const tabA = await openDraftTab(context, pageA);
+      if (denyInitialSessionWrites) {
+        assert.ok(await pageA.evaluate(() => window.__deniedSessionWrites > 0), "A reaches the session storage fault during startup");
+      }
+      const defaultHeading = tabA.page.getByRole("heading", {level: 1, name: defaultTask.title, exact: true});
+      const reloadToDefault = async () => {
+        await reloadDraftTab(tabA.page);
+        await defaultHeading.waitFor({state: "visible"});
+        await tabA.page.getByLabel("User JavaScript code", {exact: true}).waitFor({state: "visible"});
+      };
+
+      await selectTaskFromCatalogue(tabA.page, secondTask.title);
+      assert.equal(await editAndReadDraftSaveStatus(tabA.page, secondTask.starterCode, draftA), "Draft saved automatically", "A saves its exact task 02 edit before B opens");
+      if (!joinsBeforeReload) await reloadToDefault();
+      if (denyReloadSessionReads) {
+        assert.ok(await pageA.evaluate(() => window.__deniedSessionReads > 0), "A reaches the session storage read fault on the default task reload");
+      }
+      if (denyInitialSessionWrites) {
+        const recovered = await pageA.evaluate(() => {
+          const probe = "draft-test:session-recovery";
+          sessionStorage.setItem(probe, "available");
+          return sessionStorage.getItem(probe);
+        });
+        assert.equal(recovered, "available", "A can write to session storage again after reload");
+      }
+
+      const tabB = useOpener ? await openDraftTabFromOpener(context, pageA) : await openDraftTab(context);
+      await selectTaskFromCatalogue(tabB.page, secondTask.title);
+      await draftStatus(tabB.page, "Draft saved automatically").waitFor();
+      assert.equal(await draftCodeInView(tabB.page), draftA, "B restores A's exact task 02 draft before editing");
+      if (joinsBeforeReload) await reloadToDefault();
+
+      await editAndReadDraftSaveStatus(tabB.page, draftA, draftB);
+      assert.equal(await draftCodeInView(tabB.page), draftB, "B completes its edit while A is on the default task");
+      assert.equal(await defaultHeading.isVisible(), true, "A still shows the default task after B's save");
+      await selectTaskFromCatalogue(tabA.page, secondTask.title);
+      await verifyDraftRecoveryControls(tabA.page, [draftA, draftB]);
+      assert.deepEqual([...tabA.diagnostics, ...tabB.diagnostics], []);
+    } finally {
+      await context.close();
+      await browser.close();
+    }
+  });
+}
+
+test("CatTasks retains one draft across reloads while another tab edits a different task", {timeout: 75_000}, async t => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({reducedMotion: "reduce"});
+  const [defaultTask, secondTask] = catalog.tasks;
+  const unrelatedDraft = "// A's task 02 draft\n" + secondTask.starterCode;
+  const revisions = ["first", "second", "third"].map(edit => "// B's " + edit + " edit\n" + defaultTask.starterCode);
+  const saved = "Draft saved automatically";
+  let tabA;
+  let tabB;
+  try {
+    await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+    tabA = await openDraftTab(context);
+    await selectTaskFromCatalogue(tabA.page, secondTask.title);
+    assert.equal(await editAndReadDraftSaveStatus(tabA.page, secondTask.starterCode, unrelatedDraft), saved, "A saves task 02 before B opens");
+
+    tabB = await openDraftTab(context);
+    const draftVersions = tabB.page.getByText("Draft versions", {exact: true});
+    let previous = defaultTask.starterCode;
+    for (const [index, draft] of revisions.entries()) {
+      const step = "B's task 01 edit " + (index + 1);
+      assert.equal(await editAndReadDraftSaveStatus(tabB.page, previous, draft), saved, step + " announces a new save without a conflict");
+      assert.equal(await draftCodeInView(tabB.page), draft, step + " stays in the active editor");
+      assert.equal(await draftVersions.count(), 0, step + " adds no recoverable historical version");
+
+      await reloadDraftTab(tabB.page);
+      await draftStatus(tabB.page, saved).waitFor({state: "visible", timeout: 10_000});
+      assert.equal(await draftCodeInView(tabB.page), draft, step + " is the exact draft restored after reloading B");
+      assert.equal(await draftVersions.count(), 0, step + " still has a single draft after reload");
+      previous = draft;
+    }
+
+    assert.equal(await tabA.page.getByRole("heading", {level: 1, name: secondTask.title, exact: true}).isVisible(), true, "A remains open on task 02");
+    assert.equal(await draftCodeInView(tabA.page), unrelatedDraft, "B's reloads and edits preserve A's active draft");
+    await selectTaskFromCatalogue(tabB.page, secondTask.title);
+    await draftStatus(tabB.page, saved).waitFor({state: "visible", timeout: 10_000});
+    assert.equal(await draftCodeInView(tabB.page), unrelatedDraft, "B can also restore A's exact durable task 02 draft");
+    await waitForDraftWorker(tabB.page);
+    assert.deepEqual(tabA.diagnostics, [], "tab A browser diagnostics");
+    assert.deepEqual(tabB.diagnostics, [], "tab B browser diagnostics");
+  } finally {
+    if (tabA?.diagnostics.length) t.diagnostic("Tab A browser diagnostics: " + JSON.stringify(tabA.diagnostics));
+    if (tabB?.diagnostics.length) t.diagnostic("Tab B browser diagnostics: " + JSON.stringify(tabB.diagnostics));
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("CatTasks saves a single draft in a fresh solo tab after the original tab closes", {timeout: 75_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({reducedMotion: "reduce"});
+  const task = catalog.tasks[1];
+  const firstDraft = "// Saved before closing\n" + task.starterCode;
+  const nextDraft = "// Edited in a fresh solo tab\n" + task.starterCode;
+  try {
+    await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+    const original = await openDraftTab(context);
+    await selectTaskFromCatalogue(original.page, task.title);
+    assert.equal(await editAndReadDraftSaveStatus(original.page, task.starterCode, firstDraft), "Draft saved automatically");
+    await waitForDraftWorker(original.page);
+    await original.page.close();
+
+    const reopened = await openDraftTab(context);
+    await selectTaskFromCatalogue(reopened.page, task.title);
+    await draftStatus(reopened.page, "Draft saved automatically").waitFor();
+    assert.equal(await draftCodeInView(reopened.page), firstDraft, "the fresh solo tab restores the original exact draft");
+    assert.equal(await editAndReadDraftSaveStatus(reopened.page, firstDraft, nextDraft), "Draft saved automatically", "a fresh solo edit saves without creating a competing version");
+    assert.equal(await draftCodeInView(reopened.page), nextDraft, "the fresh solo editor keeps the exact edited code");
+    assert.equal(await reopened.page.getByText("Draft versions", {exact: true}).count(), 0, "the solo edit has no competing draft to recover");
+    assert.deepEqual([...original.diagnostics, ...reopened.diagnostics], []);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("CatTasks preserves both tabs' latest drafts from legacy code and keeps manual Save independent", {timeout: 60_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({reducedMotion: "reduce"});
+  const task = catalog.tasks[0];
+  const legacy = "// existing legacy code\n" + task.starterCode;
+  const firstA = "// A first draft\n" + task.starterCode;
+  const latestA = "// A newer draft\n" + task.starterCode;
+  const onlyB = "// B separate draft\n" + task.starterCode;
+  await context.addInitScript(({id, draft}) => {
+    const key = `cattasks:task-draft:v1:${encodeURIComponent(id)}`;
+    if (localStorage.getItem(key) === null) {
+      localStorage.setItem(key, JSON.stringify({version: 1, taskId: id, draft, updatedAt: 1}));
+    }
+  }, {id: task.id, draft: legacy});
+  await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+  try {
+    const tabA = await openDraftTab(context);
+    const tabB = await openDraftTab(context);
+    assert.equal(await draftCodeInView(tabA.page), legacy, "tab A hydrates the exact unmodified legacy envelope");
+    assert.equal(await draftCodeInView(tabB.page), legacy, "tab B hydrates the same legacy code");
+
+    await setActiveDraft(tabA.page, legacy, firstA);
+    await draftStatus(tabA.page, "Draft saved automatically").waitFor();
+    await tabA.page.getByRole("button", {name: "Save", exact: true}).click();
+    await tabA.page.getByRole("status").filter({hasText: "Solution saved."}).waitFor();
+    assert.equal(await draftCodeInView(tabB.page), legacy, "another tab's write cannot replace the current editor contents");
+    await setActiveDraft(tabB.page, legacy, onlyB);
+    await draftStatus(tabB.page, "Draft conflict: multiple versions are saved.").waitFor();
+    await draftStatus(tabA.page, "Draft conflict: multiple versions are saved.").waitFor();
+    assert.equal(await draftCodeInView(tabA.page), firstA, "the conflict is visible before either tab closes");
+    assert.equal(await draftCodeInView(tabB.page), onlyB, "conflict detection preserves the live editor in B");
+
+    await setActiveDraft(tabA.page, firstA, latestA);
+    await draftStatus(tabA.page, "Draft conflict: multiple versions are saved.").waitFor();
+    await tabA.page.getByText("Draft versions", {exact: true}).click();
+    const published = tabA.page.getByRole("region", {name: /^Draft [0-9]+$/}).locator("pre").filter({hasText: "// A newer draft"});
+    await published.waitFor({state: "visible"});
+    assert.equal(await published.textContent(), latestA, "the exact newest A edit reaches conflict recovery before B reloads");
+    await reloadDraftTab(tabB.page);
+    await verifyDraftRecoveryControls(tabB.page, [latestA, onlyB]);
+    await tabB.page.getByRole("button", {name: /^My solution/}).click();
+    await tabB.page.getByRole("heading", {name: "Saved solution", exact: true}).waitFor();
+    const snapshot = tabB.page.locator("pre").filter({hasText: "// A first draft"});
+    assert.equal(await snapshot.count(), 1, "the manual snapshot remains available after concurrent autosaves and recovery");
+    assert.equal(await snapshot.textContent(), firstA);
+    assert.deepEqual([...tabA.diagnostics, ...tabB.diagnostics], []);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("CatTasks protects drafts from a legacy writer after two current tabs save", {timeout: 60_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({reducedMotion: "reduce"});
+  const task = catalog.tasks[0];
+  const draftA = "// current A draft\n" + task.starterCode;
+  const draftB = "// current B draft\n" + task.starterCode;
+  const legacyDraft = "// legacy writer late draft\n" + task.starterCode;
+  const expected = [draftA, draftB, legacyDraft];
+  const conflict = "Draft conflict: multiple versions are saved.";
+
+  try {
+    await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+    const legacyPage = await context.newPage();
+    const legacyUrl = new URL("/__draft-contract-legacy-writer", baseUrl).href;
+    await legacyPage.route(legacyUrl, route => route.fulfill({contentType: "text/html", body: "<!doctype html><title>Legacy draft writer</title>"}));
+    assert.equal((await legacyPage.goto(legacyUrl))?.status(), 200, "the independent legacy writer opens on the application origin");
+    const tabA = await openDraftTab(context);
+    const tabB = await openDraftTab(context);
+    assert.equal(await draftCodeInView(tabA.page), task.starterCode);
+    assert.equal(await draftCodeInView(tabB.page), task.starterCode);
+
+    assert.equal(await editAndReadDraftSaveStatus(tabA.page, task.starterCode, draftA), "Draft saved automatically");
+    assert.equal(await editAndReadDraftSaveStatus(tabB.page, task.starterCode, draftB), conflict);
+    await draftStatus(tabA.page, conflict).waitFor();
+    const disclosureB = tabB.page.getByText("Draft versions", {exact: true});
+    const previewsB = tabB.page.getByRole("region", {name: /^Draft [0-9]+$/}).locator("pre");
+    await disclosureB.click();
+    assert.deepEqual((await previewsB.allTextContents()).sort(), [draftA, draftB].sort(), "both current edits are recoverable before the older tab saves");
+    await disclosureB.click();
+
+    // The released writer replaces one v1 record unconditionally, with no lock or version check.
+    const written = await legacyPage.evaluate(({taskId, draft}) => {
+      const key = `cattasks:task-draft:v1:${encodeURIComponent(taskId)}`;
+      const raw = JSON.stringify({version: 1, taskId, draft, updatedAt: Date.now()});
+      localStorage.setItem(key, raw);
+      return {key, raw};
+    }, {taskId: task.id, draft: legacyDraft});
+    assert.equal(await tabA.page.evaluate(key => localStorage.getItem(key), written.key), written.raw, "the old tab's exact unconditional write reaches shared storage");
+
+    for (const [page, ownDraft] of [[tabA.page, draftA], [tabB.page, draftB]]) {
+      await page.getByText("Draft versions", {exact: true}).click();
+      const previews = page.getByRole("region", {name: /^Draft [0-9]+$/}).locator("pre");
+      await previews.filter({hasText: "// legacy writer late draft"}).waitFor({timeout: 10_000});
+      assert.deepEqual((await previews.allTextContents()).sort(), [...expected].sort(), "the live conflict includes all three exact drafts after the old writer saves");
+      assert.equal(await draftCodeInView(page), ownDraft, "the old writer leaves the tab's live code intact");
+    }
+
+    await reloadDraftTab(tabB.page);
+    await draftStatus(tabB.page, conflict).waitFor();
+    await tabB.page.getByText("Draft versions", {exact: true}).click();
+    const regions = tabB.page.getByRole("region", {name: /^Draft [0-9]+$/});
+    assert.deepEqual((await regions.locator("pre").allTextContents()).sort(), [...expected].sort(), "reload exposes all three exact versions");
+    assert.equal(await tabB.page.getByRole("button", {name: /^Use draft [0-9]+$/}).count(), expected.length);
+    assert.ok(expected.includes(await draftCodeInView(tabB.page)), "reload selects one of the retained versions");
+    for (const draft of expected) {
+      const region = regions.filter({hasText: draft.split("\n")[0]});
+      assert.equal(await region.count(), 1, "each retained text has its own recovery region");
+      if (await draftCodeInView(tabB.page) !== draft) {
+        await region.getByRole("button", {name: /^Use draft [0-9]+$/}).click();
+        await tabB.page.waitForFunction(code => {
+          const input = document.querySelector('textarea[aria-label="User JavaScript code"]');
+          return window.monaco?.editor.getEditors().find(editor => editor.getDomNode()?.contains(input))?.getModel()?.getValue() === code;
+        }, draft);
+      }
+      assert.equal(await draftCodeInView(tabB.page), draft, "recovery restores the exact selected version after reload");
+    }
+    assert.deepEqual([...tabA.diagnostics, ...tabB.diagnostics], []);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+async function installSelectedDraftWriteFault(context, taskId) {
+  await context.addInitScript(id => {
+    const original = Storage.prototype.setItem;
+    const draftKey = `cattasks:task-draft:v2:${encodeURIComponent(id)}`;
+    Storage.prototype.setItem = function (key, value) {
+      const isSelectedDraft = this === localStorage && key === draftKey;
+      if (isSelectedDraft && window.__denySelectedDraftWrite) {
+        window.__deniedSelectedDraftWrites = (window.__deniedSelectedDraftWrites ?? 0) + 1;
+        throw new DOMException("test draft quota", "QuotaExceededError");
+      }
+      const result = original.call(this, key, value);
+      if (isSelectedDraft) window.__completedSelectedDraftWrites = (window.__completedSelectedDraftWrites ?? 0) + 1;
+      return result;
+    };
+  }, taskId);
+}
+
+test("CatTasks retries the same unsaved tab draft beside an intervening foreign save", {timeout: 60_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({reducedMotion: "reduce"});
+  const task = catalog.tasks[0];
+  const pending = "// failed local draft\n" + task.starterCode;
+  const foreign = "// foreign durable draft\n" + task.starterCode;
+  await installSelectedDraftWriteFault(context, task.id);
+  await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+  try {
+    const tabA = await openDraftTab(context);
+    const tabB = await openDraftTab(context);
+    await tabA.page.evaluate(() => { window.__denySelectedDraftWrite = true; });
+    await setActiveDraft(tabA.page, task.starterCode, pending);
+    await draftStatus(tabA.page, "Draft kept in this tab.").waitFor();
+    assert.ok(await tabA.page.evaluate(() => window.__deniedSelectedDraftWrites > 0), "the exact draft write reached the storage fault");
+    assert.equal(await draftCodeInView(tabA.page), pending, "the failed write leaves exact live code in the editor");
+
+    await setActiveDraft(tabB.page, task.starterCode, foreign);
+    await draftStatus(tabB.page, "Draft saved automatically").waitFor();
+    assert.equal(await draftCodeInView(tabA.page), pending, "a foreign save does not overwrite the volatile local editor");
+    await draftStatus(tabA.page, "Draft kept in this tab.").waitFor();
+
+    await tabA.page.evaluate(() => { window.__denySelectedDraftWrite = false; });
+    await tabA.page.getByRole("button", {name: "Retry draft autosave", exact: true}).click();
+    await draftStatus(tabA.page, "Draft conflict: multiple versions are saved.").waitFor();
+    assert.equal(await draftCodeInView(tabA.page), pending, "retry saves the existing code without another edit");
+    await reloadDraftTab(tabB.page);
+    await verifyDraftRecoveryControls(tabB.page, [pending, foreign]);
+    assert.deepEqual([...tabA.diagnostics, ...tabB.diagnostics], []);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("CatTasks keeps a newer foreign save when its text returns to the original draft", {timeout: 75_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({reducedMotion: "reduce"});
+  const task = catalog.tasks[0];
+  const original = "// shared saved draft\n" + task.starterCode + "\n";
+  const pending = "// unsaved edit from A\n" + original;
+  const foreign = "// intervening edit from B\n" + original;
+  try {
+    await installSelectedDraftWriteFault(context, task.id);
+    await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+    const tabB = await openDraftTab(context);
+    await setActiveDraft(tabB.page, task.starterCode, original);
+    await draftStatus(tabB.page, "Draft saved automatically").waitFor();
+    await reloadDraftTab(tabB.page);
+    const tabA = await openDraftTab(context);
+    await tabB.page.waitForFunction(() => Boolean(window.monaco?.editor.getEditors()[0]?.getModel()));
+    assert.equal(await draftCodeInView(tabB.page), original, "B reopened the exact durable baseline");
+    assert.equal(await draftCodeInView(tabA.page), original, "A opened on that same saved text");
+
+    await tabA.page.evaluate(() => { window.__denySelectedDraftWrite = true; });
+    await setActiveDraft(tabA.page, original, pending);
+    await draftStatus(tabA.page, "Draft kept in this tab.").waitFor();
+    assert.ok(await tabA.page.evaluate(() => window.__deniedSelectedDraftWrites > 0), "A's edit reached the storage fault");
+
+    for (const [before, after] of [[original, foreign], [foreign, original]]) {
+      const writes = await tabB.page.evaluate(() => window.__completedSelectedDraftWrites ?? 0);
+      await setActiveDraft(tabB.page, before, after);
+      await tabB.page.waitForFunction(previous => window.__completedSelectedDraftWrites > previous, writes);
+      await draftStatus(tabB.page, "Draft saved automatically").waitFor();
+      assert.equal(await draftCodeInView(tabB.page), after, "B completes each edit and its corresponding durable write");
+    }
+    await draftStatus(tabA.page, "Draft kept in this tab.").waitFor();
+    assert.equal(await draftCodeInView(tabA.page), pending, "both foreign saves leave A's exact pending edit available");
+    await tabA.page.evaluate(() => { window.__denySelectedDraftWrite = false; });
+    await tabA.page.getByRole("button", {name: "Retry draft autosave", exact: true}).click();
+    await draftStatus(tabA.page, "Draft conflict: multiple versions are saved.").waitFor({timeout: 10_000});
+    assert.equal(await draftCodeInView(tabA.page), pending, "A retries the pending edit without changing the editor");
+
+    for (const {page} of [tabA, tabB]) {
+      await reloadDraftTab(page);
+      await verifyDraftRecoveryControls(page, [pending, original]);
+    }
+    assert.deepEqual([...tabA.diagnostics, ...tabB.diagnostics], []);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("CatTasks recovery controls retain exactly the latest draft from each tab after a recovery round trip", {timeout: 60_000}, async t => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({reducedMotion: "reduce"});
+  const task = catalog.tasks[0];
+  const firstA = "// recovery A1\n" + task.starterCode;
+  const latestA = "// recovery A2\n" + task.starterCode;
+  const onlyB = "// recovery B1\n" + task.starterCode;
+  let tabA;
+  let tabB;
+  try {
+    await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+    tabA = await openDraftTab(context);
+    tabB = await openDraftTab(context);
+
+    await setActiveDraft(tabA.page, task.starterCode, firstA);
+    await draftStatus(tabA.page, "Draft saved automatically").waitFor();
+    assert.equal(await draftCodeInView(tabB.page), task.starterCode, "A's first save leaves B's editor untouched");
+    await setActiveDraft(tabB.page, task.starterCode, onlyB);
+    await draftStatus(tabB.page, "Draft conflict: multiple versions are saved.").waitFor();
+    assert.equal(await draftCodeInView(tabA.page), firstA, "A starts recovery on its own exact draft");
+    await verifyDraftRecoveryControls(tabA.page, [firstA, onlyB]);
+    assert.equal(await draftCodeInView(tabA.page), firstA, "A uses B1 and then returns to A1");
+
+    await setActiveDraft(tabA.page, firstA, latestA);
+    const latestPreview = tabA.page.getByRole("region", {name: /^Draft [0-9]+$/})
+      .locator("pre").filter({hasText: "// recovery A2"});
+    await latestPreview.waitFor();
+    assert.equal(await latestPreview.textContent(), latestA, "A2 reaches the saved recovery choices before B reloads");
+    assert.equal(await draftCodeInView(tabB.page), onlyB, "A's recovery and edit preserve B's live code");
+
+    await reloadDraftTab(tabB.page);
+    await verifyDraftRecoveryControls(tabB.page, [latestA, onlyB]);
+    await waitForDraftWorker(tabB.page);
+    assert.deepEqual(tabA.diagnostics, [], "tab A browser diagnostics");
+    assert.deepEqual(tabB.diagnostics, [], "tab B browser diagnostics");
+  } finally {
+    if (tabA?.diagnostics.length) t.diagnostic("Tab A browser diagnostics: " + JSON.stringify(tabA.diagnostics));
+    if (tabB?.diagnostics.length) t.diagnostic("Tab B browser diagnostics: " + JSON.stringify(tabB.diagnostics));
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("CatTasks recovery controls retain keyboard focus after using the sole alternate draft", {timeout: 60_000}, async t => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({reducedMotion: "reduce"});
+  const task = catalog.tasks[0];
+  const onlyB = "// sole alternate from B\n" + task.starterCode;
+  let tabA;
+  let tabB;
+  try {
+    await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+    tabA = await openDraftTab(context);
+    tabB = await openDraftTab(context);
+    await setActiveDraft(tabB.page, task.starterCode, onlyB);
+    await draftStatus(tabB.page, "Draft saved automatically").waitFor();
+    await waitForDraftWorker(tabB.page);
+
+    const page = tabA.page;
+    await page.bringToFront();
+    await waitForDraftWorker(page);
+    assert.equal(await draftCodeInView(page), task.starterCode, "A is untouched while B saves its draft");
+    const disclosure = page.getByText("Draft versions", {exact: true});
+    await disclosure.click();
+    const recoveries = page.getByRole("button", {name: /^Use draft [0-9]+$/});
+    assert.equal(await recoveries.count(), 1, "there is one available recovery action before activation");
+    const preview = page.getByRole("region", {name: "Draft 1", exact: true}).locator("pre");
+    assert.equal(await preview.textContent(), onlyB, "the one recovery action previews B's exact draft");
+
+    const useDraft = page.getByRole("button", {name: "Use draft 1", exact: true});
+    await useDraft.focus();
+    assert.equal(await useDraft.evaluate(button => document.activeElement === button), true, "Use draft 1 receives focus before Enter");
+    await page.keyboard.press("Enter");
+    await disclosure.waitFor({state: "detached"});
+    await useDraft.waitFor({state: "detached"});
+    const saved = draftStatus(page, "Draft saved automatically");
+    await saved.waitFor();
+    assert.equal(await draftCodeInView(page), onlyB, "keyboard activation restores B's exact code");
+
+    const focus = await saved.evaluate(status => {
+      const active = document.activeElement;
+      const input = document.querySelector('textarea[aria-label="User JavaScript code"]');
+      return {
+        retained: active !== null && (active === status || active === input),
+        target: active?.tagName,
+      };
+    });
+    assert.equal(focus.retained, true, `focus reaches the retained autosave status or editor after recovery (active element: ${focus.target})`);
+    assert.deepEqual(tabA.diagnostics, [], "tab A browser diagnostics");
+    assert.deepEqual(tabB.diagnostics, [], "tab B browser diagnostics");
+  } finally {
+    if (tabA?.diagnostics.length) t.diagnostic("Tab A browser diagnostics: " + JSON.stringify(tabA.diagnostics));
+    if (tabB?.diagnostics.length) t.diagnostic("Tab B browser diagnostics: " + JSON.stringify(tabB.diagnostics));
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("CatTasks fits the full three-tab draft warning and recovery controls at 320px", {timeout: 75_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const task = catalog.tasks[0];
+  const drafts = ["// distinct save from B\n" + task.starterCode, "// distinct save from C\n" + task.starterCode];
+  const warning = "Current code is not saved. Multiple draft versions are available.";
+  try {
+    for (const theme of ["light", "dark"]) {
+      const context = await browser.newContext({viewport: {width: 320, height: 568}, reducedMotion: "reduce"});
+      try {
+        await context.addInitScript(value => localStorage.setItem("cattasks-theme", value), theme);
+        await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+        const tabA = await openDraftTab(context);
+        const tabB = await openDraftTab(context);
+        const tabC = await openDraftTab(context);
+        for (const {page} of [tabA, tabB, tabC]) {
+          assert.equal(await draftCodeInView(page), task.starterCode, `${theme} tabs begin on the same task before either save`);
+        }
+
+        await setActiveDraft(tabB.page, task.starterCode, drafts[0]);
+        await draftStatus(tabB.page, "Draft saved automatically").waitFor();
+        await setActiveDraft(tabC.page, task.starterCode, drafts[1]);
+        await draftStatus(tabC.page, "Draft conflict: multiple versions are saved.").waitFor();
+
+        const page = tabA.page;
+        await page.bringToFront();
+        await page.locator(`[data-cattasks-theme='${theme}']`).waitFor({state: "visible"});
+        const card = page.getByRole("region", {name: "Your solution", exact: true});
+        const status = draftStatus(page, warning);
+        await status.waitFor();
+        assert.equal(await status.innerText(), warning);
+        assert.equal(await draftCodeInView(page), task.starterCode, `${theme} A remains unedited while B and C save`);
+        const cardBox = await card.boundingBox();
+        assert.ok(cardBox, `${theme} the workbench card is visible`);
+        const layout = await status.evaluate(element => {
+          const text = document.createRange();
+          text.selectNodeContents(element);
+          return {
+            viewport: window.innerWidth,
+            documentWidth: document.documentElement.clientWidth,
+            scrollWidth: document.documentElement.scrollWidth,
+            statusWidth: element.clientWidth,
+            statusScrollWidth: element.scrollWidth,
+            lines: Array.from(text.getClientRects(), ({top, left, right}) => ({top, left, right})),
+          };
+        });
+        assert.equal(layout.viewport, 320, `${theme} uses the actual compact viewport`);
+        assert.ok(new Set(layout.lines.map(line => line.top)).size > 1, `${theme} the longest message wraps onto multiple lines`);
+        const leftEdge = Math.max(0, cardBox.x);
+        const rightEdge = Math.min(layout.documentWidth, cardBox.x + cardBox.width);
+        assert.ok(layout.lines.every(line => line.left >= leftEdge - 1 && line.right <= rightEdge + 1),
+          `${theme} all warning text fits inside the solution card and the viewport`);
+        assert.ok(layout.statusScrollWidth <= layout.statusWidth + 1, `${theme} the status itself has no horizontal overflow`);
+        assert.ok(layout.scrollWidth <= layout.documentWidth + 1, `${theme} the document has no horizontal overflow`);
+
+        const keep = card.getByRole("button", {name: "Keep this draft", exact: true});
+        await keep.click({trial: true});
+        await keep.focus();
+        assert.equal(await keep.evaluate(button => document.activeElement === button), true, `${theme} the Keep action accepts keyboard focus`);
+        await card.getByText("Draft versions", {exact: true}).click();
+        const regions = card.getByRole("region", {name: /^Draft [0-9]+$/});
+        assert.equal(await regions.count(), drafts.length);
+        assert.deepEqual((await regions.locator("pre").allTextContents()).sort(), [...drafts].sort());
+        for (const draft of drafts) {
+          const region = regions.filter({hasText: draft.split("\n")[0]});
+          const recover = region.getByRole("button", {name: /^Use draft [0-9]+$/});
+          await recover.scrollIntoViewIfNeeded();
+          const buttonBox = await recover.boundingBox();
+          assert.ok(buttonBox && buttonBox.x >= leftEdge - 1 && buttonBox.x + buttonBox.width <= rightEdge + 1,
+            `${theme} each recovery action fits inside the solution card and the viewport`);
+          await recover.click();
+          assert.equal(await draftCodeInView(page), draft, `${theme} the chosen recovery action restores the exact code`);
+        }
+        assert.deepEqual([...tabA.diagnostics, ...tabB.diagnostics, ...tabC.diagnostics], []);
+      } finally {
+        await context.close();
+      }
+    }
+  } finally {
     await browser.close();
   }
 });

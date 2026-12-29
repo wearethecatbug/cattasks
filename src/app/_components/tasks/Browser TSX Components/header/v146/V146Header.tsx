@@ -37,7 +37,7 @@ function ArmorControlGlyph({kind, size}: {kind: ArmorGlyphKind; size: number}) {
             : 'm9 4 8 8-8 8';
     return <svg data-v146-armor-glyph="" aria-hidden="true" focusable="false" viewBox="0 0 24 24" style={{width: size, height: size, flex: `0 0 ${size}px`}}><path d={path}/></svg>;
 }
-type AmbientPaint = Readonly<{kind: 'gem' | 'rune' | 'clasp'; rect: Rect; phase: 'a' | 'b'}>;
+type AmbientPaint = Readonly<{kind: 'gem' | 'rune' | 'clasp'; rect: Rect}>;
 const rectStyle = (rect: Rect, offset: number): CSSProperties => ({position: 'absolute', zIndex: 3, left: rect[0], top: rect[1] + offset, width: rect[2], height: rect[3]});
 const supportRailStyle = (asset: string): CSSProperties => ({
     position: 'absolute', zIndex: 0, top: 'calc(var(--workspace-header-slot, 0px) - 15px)', right: 0, left: 0, height: 15, pointerEvents: 'none',
@@ -106,28 +106,28 @@ export default function V146Header(props: Props) {
     const ambientPaints: readonly AmbientPaint[] = (() => {
         if (!crest) return [];
         if (props.construction === 'industrial') return [
-            {kind: 'gem', rect: [crest[0] + crest[2] * .4452, crest[1] + crest[3] * .164, crest[2] * .111, crest[3] * .697], phase: 'a'},
-            {kind: 'rune', rect: [crest[0] + crest[2] * .28, crest[1] + crest[3] * .30, crest[2] * .14, crest[3] * .42], phase: 'b'},
+            {kind: 'gem', rect: [crest[0] + crest[2] * .4452, crest[1] + crest[3] * .164, crest[2] * .111, crest[3] * .697]},
+            {kind: 'rune', rect: [crest[0] + crest[2] * .28, crest[1] + crest[3] * .30, crest[2] * .14, crest[3] * .42]},
         ];
         if (props.construction === 'gothic' && props.mode === 'catalogue' && decor?.catalogCrown) {
             const crown = decor.catalogCrown, scale = crown[2] / 1395;
             return [
                 // Registered catalogue crop [285,12,1395,345]: its painted jewel is (970,245).
-                {kind: 'gem', rect: [crown[0] + (970 - 285) * scale - 14 * scale, crown[1] + (245 - 12) * scale - 14 * scale, 28 * scale, 28 * scale], phase: 'a'},
-                {kind: 'rune', rect: [crown[0] + (650 - 285) * scale - 12 * scale, crown[1] + (245 - 12) * scale - 11 * scale, 24 * scale, 22 * scale], phase: 'b'},
-                {kind: 'rune', rect: [crown[0] + (1295 - 285) * scale - 12 * scale, crown[1] + (245 - 12) * scale - 11 * scale, 24 * scale, 22 * scale], phase: 'a'},
+                {kind: 'gem', rect: [crown[0] + (970 - 285) * scale - 14 * scale, crown[1] + (245 - 12) * scale - 14 * scale, 28 * scale, 28 * scale]},
+                {kind: 'rune', rect: [crown[0] + (650 - 285) * scale - 12 * scale, crown[1] + (245 - 12) * scale - 11 * scale, 24 * scale, 22 * scale]},
+                {kind: 'rune', rect: [crown[0] + (1295 - 285) * scale - 12 * scale, crown[1] + (245 - 12) * scale - 11 * scale, 24 * scale, 22 * scale]},
             ];
         }
         if (props.construction === 'gothic') {
             const scale = crest[2] / 954;
             return [
                 // Original Task crown crop [662,0,954,382]: central gem plus its two painted eyes.
-                {kind: 'gem', rect: [crest[0] + (1150 - 662) * scale - 14 * scale, crest[1] + 278 * scale - 14 * scale, 28 * scale, 28 * scale], phase: 'a'},
-                {kind: 'rune', rect: [crest[0] + (813 - 662) * scale - 12 * scale, crest[1] + 240 * scale - 11 * scale, 24 * scale, 22 * scale], phase: 'b'},
-                {kind: 'rune', rect: [crest[0] + (1490 - 662) * scale - 12 * scale, crest[1] + 240 * scale - 11 * scale, 24 * scale, 22 * scale], phase: 'a'},
+                {kind: 'gem', rect: [crest[0] + (1150 - 662) * scale - 14 * scale, crest[1] + 278 * scale - 14 * scale, 28 * scale, 28 * scale]},
+                {kind: 'rune', rect: [crest[0] + (813 - 662) * scale - 12 * scale, crest[1] + 240 * scale - 11 * scale, 24 * scale, 22 * scale]},
+                {kind: 'rune', rect: [crest[0] + (1490 - 662) * scale - 12 * scale, crest[1] + 240 * scale - 11 * scale, 24 * scale, 22 * scale]},
             ];
         }
-        return [{kind: 'gem', rect: [crest[0] + crest[2] * .43, crest[1] + crest[3] * .39, crest[2] * .14, crest[3] * .14], phase: 'a'}];
+        return [{kind: 'gem', rect: [crest[0] + crest[2] * .43, crest[1] + crest[3] * .39, crest[2] * .14, crest[3] * .14]}];
     })();
     const titleRect = industrialTaskText?.title.rect ?? labels.title?.rect ?? rects.title;
     const armorGlyphSizes = {
@@ -219,11 +219,27 @@ export default function V146Header(props: Props) {
         const observer = new ResizeObserver(update); observer.observe(header); update();
         return () => observer.disconnect();
     }, [props.construction, props.mode, props.width, props.theme]);
-    const renderedPaints = armorClaspRect ? [...ambientPaints, {kind: 'clasp' as const, rect: armorClaspRect, phase: 'b' as const}] : ambientPaints;
+    const renderedPaints = armorClaspRect ? [...ambientPaints, {kind: 'clasp' as const, rect: armorClaspRect}] : ambientPaints;
     return <header ref={headerRef} data-v146-header="" data-cattasks-header="" data-khorne-header={props.mode === 'catalogue' ? 'catalogue' : 'task'} data-warhammer-variant={props.theme} data-v146-construction={props.construction} data-v146-mode={props.mode} style={{position: 'relative', isolation: 'auto', width: '100%', height: pair.baseline, overflow: 'visible'}}>
         <span data-khorne-rail="" data-warhammer-variant={props.theme} aria-hidden="true" style={supportRail}/>
         <div data-cattasks-decoration="" aria-hidden="true" style={{position: 'absolute', zIndex: 0, inset: 0, pointerEvents: 'none', transform: `translateY(${offset}px)`}} dangerouslySetInnerHTML={{__html: artwork}}/>
-        {renderedPaints.map(({kind, rect, phase}, index) => <span key={`${kind}-${index}`} data-ambient-header-light="" data-ambient-paint={kind} aria-hidden="true" style={{position: 'absolute', zIndex: 2, pointerEvents: 'none', left: rect[0], top: rect[1] + (kind === 'clasp' ? 0 : offset), width: rect[2], height: rect[3], '--ambient-phase': `var(--cattasks-ambient-pulse-${phase}, 0)`} as CSSProperties}/>) }
+        {renderedPaints.map(({kind, rect}, index) => (
+            <span
+                key={`${kind}-${index}`}
+                data-ambient-header-light=""
+                data-ambient-paint={kind}
+                aria-hidden="true"
+                style={{
+                    position: 'absolute',
+                    zIndex: 2,
+                    pointerEvents: 'none',
+                    left: rect[0],
+                    top: rect[1] + (kind === 'clasp' ? 0 : offset),
+                    width: rect[2],
+                    height: rect[3],
+                }}
+            />
+        ))}
         {back && <button ref={props.backButtonRef} data-v146-back="" type="button" aria-label={backAccessibleLabel} onClick={props.onBack} style={{...rectStyle(back, offset), ...(props.mode === 'catalogue' ? {zIndex: 4} : {}), '--tzeentch-back-paint-width': `${artworkBack?.[2] ?? back[2]}px`} as CSSProperties}>{useArmorTaskControls ? <ArmorControlGlyph kind="back" size={armorGlyphSizes.back}/> : <span aria-hidden="true">←</span>}<span>{backLabel}</span></button>}
         {props.appearanceHostRef && <div ref={props.appearanceHostRef} data-v146-appearance="" style={{...rectStyle(appearance, offset), zIndex: 4}}/>}
         {props.mode === 'task' && previous && <button data-v146-nav="previous" type="button" aria-label="Select previous task" disabled={props.previousDisabled} aria-disabled={props.previousDisabled} onClick={props.onPrevious} style={rectStyle(previous, offset)}>{useArmorTaskControls ? <ArmorControlGlyph kind="previous" size={armorGlyphSizes.previous}/> : <span aria-hidden="true">‹</span>}</button>}

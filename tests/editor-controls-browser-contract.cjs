@@ -203,6 +203,394 @@ async function assertNamedRunResult(page, actual) {
   assert.equal(await readRunDetail(results, "Actual"), JSON.stringify(actual), "Run Results serialize the entry-point value in the Actual detail row");
 }
 
+const monacoLoaderUrl = "https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js";
+const monacoEditorModuleUrl = new URL("editor/editor.main.js", monacoLoaderUrl).href;
+const monacoEditorStylesheetUrl = new URL("editor/editor.main.css", monacoLoaderUrl).href;
+const userCodeLabel = "User JavaScript code";
+const retryEditorLabel = "Retry editor";
+
+function userFallback(page) {
+  return page.getByRole("textbox", {name: userCodeLabel, exact: true});
+}
+
+async function assertSingleOnscreenMonaco(page, code) {
+  const editor = page.locator(`.monaco-editor textarea[aria-label="${userCodeLabel}"]`);
+  await editor.waitFor({state: "visible"});
+  await page.waitForFunction(expected => {
+    const input = document.querySelector('.monaco-editor textarea[aria-label="User JavaScript code"]');
+    const api = window.monaco?.editor;
+    const models = api?.getModels().filter(model => model.uri.path === "/solution-editor-fixture.js") ?? [];
+    const editors = api?.getEditors().filter(candidate => candidate.getModel() === models[0]) ?? [];
+    return Boolean(input && models.length === 1 && editors.length === 1
+      && editors[0].getDomNode()?.contains(input) && models[0].getValue() === expected);
+  }, code);
+  return editor;
+}
+
+async function assertRecoveredEditor(page, code) {
+  const editor = await assertSingleOnscreenMonaco(page, code);
+  await page.getByRole("button", {name: retryEditorLabel, exact: true}).waitFor({state: "hidden"});
+  return editor;
+}
+
+test("CatTasks uses exact fallback code for Run and Test and retains late edits through loader retry", {timeout: 90_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1440, height: 900}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  let releaseLoader;
+  const release = new Promise(resolve => { releaseLoader = resolve; });
+  const requests = [];
+  const responses = [];
+  try {
+    page.on("response", response => {
+      if (response.url() === monacoLoaderUrl) responses.push(response.status());
+    });
+    await page.route(monacoLoaderUrl, async route => {
+      requests.push(`${route.request().method()} ${route.request().url()}`);
+      if (requests.length === 1) {
+        // The transport and script execution succeed. This fixture omits only the AMD loader interface.
+        await route.fulfill({status: 200, contentType: "application/javascript",
+          body: "globalThis.__controlledLoaderExecutions = (globalThis.__controlledLoaderExecutions ?? 0) + 1;"});
+        return;
+      }
+      await release;
+      await route.fallback();
+    });
+    const diagnostics = await prepare(page);
+    const fallback = userFallback(page);
+    await page.getByRole("status").filter({hasText: "Code editor failed to load. You can keep editing here."}).waitFor();
+    assert.deepEqual(requests, [`GET ${monacoLoaderUrl}`], "the loader fault is reached once before Retry");
+    assert.deepEqual(responses, [200], "the missing interface is delivered as executable JavaScript");
+    assert.equal(await page.evaluate(() => window.__controlledLoaderExecutions), 1, "the script loaded and executed without installing a usable AMD loader");
+    assert.equal(await fallback.inputValue(), catalog.tasks[0].starterCode, "the fallback exposes the exact starter");
+    assert.equal(await fallback.evaluate(input => input instanceof HTMLTextAreaElement && !input.readOnly), true, "the fallback is an editable native textarea");
+    assert.equal(await page.locator(".monaco-editor").count(), 0, "there is no live Monaco surface after the loader failure");
+
+    const fallbackCode = "// typed in the fallback\nfunction echo(value) { return 'fallback:' + value; }\n";
+    await fallback.fill(fallbackCode);
+    await page.locator("#task-run-arguments").fill('["from-run"]');
+    await page.getByRole("button", {name: runLabel, exact: true}).click();
+    await assertNamedRunResult(page, "fallback:from-run");
+    await page.getByRole("button", {name: testLabel, exact: true}).click();
+    assert.match(await readTerminalOutput(page, /^Test 1 failed\.$/), /^Test 1 failed\.$/, "Test evaluates the fallback edit and rejects its distinct answer");
+
+    const retry = page.getByRole("button", {name: retryEditorLabel, exact: true});
+    await Promise.all([
+      page.waitForRequest(request => request.url() === monacoLoaderUrl && request.method() === "GET"),
+      retry.click(),
+    ]);
+    assert.equal(await fallback.inputValue(), fallbackCode, "the pending retry leaves the current fallback value available");
+    const newestCode = "// typed while the retry was held\nfunction echo(value) { return 'latest:' + value; }\n";
+    await fallback.fill(newestCode);
+    assert.equal(await fallback.inputValue(), newestCode);
+    releaseLoader();
+    const editor = await assertRecoveredEditor(page, newestCode);
+
+    await page.evaluate(() => {
+      const observed = {frames: 0};
+      const observer = new MutationObserver(records => {
+        for (const record of records) {
+          for (const node of record.addedNodes) {
+            if (node instanceof HTMLIFrameElement && node.hidden && node.sandbox.contains("allow-scripts")) observed.frames++;
+          }
+        }
+      });
+      observer.observe(document.body, {childList: true});
+      window.__recoveredEditorRun = {observed, observer};
+    });
+    await editor.focus();
+    await editor.press("Control+Enter");
+    await assertNamedRunResult(page, "latest:from-run");
+    const submittedRuns = await page.evaluate(() => {
+      const {observer, observed} = window.__recoveredEditorRun;
+      observer.disconnect();
+      return observed.frames;
+    });
+    assert.equal(submittedRuns, 1, "one recovered editor shortcut submits one actual runner action");
+    assert.deepEqual(requests, [`GET ${monacoLoaderUrl}`, `GET ${monacoLoaderUrl}`], "retry requests the same loader once");
+    assert.deepEqual(responses, [200, 200], "both the inert original response and real retry are delivered");
+    assert.equal(await page.evaluate(() => window.__controlledLoaderExecutions), 1, "retry uses the real loader after exactly one inert script execution");
+    assert.deepEqual(diagnostics.response, []);
+    assert.deepEqual(diagnostics.request, []);
+    assert.deepEqual(diagnostics.page, []);
+    assert.deepEqual(diagnostics.console, []);
+  } finally {
+    releaseLoader();
+    await page.unrouteAll({behavior: "wait"});
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("CatTasks retries Monaco while the original loader request is still unresolved", {timeout: 90_000}, async () => {
+  await assertUnresolvedMonacoRetry(monacoLoaderUrl, "loader");
+});
+
+test("CatTasks retries the Monaco editor module while its original request is still unresolved", {timeout: 90_000}, async () => {
+  await assertUnresolvedMonacoRetry(monacoEditorModuleUrl, "editor module");
+});
+
+test("CatTasks retries the Monaco editor stylesheet while its original request is still unresolved", {timeout: 90_000}, async () => {
+  await assertUnresolvedMonacoRetry(monacoEditorStylesheetUrl, "editor stylesheet");
+});
+
+async function assertSingleAppliedMonacoStylesheet(input) {
+  const actual = await input.evaluate((element, stylesheetUrl) => {
+    const expected = new URL(stylesheetUrl);
+    const sheets = [...document.styleSheets, ...document.adoptedStyleSheets];
+    const activeMonacoSheets = sheets.filter(sheet => {
+      if (sheet.disabled || (sheet.media.length && !matchMedia(sheet.media.mediaText).matches)) return false;
+      if (sheet.href) {
+        const url = new URL(sheet.href);
+        return url.origin === expected.origin && url.pathname === expected.pathname;
+      }
+      return [...sheet.cssRules].some(rule => rule instanceof CSSStyleRule
+        && rule.selectorText === ".monaco-editor .view-lines" && rule.style.whiteSpace === "nowrap");
+    });
+    const viewLines = element.closest(".monaco-editor")?.querySelector(".view-lines");
+    return {count: activeMonacoSheets.length, whiteSpace: viewLines && getComputedStyle(viewLines).whiteSpace};
+  }, monacoEditorStylesheetUrl);
+  assert.deepEqual(actual, {count: 1, whiteSpace: "nowrap"}, "one active Monaco stylesheet applies the editor line layout");
+}
+
+async function assertUnresolvedMonacoRetry(heldUrl, assetName) {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1440, height: 900}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  const loader = new URL(monacoLoaderUrl);
+  const isLoader = url => url.origin === loader.origin && url.pathname === loader.pathname;
+  const editorModule = new URL(monacoEditorModuleUrl);
+  const heldAsset = new URL(heldUrl);
+  const isHeldAsset = url => url.origin === heldAsset.origin && url.pathname === heldAsset.pathname;
+  const holdsLoader = heldUrl === monacoLoaderUrl;
+  const holdsStylesheet = heldUrl === monacoEditorStylesheetUrl;
+  const requests = [];
+  const failures = [];
+  const responses = new Map();
+  let loaderBeforeModule;
+  let editorModuleResponse;
+  let releaseFirst;
+  let releaseRetry;
+  let settleFirstRoute;
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+  const retryGate = new Promise(resolve => { releaseRetry = resolve; });
+  const firstRouteDone = new Promise(resolve => { settleFirstRoute = resolve; });
+  try {
+    page.on("requestfailed", request => failures.push(request));
+    page.on("response", response => {
+      const url = new URL(response.url());
+      if (isHeldAsset(url)) responses.set(response.request(), response.status());
+      if (!holdsLoader && requests.length === 0 && isLoader(url) && response.status() === 200) {
+        loaderBeforeModule = response;
+      }
+      if (holdsStylesheet && url.origin === editorModule.origin && url.pathname === editorModule.pathname && response.status() === 200) {
+        editorModuleResponse = response;
+      }
+    });
+    await page.route(isHeldAsset, async route => {
+      const request = route.request();
+      const attempt = requests.push(request);
+      const gate = attempt === 1 ? firstGate : retryGate;
+      try {
+        if (await gate) await route.fallback();
+        else await route.abort();
+      } catch (error) {
+        if (attempt === 1) settleFirstRoute(error);
+        else throw error;
+      } finally {
+        if (attempt === 1) settleFirstRoute(null);
+      }
+    });
+    const diagnostics = await prepare(page);
+    const fallback = userFallback(page);
+    await page.getByRole("status").filter({hasText: "Code editor failed to load. You can keep editing here."}).waitFor();
+    assert.equal(requests.length, 1, `the first real ${assetName} request reaches the held route before the timeout`);
+    const [first] = requests;
+    assert.equal(first.method(), "GET");
+    if (holdsLoader) {
+      assert.equal(first.url(), monacoLoaderUrl);
+    } else {
+      assert.ok(loaderBeforeModule, `the genuine loader receives HTTP 200 before the ${assetName} request starts`);
+      assert.equal(await loaderBeforeModule.finished(), null, "the genuine loader response completes successfully");
+    }
+    if (holdsStylesheet) {
+      // The module and stylesheet can be requested in parallel.
+      assert.ok(editorModuleResponse, "the genuine editor module receives HTTP 200 during the stalled stylesheet attempt");
+      assert.equal(await editorModuleResponse.finished(), null, "only the required stylesheet download is stalled");
+    }
+    assert.equal(responses.has(first), false, `the first attempt times out before receiving any ${assetName} response`);
+    assert.equal(await fallback.inputValue(), catalog.tasks[0].starterCode);
+    const earlierCode = `// typed after the ${assetName} timed out\n` + catalog.tasks[0].starterCode;
+    await fallback.fill(earlierCode);
+
+    const retry = page.getByRole("button", {name: retryEditorLabel, exact: true});
+    const [second] = await Promise.all([
+      page.waitForRequest(request => request !== first && isHeldAsset(new URL(request.url())), {timeout: 10_000}),
+      retry.click(),
+    ]);
+    assert.equal(second.method(), "GET");
+    assert.equal(responses.has(first), false, `Retry starts a new ${assetName} request while the first response remains withheld`);
+    assert.equal(await fallback.inputValue(), earlierCode, "the pending Retry exposes the existing draft for more edits");
+    const latestCode = "// typed while the fresh request was held\n" + catalog.tasks[0].starterCode + "\n";
+    await fallback.fill(latestCode);
+    assert.equal(await fallback.inputValue(), latestCode);
+    const secondResponse = page.waitForResponse(response => response.request() === second);
+    releaseRetry(true);
+    const recoveredResponse = await secondResponse;
+    assert.equal(recoveredResponse.status(), 200, `the fresh request receives the real ${assetName}`);
+    const editor = await assertRecoveredEditor(page, latestCode);
+    const input = await editor.elementHandle();
+    assert.ok(input, "the recovered Monaco exposes its one actual code input");
+    await page.waitForFunction(element => document.activeElement === element, input);
+    let recoveredModel;
+    if (holdsStylesheet) {
+      assert.equal(await recoveredResponse.finished(), null, "the real stylesheet download completes on Retry");
+      await assertSingleAppliedMonacoStylesheet(input);
+      recoveredModel = await input.evaluateHandle(element => window.monaco.editor.getEditors()
+        .find(candidate => candidate.getDomNode()?.contains(element))?.getModel());
+    }
+
+    releaseFirst(true);
+    const firstRouteError = await firstRouteDone;
+    const firstResponse = await first.response();
+    if (firstResponse) {
+      assert.equal(firstRouteError, null);
+      assert.equal(firstResponse.status(), 200, "the originally held request can only complete after the retry has recovered");
+      assert.equal(await firstResponse.finished(), null);
+    } else {
+      assert.equal(first.failure()?.errorText, "net::ERR_ABORTED", "the unresolved request may be retired by canceling that exact attempt");
+      assert.deepEqual(failures, [first], "only the originally held request may be canceled");
+      assert.deepEqual(diagnostics.request, [`GET ${first.url()}`]);
+    }
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await assertRecoveredEditor(page, latestCode);
+    assert.equal(await input.evaluate(element => element.isConnected && document.activeElement === element), true,
+      "the late original attempt cannot replace the recovered editor or move its focus");
+    if (recoveredModel) {
+      await assertSingleAppliedMonacoStylesheet(input);
+      assert.equal(await input.evaluate((element, model) => window.monaco.editor.getEditors()
+        .find(candidate => candidate.getDomNode()?.contains(element))?.getModel() === model, recoveredModel), true,
+      "the recovered input retains the same live model after the original stylesheet settles");
+    }
+    assert.deepEqual(requests, [first, second], `recovery uses one fresh request and leaves no duplicate ${assetName} initialization`);
+    if (firstResponse) {
+      assert.deepEqual(failures, []);
+      assert.deepEqual(diagnostics.request, []);
+    }
+    assert.deepEqual(diagnostics.response, []);
+    assert.deepEqual(diagnostics.page, []);
+    assert.deepEqual(diagnostics.console, []);
+  } finally {
+    releaseFirst(false);
+    releaseRetry(false);
+    await page.unrouteAll({behavior: "wait"});
+    await context.close();
+    await browser.close();
+  }
+}
+
+test("CatTasks recovers separately from an unresponsive JavaScript worker and keeps reference code read-only", {timeout: 90_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1440, height: 900}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  const workerMarker = "Controlled JavaScript worker is running";
+  try {
+    await page.addInitScript(marker => {
+      const NativeWorker = window.Worker;
+      const state = {enabled: true, injected: 0, started: 0, realStarts: 0};
+      window.__monacoWorkerFault = state;
+      window.Worker = class extends NativeWorker {
+        constructor(url, options) {
+          if (options?.name !== "javascript" || !state.enabled) {
+            super(url, options);
+            if (options?.name === "javascript") state.realStarts++;
+            return;
+          }
+          // Prove the native worker ran using a test-only port. Leave the Monaco protocol unanswered.
+          const fault = URL.createObjectURL(new Blob([`
+            self.onmessage = event => {
+              if (event.data === ${JSON.stringify(marker)} && event.ports.length === 1) {
+                event.ports[0].postMessage(event.data);
+                event.ports[0].close();
+              }
+            };
+          `], {type: "application/javascript"}));
+          try {
+            super(fault, options);
+          } catch (error) {
+            URL.revokeObjectURL(fault);
+            throw error;
+          }
+          state.injected++;
+          const {port1, port2} = new MessageChannel();
+          port1.onmessage = event => {
+            URL.revokeObjectURL(fault);
+            port1.close();
+            if (event.data === marker) state.started++;
+          };
+          this.postMessage(marker, [port2]);
+        }
+      };
+    }, workerMarker);
+    const loaderResponse = page.waitForResponse(response => response.url() === monacoLoaderUrl);
+    const diagnostics = await prepare(page);
+    assert.equal((await loaderResponse).status(), 200, "the real loader succeeds in the independent worker failure case");
+    await page.getByRole("status").filter({hasText: "Code editor worker failed to start. You can keep editing here."}).waitFor();
+    const reachedFault = await page.evaluate(() => window.__monacoWorkerFault);
+    assert.ok(reachedFault.injected >= 1 && reachedFault.started >= 1, "a real named JavaScript worker started and left Monaco unable to finish startup");
+
+    await assertSingleOnscreenMonaco(page, catalog.tasks[0].starterCode);
+    assert.equal(await page.locator('textarea[aria-label="User JavaScript code"]:not(.monaco-editor textarea)').count(), 0,
+      "a language worker failure keeps the real Monaco surface available");
+    const edited = "// before Monaco worker recovery\nfunction echo(value) { return 'worker:' + value; }\n";
+    await replaceEditor(page, edited);
+    const reveal = page.getByRole("button", {name: "Reveal solution", exact: true});
+    await reveal.click();
+    const reference = page.locator('.monaco-editor textarea[aria-label="Reference JavaScript code"]');
+    await reference.waitFor({state: "visible"});
+    const referenceCode = () => reference.evaluate(input => window.monaco.editor.getEditors()
+      .find(editor => editor.getDomNode()?.contains(input))?.getModel()?.getValue());
+    assert.equal(await referenceCode(), catalog.tasks[0].solution, "the reference Monaco model exposes the exact separate solution");
+    assert.equal(await reference.evaluate(input => input.readOnly), true, "the real reference editor remains natively read-only");
+    await reference.press("End");
+    await reference.press("x");
+    assert.equal(await referenceCode(), catalog.tasks[0].solution, "typing cannot alter the read-only reference");
+    await assertSingleOnscreenMonaco(page, edited);
+    await reveal.click();
+    await reference.waitFor({state: "hidden"});
+
+    const learnerEditor = await assertSingleOnscreenMonaco(page, edited);
+    await learnerEditor.evaluate(input => {
+      const editor = window.monaco.editor.getEditors().find(candidate => candidate.getDomNode()?.contains(input));
+      editor.setSelection(new window.monaco.Range(2, 10, 2, 14));
+      window.__monacoBeforeWorkerRetry = {editor, model: editor.getModel(), selection: editor.getSelection()?.toString()};
+    });
+    await page.evaluate(() => { window.__monacoWorkerFault.enabled = false; });
+    await page.getByRole("button", {name: retryEditorLabel, exact: true}).click();
+    const recovered = await assertRecoveredEditor(page, edited);
+    const identity = await recovered.evaluate(input => {
+      const current = window.monaco.editor.getEditors().find(candidate => candidate.getDomNode()?.contains(input));
+      const previous = window.__monacoBeforeWorkerRetry;
+      return {sameEditor: current === previous.editor, sameModel: current?.getModel() === previous.model,
+        selection: current?.getSelection()?.toString(), previousSelection: previous.selection};
+    });
+    assert.ok(identity.sameEditor && identity.sameModel && identity.previousSelection, "worker retry retains the real editor and its one live model");
+    assert.equal(identity.selection, identity.previousSelection, "worker retry leaves the selected code in place");
+    const recoveredWorker = await page.evaluate(() => window.__monacoWorkerFault);
+    assert.ok(recoveredWorker.realStarts >= 1, "retry constructs the real JavaScript worker before exposing Monaco");
+    await page.locator("#task-run-arguments").fill('["recovered"]');
+    await page.getByRole("button", {name: runLabel, exact: true}).click();
+    await assertNamedRunResult(page, "worker:recovered");
+    assert.deepEqual(diagnostics.request, [], "only the constructed JavaScript worker is faulted");
+    assert.deepEqual(diagnostics.response, [], "the Worker fault leaves every HTTP response successful");
+    assert.deepEqual(diagnostics.page, []);
+    assert.deepEqual(diagnostics.console, []);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
 async function assertDesktopButtonGeometry(page, width, expectedWidth, expectedHeight) {
   await page.setViewportSize({width, height: 900});
   const geometry = await page.evaluate(() => [...document.querySelectorAll("button[aria-label='Test solution'], button[aria-label='Run Code']")].map(node => {
