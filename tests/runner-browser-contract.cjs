@@ -189,6 +189,10 @@ function checkWorkerTest(result, requestId, message, passedCount, totalTests) {
 const getterArray = `return [Object.defineProperty([], 0, {enumerable: true, get() { console.log('array getter called'); return null; }})];`;
 const getterObject = `return {get value() { console.log('object getter called'); return null; }};`;
 const getterThen = `return {get then() { console.log('then getter called'); return null; }};`;
+const promiseWithNullConstructor = "Object.assign(Object.setPrototypeOf(Promise.resolve(null), null), {constructor: null})";
+const recordWithObjectField = {constructor: null, sibling: {value: 1}};
+const promiseWithObjectField =
+  `Object.assign(${promiseWithNullConstructor}, {sibling: ${JSON.stringify(recordWithObjectField.sibling)}})`;
 
 test("CatTasks worker compares only structural JSON results", {timeout: 45_000}, async () => {
   const accepted = [
@@ -248,7 +252,7 @@ test("CatTasks worker compares only structural JSON results", {timeout: 45_000},
       assert.deepEqual(result.logs, [], "neither known fixture comparison nor display executes accessors");
     }
 
-    const emptyRecordCases = [
+    const recordCases = [
       ["ordinary record", "return {};", true],
       ["null-prototype record", "return Object.create(null);", true],
       ["null-prototype Map", "return Object.setPrototypeOf(new Map([['value', 1]]), null);", false],
@@ -263,6 +267,13 @@ test("CatTasks worker compares only structural JSON results", {timeout: 45_000},
       ["null-prototype Promise in array", "return [Object.setPrototypeOf(Promise.resolve({}), null)];", false, [{}]],
       ["object-prototype Promise in record", "return {value: Object.setPrototypeOf(Promise.resolve({}), Object.prototype)};", false, {value: {}}],
       ["null-prototype Promise in record", "return {value: Object.setPrototypeOf(Promise.resolve({}), null)};", false, {value: {}}],
+      ["record with own constructor", "return {constructor: null};", true, {constructor: null}],
+      ["nested record with own constructor", "return {value: [{constructor: null}]};", true, {value: [{constructor: null}]}],
+      ["nested null-prototype Promise with own constructor", `return {value: [${promiseWithNullConstructor}]};`, false, {value: [{constructor: null}]}],
+      ["record with constructor getter", "return {get constructor() { console.log('constructor getter called'); return null; }};", false, {constructor: null}],
+      ["nested record with own constructor and object field", `return {value: [${JSON.stringify(recordWithObjectField)}]};`, true, {value: [recordWithObjectField]}],
+      ["nested null-prototype Promise with own constructor and object field", `return {value: [${promiseWithObjectField}]};`, false, {value: [recordWithObjectField]}],
+      ["nested record with an ordinary getter in the object field", "return {value: [{constructor: null, sibling: {get value() { console.log('nested getter called'); return 1; }}}]};", false, {value: [recordWithObjectField]}],
     ];
     const recordReports = await page.evaluate(async fixtures => {
       const reports = [];
@@ -279,26 +290,26 @@ test("CatTasks worker compares only structural JSON results", {timeout: 45_000},
         });
       }
       return reports;
-    }, emptyRecordCases.map(([label, body, , expected = {}]) => [label, body, expected]));
+    }, recordCases.map(([label, body, , expected = {}]) => [label, body, expected]));
 
-    assert.deepEqual(recordReports, emptyRecordCases.map(([label, , matchesExpected]) => ({
+    assert.deepEqual(recordReports, recordCases.map(([label, , matchesExpected]) => ({
       tested: {
         requestId: `test-${label}`, status: matchesExpected ? "completed" : "test-failed",
         message: matchesExpected ? "All tests passed: 1/1" : "Test 1 failed.",
         logs: [], passedCount: matchesExpected ? 1 : 0, totalTests: 1,
       },
       previewed: {requestId: `run-${label}`, status: "completed", logs: [], matchesExpected},
-    })), "Test and known Run accept only JSON records for the empty object expectation");
+    })), "Test and known Run distinguish JSON records from unsupported values with the same fields");
   });
 });
 
 test("CatTasks worker agrees on signed zero in Test and Run", {timeout: 30_000}, async () => {
   await withWorker(async page => {
-    const reports = await page.evaluate(async thenGetter => {
+    const reports = await page.evaluate(async ({thenGetter, promiseWithNullConstructor, promiseWithObjectField, recordWithObjectField}) => {
       const code = "function value(number) { return number * -1; }";
       const run = (requestId, options) => window.runContractTask({requestId, mode: "run", entryPoint: "value", code, ...options});
-      const compareWithEmptyRecord = async (label, body) => {
-        const options = {code: `function value() { ${body} }`, tests: [{args: [], expected: {}}]};
+      const compareWithRecord = async (label, body, expected = {}) => {
+        const options = {code: `function value() { ${body} }`, tests: [{args: [], expected}]};
         return {
           tested: await run(`${label}-test`, {...options, mode: "test"}),
           known: await run(`${label}-known`, {...options, args: []}),
@@ -312,11 +323,18 @@ test("CatTasks worker agrees on signed zero in Test and Run", {timeout: 30_000},
         unknown: await run("signed-zero-unknown", {args: [2], tests: [{args: [0], expected: 0}]}),
         asyncValue: await run("promise-run", {args: [0], tests: [{args: [0], expected: 0}], code: "function value() { return Promise.resolve(0); }"}),
         asyncTest: await run("promise-test", {mode: "test", tests: [{args: [0], expected: 0}], code: "async function value() { return 0; }"}),
-        objectPrototypePromise: await compareWithEmptyRecord("promise-object-prototype", "return Object.setPrototypeOf(Promise.resolve({}), Object.prototype);"),
-        nullPrototypePromise: await compareWithEmptyRecord("promise-null-prototype", "return Object.setPrototypeOf(Promise.resolve({}), null);"),
-        getterRecord: await compareWithEmptyRecord("record-then-getter", thenGetter),
+        objectPrototypePromise: await compareWithRecord("promise-object-prototype", "return Object.setPrototypeOf(Promise.resolve({}), Object.prototype);"),
+        nullPrototypePromise: await compareWithRecord("promise-null-prototype", "return Object.setPrototypeOf(Promise.resolve({}), null);"),
+        nullConstructorPromise: await compareWithRecord("promise-null-constructor", `return ${promiseWithNullConstructor};`, {constructor: null}),
+        objectFieldPromise: await compareWithRecord("promise-with-object-field", `return ${promiseWithObjectField};`, recordWithObjectField),
+        sparseFieldPromise: await compareWithRecord(
+          "promise-with-sparse-field",
+          `return Object.assign(${promiseWithNullConstructor}, {sibling: Array(1)});`,
+          {constructor: null, sibling: [null]},
+        ),
+        getterRecord: await compareWithRecord("record-then-getter", thenGetter),
       };
-    }, getterThen);
+    }, {thenGetter: getterThen, promiseWithNullConstructor, promiseWithObjectField, recordWithObjectField});
     checkWorkerTest(reports.tested, "signed-zero-test", "All tests passed: 2/2", 2, 2);
     const details = result => [result.status, result.run?.inputText, result.run?.actualText, result.run?.expectedText, result.run?.matchesExpected];
     assert.deepEqual(details(reports.known), ["completed", "[0]", "0", "0", true]);
@@ -330,6 +348,12 @@ test("CatTasks worker agrees on signed zero in Test and Run", {timeout: 30_000},
       ["promise-object-prototype-known", reports.objectPrototypePromise.known],
       ["promise-null-prototype-test", reports.nullPrototypePromise.tested],
       ["promise-null-prototype-known", reports.nullPrototypePromise.known],
+      ["promise-null-constructor-test", reports.nullConstructorPromise.tested],
+      ["promise-null-constructor-known", reports.nullConstructorPromise.known],
+      ["promise-with-object-field-test", reports.objectFieldPromise.tested],
+      ["promise-with-object-field-known", reports.objectFieldPromise.known],
+      ["promise-with-sparse-field-test", reports.sparseFieldPromise.tested],
+      ["promise-with-sparse-field-known", reports.sparseFieldPromise.known],
     ]) {
       assert.equal(result.requestId, requestId);
       assert.equal(result.status, "runtime-error", requestId);

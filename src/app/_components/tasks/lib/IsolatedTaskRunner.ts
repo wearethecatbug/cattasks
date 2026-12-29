@@ -130,13 +130,26 @@ self.onmessage = ({data}) => {
   const cloneArguments = self.structuredClone;
   const hasOwnProperty = Object.prototype.hasOwnProperty;
   const objectConstructor = Object, promiseResolve = Promise.resolve, promiseThen = Promise.prototype.then;
-  const nonRecordBrandChecks = [Map.prototype.has, Set.prototype.has, Date.prototype.getTime];
+  const errorIsError = Error.isError;
+  const setHas = Set.prototype.has, setAdd = Set.prototype.add;
+  const nonRecordBrandChecks = [Map.prototype.has, setHas, Date.prototype.getTime];
   const hasOwnValue = descriptor => reflectApply(hasOwnProperty, descriptor, ['value']);
   const text = value => { try { return reflectApply(stringSlice, string(value), [0, MAX_LOG_LENGTH]); } catch { return '[unprintable]'; } };
   const errorText = error => { try { return error && typeof error === 'object' && typeof error.message === 'string' ? reflectApply(stringSlice, error.message, [0, MAX_LOG_LENGTH]) : text(error); } catch { return 'Unknown error'; } };
   const hasRecordPrototype = value => {
     const prototype = objectPrototypeOf(value);
     return prototype === objectPrototype || prototype === null;
+  };
+  const hasNonRecordBrand = value => {
+    for (let index = 0; index < nonRecordBrandChecks.length; index += 1) {
+      try {
+        reflectApply(nonRecordBrandChecks[index], value, []);
+        return true;
+      } catch {
+        // This intrinsic rejected the receiver's brand.
+      }
+    }
+    return false;
   };
   // Read data descriptors so comparing a solution result never calls its property getters.
   const equalDataProperty = (actual, expected, key, requireEnumerable) => {
@@ -167,17 +180,7 @@ self.onmessage = ({data}) => {
       const key = expectedKeys[index];
       if (typeof key !== 'string' || !equalDataProperty(actual, expected, key, true)) return false;
     }
-    // The expected value comes from a JSON fixture. Probe the actual value only
-    // after the cheaper checks because these intrinsics throw on an ordinary record.
-    for (let index = 0; index < nonRecordBrandChecks.length; index += 1) {
-      try {
-        reflectApply(nonRecordBrandChecks[index], actual, []);
-        return false;
-      } catch {
-        // This intrinsic rejected the receiver's brand.
-      }
-    }
-    return !isNativePromise(actual);
+    return !hasNonRecordBrand(actual) && !isNativePromise(actual);
   };
   const display = value => {
     const uninspectable = '[Uninspectable]';
@@ -213,6 +216,37 @@ self.onmessage = ({data}) => {
     };
     try { return cut(inspect(value, 0)); } catch { return uninspectable; }
   };
+  const hasCloneSafeDescriptors = (value, seen, rootFields) => {
+    if (value === null) return true;
+    const kind = typeof value;
+    if (kind !== 'object') return kind !== 'function' && kind !== 'symbol';
+    if (reflectApply(setHas, seen, [value])) return true;
+    if (!arrayIsArray(value) && (!hasRecordPrototype(value) || hasNonRecordBrand(value) || errorIsError(value))) return false;
+    reflectApply(setAdd, seen, [value]);
+    // Cloning can traverse existing own fields of a sparse array as well as a
+    // dense one. Each field must be safe to inspect through its descriptor.
+    const keys = ownKeys(value);
+    for (let index = 0; index < keys.length; index += 1) {
+      const key = keys[index], descriptor = objectDescriptor(value, key);
+      if (typeof key !== 'string' || !descriptor || !hasOwnValue(descriptor) ||
+          !hasCloneSafeDescriptors(descriptor.value, seen)) return false;
+      if (rootFields && descriptor.enumerable) reflectApply(arrayPush, rootFields, [descriptor.value]);
+    }
+    return true;
+  };
+  const hasUncloneableRecordBrand = value => {
+    const fields = [];
+    if (typeof errorIsError !== 'function' || !hasCloneSafeDescriptors(value, new set(), fields)) return false;
+    try {
+      reflectApply(cloneArguments, self, [value]);
+      return false;
+    } catch {
+      // A plain record can fail cloning because of a nested Promise. Verify
+      // the fields independently before attributing the failure to the record.
+      reflectApply(cloneArguments, self, [fields]);
+      return true;
+    }
+  };
   const isNativePromise = value => {
     try {
       if (reflectApply(isPrototypeOf, promisePrototype, [value])) return true;
@@ -228,7 +262,8 @@ self.onmessage = ({data}) => {
         // Object cannot supply resolve/reject callbacks, so it fails before reading then.
         return reflectApply(promiseResolve, objectConstructor, [value]) === value;
       }
-      if (constructor !== undefined) return false;
+      // Other data constructors cannot safely provide a species for then.
+      if (constructor !== undefined) return hasUncloneableRecordBrand(value);
       // The intrinsic checks the brand first. An undefined constructor skips species
       // lookup, and neither handler forwards a value to the derived Promise.
       const ignore = () => undefined;
