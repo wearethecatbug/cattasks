@@ -275,9 +275,31 @@ test("All tasks updates after a pristine visit and keeps both tabs' drafts recov
   await editDraft(tabB, draftB, secondTask.starterCode);
   await waitForDurableCopies(tabB, secondTask.starterCode);
   await expectSecondStatusFilters(tabA, "Not started");
+
+  // Hydrate another tab from the saved starter before B saves meaningful code again.
+  const hydratedTab = await context.newPage();
+  await loadWorkspace(hydratedTab);
+  await showCatalogue(hydratedTab);
+  await taskAction(hydratedTab, secondTask).click();
+  await expectActiveDraft(hydratedTab, secondTask.starterCode);
+  await autosaveMessage(hydratedTab, "Draft saved automatically").waitFor({timeout: assertionTimeout});
+  await showCatalogue(hydratedTab);
+  await expectSecondStatus(hydratedTab, "Not started");
+  await taskAction(hydratedTab, secondTask).click();
+
   await editDraft(tabB, secondTask.starterCode, draftB);
   await waitForDurableCopies(tabB, draftB);
   await expectSecondStatusFilters(tabA, "In progress");
+
+  const hydratedRecovery = await showDraftVersions(hydratedTab);
+  const foreignPreview = hydratedRecovery.locator("pre");
+  await foreignPreview.waitFor({state: "visible", timeout: assertionTimeout});
+  assert.equal(await foreignPreview.textContent(), draftB, "the hydrated tab exposes B's exact new draft for recovery");
+  const recoverForeign = hydratedRecovery.getByRole("button", {name: /^Use draft [0-9]+$/});
+  assert.equal(await recoverForeign.isDisabled(), false, "the hydrated tab can explicitly recover B's draft");
+  await expectActiveDraft(hydratedTab, secondTask.starterCode);
+  await showCatalogue(hydratedTab);
+  await expectSecondStatusFilters(hydratedTab, "Not started");
 
   const originalB = await tabB.evaluate(key => localStorage.getItem(key), currentKey);
   // Use real sibling-tab storage events while A has only a pristine visit in this session.
@@ -344,7 +366,10 @@ test("All tasks follows the preferred draft and v1 fallback, and reverses progre
 
   await reloadWorkspace(page);
   await showCatalogue(page);
-  // The preferred v2 slot disappears. The v1 copy still counts before task 02 is opened.
+  await expectSecondStatus(page, "In progress");
+  // Starter-only v2 masks the legacy copy until the v2 record is removed.
+  await setStoredDraft(writer, currentKey, v2Draft(secondTask.starterCode));
+  await expectSecondStatus(page, "Not started");
   await setStoredDraft(writer, currentKey, null);
   await expectSecondStatus(page, "In progress");
   await setStoredDraft(writer, legacyKey, null);

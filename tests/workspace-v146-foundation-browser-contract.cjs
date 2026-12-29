@@ -646,7 +646,7 @@ async function verifyLiveControls(t, {width, compact}) {
     const allTasks = page.getByRole("button", {name: "All tasks", exact: true});
     await clickWithKeyboard(page, allTasks, "Enter", {theme: "Khorne", width, target: "All tasks"});
     const search = page.getByRole("searchbox", {name: "Search tasks"});
-    await search.fill("short");
+    const allStatuses = page.getByRole("radio", {name: "All statuses", exact: true});
     const notStarted = page.getByRole("radio", {name: "Not started", exact: true});
     const filters = page.getByRole("button", {name: "Filters", exact: true});
     const revealStatusFilter = async ({firstOpen = false} = {}) => {
@@ -662,12 +662,22 @@ async function verifyLiveControls(t, {width, compact}) {
       await notStarted.waitFor({state: "visible"});
     };
     await revealStatusFilter({firstOpen: true});
-    await notStarted.check();
     const taskList = page.locator("section[aria-labelledby='taskListTitle']");
     const shortRow = taskList.getByRole("heading", {name: "Short", exact: true});
+    const longRow = taskList.getByRole("heading", {name: /deliberately long fixture/i});
+    const cyrillicRow = taskList.getByRole("heading", {name: "Съешь ещё этих мягких французских булок", exact: true});
+    await allStatuses.check();
+    await longRow.waitFor({state: "visible"});
+    await notStarted.check();
+    // With no query, the status filter removes the edited row and keeps untouched rows.
+    await longRow.waitFor({state: "detached"});
+    await shortRow.waitFor({state: "visible"});
+    await cyrillicRow.waitFor({state: "visible"});
+    await search.fill("short");
+    await cyrillicRow.waitFor({state: "detached"});
     await shortRow.waitFor({state: "visible"});
     assert.equal(await shortRow.count(), 1, "the real search/filter pair reaches exactly the untouched Short task");
-    assert.equal(await taskList.getByRole("heading", {name: /deliberately long fixture/i}).count(), 0, "the active query excludes the edited long task from the untouched-task filter control");
+    assert.equal(await longRow.count(), 0, "the combined filters exclude the edited long task");
     await clickWithKeyboard(page, page.getByRole("button", {name: "Back to task", exact: true}), "Space", {theme: "Khorne", width, target: "Back to task"});
     await chooseTheme(page, "Nurgle");
     const stateAfter = await page.evaluate(() => {
@@ -689,9 +699,10 @@ async function verifyLiveControls(t, {width, compact}) {
     assert.equal(await search.inputValue(), "short", "the public Search tasks control retains its query after re-opening");
     await revealStatusFilter();
     assert.equal(await notStarted.isChecked(), true, "the public status filter retains its selection after re-opening");
+    await cyrillicRow.waitFor({state: "detached"});
     await shortRow.waitFor({state: "visible"});
     assert.equal(await shortRow.count(), 1, "the retained search/filter pair still reaches exactly the untouched Short task");
-    assert.equal(await taskList.getByRole("heading", {name: /deliberately long fixture/i}).count(), 0, "the retained query continues to exclude the edited long task");
+    assert.equal(await longRow.count(), 0, "the retained search and filter exclude the edited long task");
     const decoration = await page.evaluate(() => [...document.querySelectorAll("[data-cattasks-decoration]")].filter(node => {
       const box = node.getBoundingClientRect();
       const style = getComputedStyle(node);
@@ -699,6 +710,15 @@ async function verifyLiveControls(t, {width, compact}) {
     }).map(node => ({pointerEvents: getComputedStyle(node).pointerEvents})));
     assert.ok(decoration.length > 0, "the pointer-safety assertion observes at least one visible decorative layer");
     assert.ok(decoration.every(layer => layer.pointerEvents === "none"), "visible decorative layers cannot capture pointers");
+
+    await search.fill("");
+    // Clearing the query restores another untouched row while the retained status still excludes the edit.
+    await cyrillicRow.waitFor({state: "visible"});
+    await shortRow.waitFor({state: "visible"});
+    await longRow.waitFor({state: "detached"});
+    await allStatuses.check();
+    await longRow.waitFor({state: "visible"});
+    await shortRow.waitFor({state: "visible"});
     await assertDiagnostics(diagnostics);
   } finally { await context.close(); await browser.close(); }
 }
