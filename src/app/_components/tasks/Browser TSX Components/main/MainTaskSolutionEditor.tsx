@@ -9,6 +9,7 @@ import {defineCatTasksThemes, getMonacoThemeName} from './monacoTheme';
 
 
 const MONACO_ASSETS = 'https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs';
+const MONACO_EDITOR_MODULE = 'vs/editor/editor.main';
 const LOAD_TIMEOUT_MS = 10_000;
 const WORKER_TIMEOUT_MS = 5_000;
 const MIN_EDITOR_HEIGHT = 90;
@@ -22,6 +23,7 @@ type MonacoAmdLoader = {
 };
 
 type MonacoBrowser = Window & { monaco?: Monaco; require?: MonacoAmdLoader };
+type MonacoAmdAsset = 'loader.js' | 'editor/editor.main.js';
 type MonacoWrapper = typeof import('@monaco-editor/react').default;
 type WorkerStatus = 'unchecked' | 'checking' | 'failed' | 'retrying' | 'ready';
 type EditorStartup =
@@ -33,6 +35,8 @@ const initialStartup: EditorStartup = {kind: 'loading'};
 let startup: EditorStartup = initialStartup;
 let loadingEditor = false;
 let ownedLoader: MonacoAmdLoader | undefined;
+let editorStylesheet: HTMLLinkElement | undefined;
+let stylesheetFailures = 0;
 let monacoRuntime: Promise<Monaco> | undefined;
 const startupListeners = new Set<() => void>();
 
@@ -46,24 +50,18 @@ function subscribeToStartup(listener: () => void) {
     return () => { startupListeners.delete(listener); };
 }
 
-async function loadAmdScript(browser: MonacoBrowser): Promise<MonacoAmdLoader> {
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), LOAD_TIMEOUT_MS);
-    let source: Blob;
-    try {
-        // Removing a pending script doesn't guarantee it won't execute. Download fully before installing the loader.
-        const response = await fetch(`${MONACO_ASSETS}/loader.js`, {
-            credentials: 'omit',
-            redirect: 'error',
-            signal: controller.signal,
-        });
-        if (!response.ok) throw new Error('Monaco AMD loader unavailable');
-        source = await response.blob();
-    } finally {
-        window.clearTimeout(timeout);
-    }
+async function fetchAmdAsset(asset: MonacoAmdAsset, signal: AbortSignal): Promise<Blob> {
+    // Only a complete download can be installed as a script. An aborted attempt cannot register modules later.
+    const response = await fetch(`${MONACO_ASSETS}/${asset}`, {
+        credentials: 'omit',
+        redirect: 'error',
+        signal,
+    });
+    if (!response.ok) throw new Error(`Monaco AMD asset unavailable: ${asset}`);
+    return response.blob();
+}
 
-    if (browser.require) throw new Error('Another AMD loader owns this page');
+function installAmdScript(source: Blob): Promise<void> {
     return new Promise((resolve, reject) => {
         const script = document.createElement('script');
         const scriptUrl = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}));
@@ -73,23 +71,89 @@ async function loadAmdScript(browser: MonacoBrowser): Promise<MonacoAmdLoader> {
             script.remove();
             URL.revokeObjectURL(scriptUrl);
         };
-        const fail = () => {
+        script.onerror = () => {
             cleanup();
-            reject(new Error('Monaco AMD loader unavailable'));
+            reject(new Error('Monaco AMD script unavailable'));
         };
         script.onload = () => {
-            const loader = browser.require;
-            if (!loader?.config || !loader.reset) {
-                fail();
-                return;
-            }
             cleanup();
-            resolve(loader);
+            resolve();
         };
-        script.onerror = fail;
         script.src = scriptUrl;
         document.head.appendChild(script);
     });
+}
+
+function assertAmdOwner(browser: MonacoBrowser, loader?: MonacoAmdLoader) {
+    if (browser.require !== loader) throw new Error('Another AMD loader owns this page');
+}
+
+async function loadAmdLoader(browser: MonacoBrowser, signal: AbortSignal): Promise<MonacoAmdLoader> {
+    const source = await fetchAmdAsset('loader.js', signal);
+    assertAmdOwner(browser);
+    await installAmdScript(source);
+    const loader = browser.require;
+    if (!loader?.config || !loader.reset) throw new Error('Monaco AMD loader unavailable');
+    return loader;
+}
+
+async function loadEditorStylesheet(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    if (editorStylesheet?.isConnected) return;
+
+    const url = new URL(`${MONACO_ASSETS}/editor/editor.main.css`);
+    // A distinct URL prevents Retry from joining an in-flight load after the old link was removed.
+    if (stylesheetFailures) url.searchParams.set('retry', String(stylesheetFailures));
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = url.href;
+
+    await new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+            link.onload = null;
+            link.onerror = null;
+            signal.removeEventListener('abort', fail);
+        };
+        const fail = () => {
+            cleanup();
+            link.remove();
+            stylesheetFailures++;
+            reject(new Error('Monaco editor stylesheet unavailable'));
+        };
+        link.onload = () => {
+            cleanup();
+            resolve();
+        };
+        link.onerror = fail;
+        signal.addEventListener('abort', fail, {once: true});
+        document.head.appendChild(link);
+    });
+
+    // The AMD CSS plugin reuses links with this name, including when Retry changed the URL query.
+    link.dataset.name = MONACO_EDITOR_MODULE;
+    editorStylesheet = link;
+}
+
+async function prepareAmdEditor(browser: MonacoBrowser): Promise<MonacoAmdLoader> {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), LOAD_TIMEOUT_MS);
+    let source: Blob;
+    try {
+        ownedLoader ??= await loadAmdLoader(browser, controller.signal);
+        source = await fetchAmdAsset('editor/editor.main.js', controller.signal);
+        assertAmdOwner(browser, ownedLoader);
+        await loadEditorStylesheet(controller.signal);
+    } finally {
+        window.clearTimeout(timeout);
+    }
+
+    const loader = ownedLoader;
+    assertAmdOwner(browser, loader);
+    loader.config({paths: {vs: MONACO_ASSETS}});
+    // Keep the bundle's `define` shim for NLS local so the named modules can be registered again after a reset.
+    await installAmdScript(new Blob(['{\nlet define = globalThis.define;\n', source, '\n}']));
+    assertAmdOwner(browser, loader);
+    return loader;
 }
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
@@ -103,16 +167,11 @@ async function getMonacoRuntime(): Promise<Monaco> {
     const browser = window as Window as MonacoBrowser;
     if (browser.monaco?.editor) return browser.monaco;
 
-    if (!ownedLoader) {
-        if (browser.require) throw new Error('Another AMD loader owns this page');
-        ownedLoader = await loadAmdScript(browser);
-    }
-    const loader = ownedLoader;
-    if (browser.require !== loader) throw new Error('Another AMD loader owns this page');
+    assertAmdOwner(browser, ownedLoader);
     if (!monacoRuntime) {
-        loader.config({paths: {vs: MONACO_ASSETS}});
+        const loader = await prepareAmdEditor(browser);
         monacoRuntime = new Promise<Monaco>((resolve, reject) => {
-            loader(['vs/editor/editor.main'], resolve, () => reject(new Error('Monaco editor module unavailable')));
+            loader([MONACO_EDITOR_MODULE], resolve, () => reject(new Error('Monaco editor module unavailable')));
         }).catch(error => {
             // AMD caches module errors. Reset only our loader after rejection, never while it can still execute scripts.
             monacoRuntime = undefined;

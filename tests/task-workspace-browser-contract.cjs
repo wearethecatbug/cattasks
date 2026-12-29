@@ -1032,6 +1032,142 @@ async function editAndReadDraftSaveStatus(page, currentCode, newCode) {
   return announcement.jsonValue();
 }
 
+test("CatTasks protects workspace status when another tab saves the untouched starter text", {timeout: 60_000}, async t => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({reducedMotion: "reduce"});
+  const task = catalog.tasks[0];
+  const draftKey = `cattasks:task-draft:v2:${encodeURIComponent(task.id)}`;
+  const distinct = "// a different draft in the other tab\n" + task.starterCode;
+  let live;
+  let writer;
+  try {
+    await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+    live = await openDraftTab(context);
+    writer = await openDraftTab(context);
+    const autosave = live.page.getByRole("status", {name: "Draft autosave status", exact: true});
+    const keep = live.page.getByRole("button", {name: "Keep this draft", exact: true});
+    await draftStatus(live.page, "No saved draft yet").waitFor();
+    assert.equal(await draftCodeInView(live.page), task.starterCode, "the live tab opens on the untouched starter");
+
+    await setActiveDraft(writer.page, task.starterCode, distinct);
+    await draftStatus(writer.page, "Draft saved automatically").waitFor();
+    await draftStatus(live.page, "Current code is not saved. Another draft is available.").waitFor();
+    await keep.waitFor();
+    assert.equal(await draftCodeInView(live.page), task.starterCode, "a different foreign save leaves the untouched starter in the live editor");
+
+    await setActiveDraft(writer.page, distinct, task.starterCode);
+    await writer.page.waitForFunction(({key, code}) => JSON.parse(localStorage.getItem(key))?.draft === code,
+      {key: draftKey, code: task.starterCode}, {timeout: 10_000});
+    await draftStatus(live.page, "Draft saved automatically").waitFor({timeout: 10_000}).catch(async error => {
+      const actual = await autosave.innerText({timeout: 1_000}).catch(() => "unavailable");
+      t.diagnostic(`Live status after the other tab durably saved the matching starter: ${actual}`);
+      throw error;
+    });
+    assert.equal(await draftCodeInView(live.page), task.starterCode, "the matching foreign save leaves the exact starter in the live editor");
+    assert.equal(await keep.count(), 0, "matching saved text has no Keep this draft action");
+    assert.deepEqual([...live.diagnostics, ...writer.diagnostics], []);
+  } finally {
+    writeBrowserDiagnostics("workspace-matching-foreign-starter", {live: live?.diagnostics, writer: writer?.diagnostics});
+    await context.close();
+    await browser.close();
+  }
+});
+
+async function reloadObservingDraftWarning(page) {
+  const controller = new AbortController();
+  let observeDialog;
+  const dialogOpened = new Promise(resolve => { observeDialog = resolve; });
+  page.once("dialog", observeDialog);
+  try {
+    const outcome = await Promise.race([
+      dialogOpened.then(dialog => ({dialog})),
+      page.reload({waitUntil: "domcontentloaded", timeout: 10_000, signal: controller.signal})
+        .then(response => ({http: response?.status() ?? null})),
+    ]);
+    if (outcome.dialog) {
+      const type = outcome.dialog.type();
+      await outcome.dialog.dismiss();
+      return {dialog: type};
+    }
+    return outcome;
+  } finally {
+    page.off("dialog", observeDialog);
+    // A dismissed beforeunload has no navigation for Playwright to finish waiting on.
+    controller.abort();
+  }
+}
+
+test("CatTasks protects workspace edits from reload while a draft write is pending on another task", {timeout: 60_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({reducedMotion: "reduce"});
+  const [task, otherTask] = catalog.tasks;
+  const draftKey = `cattasks:task-draft:v2:${encodeURIComponent(task.id)}`;
+  const durable = "// previously saved\n" + task.starterCode;
+  const pending = "// latest pending edit\n" + task.starterCode;
+  const evidence = {};
+  let tab;
+  try {
+    await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+    const holderUrl = new URL("/__test_draft_lock_holder", baseUrl).href;
+    await context.route(holderUrl, route => route.fulfill({contentType: "text/html", body: "<!doctype html><title>Draft lock holder</title>"}));
+    const holder = await context.newPage();
+    assert.equal((await holder.goto(holderUrl))?.status(), 200, "the inert same-origin lock holder loads");
+    tab = await openDraftTab(context);
+    const {page} = tab;
+    await waitForDraftWorker(page);
+    await setActiveDraft(page, task.starterCode, durable);
+    await draftStatus(page, "Draft saved automatically").waitFor();
+    const previousRecord = await page.evaluate(key => localStorage.getItem(key), draftKey);
+    assert.equal(JSON.parse(previousRecord)?.draft, durable, "the first edit is durable before the lock is held");
+
+    const acquired = await holder.evaluate(key => new Promise((resolve, reject) => {
+      navigator.locks.request(key, {ifAvailable: true}, lock => {
+        resolve(Boolean(lock));
+        // The browser releases this lock when the disposable holder page closes.
+        if (lock) return new Promise(() => {});
+      }).catch(reject);
+    }), draftKey);
+    assert.equal(acquired, true, "the holder acquires the real lock used for this task's storage write");
+    await setActiveDraft(page, durable, pending);
+    await draftStatus(page, "Saving draft…").waitFor();
+    await page.waitForFunction(async key => {
+      const {held, pending} = await navigator.locks.query();
+      return held.some(lock => lock.name === key) && pending.some(lock => lock.name === key);
+    }, draftKey, {timeout: 10_000});
+    assert.equal(await draftCodeInView(page), pending, "the edit reaches the live editor while its write waits for the lock");
+
+    await selectTaskFromCatalogue(page, otherTask.title);
+    await page.getByRole("heading", {name: otherTask.title, exact: true}).waitFor();
+    await draftStatus(page, "No saved draft yet").waitFor();
+    assert.equal(await draftCodeInView(page), otherTask.starterCode, "the pending edit belongs to the task now out of view");
+    assert.equal(await page.evaluate(() => navigator.userActivation.hasBeenActive), true, "the real task selection supplies the browser activation needed to show a departure warning");
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), draftKey), previousRecord, "the pending edit has not reached durable storage at the reload attempt");
+    const originalDocument = await page.evaluate(() => performance.timeOrigin);
+
+    evidence.pendingReload = await reloadObservingDraftWarning(page);
+    assert.deepEqual(evidence.pendingReload, {dialog: "beforeunload"}, "a user reload warns before an outstanding edit on another task can be lost");
+    assert.equal(await page.evaluate(() => performance.timeOrigin), originalDocument, "dismissing the warning keeps the same document");
+    await selectTaskFromCatalogue(page, task.title);
+    await draftStatus(page, "Saving draft…").waitFor();
+    assert.equal(await draftCodeInView(page), pending, "after cancelling reload, the original task still contains the exact pending text");
+
+    await holder.close();
+    await draftStatus(page, "Draft saved automatically").waitFor();
+    assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key))?.draft, draftKey), pending, "releasing the lock persists the exact retained edit");
+    evidence.savedReload = await reloadObservingDraftWarning(page);
+    assert.deepEqual(evidence.savedReload, {http: 200}, "a durable edit allows a normal reload without a stale beforeunload warning");
+    assert.notEqual(await page.evaluate(() => performance.timeOrigin), originalDocument, "the normal reload creates a fresh document");
+    await waitForDraftWorker(page);
+    await draftStatus(page, "Draft saved automatically").waitFor();
+    assert.equal(await draftCodeInView(page), pending, "the reloaded editor restores the exact latest durable text");
+    assert.deepEqual(tab.diagnostics, []);
+  } finally {
+    writeBrowserDiagnostics("workspace-pending-reload", {...evidence, browser: tab?.diagnostics});
+    await context.close();
+    await browser.close();
+  }
+});
+
 for (const [scenario, dropDraftNotice] of [["without a storage notification", true], ["with copied session storage", false]]) {
   test(`CatTasks late-joining tab preserves both draft versions ${scenario}`, {timeout: 75_000}, async () => {
     const browser = await playwright.chromium.launch({channel: "chrome", headless: true});

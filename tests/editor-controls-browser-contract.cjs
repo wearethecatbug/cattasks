@@ -204,6 +204,8 @@ async function assertNamedRunResult(page, actual) {
 }
 
 const monacoLoaderUrl = "https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js";
+const monacoEditorModuleUrl = new URL("editor/editor.main.js", monacoLoaderUrl).href;
+const monacoEditorStylesheetUrl = new URL("editor/editor.main.css", monacoLoaderUrl).href;
 const userCodeLabel = "User JavaScript code";
 const retryEditorLabel = "Retry editor";
 
@@ -321,14 +323,52 @@ test("CatTasks uses exact fallback code for Run and Test and retains late edits 
 });
 
 test("CatTasks retries Monaco while the original loader request is still unresolved", {timeout: 90_000}, async () => {
+  await assertUnresolvedMonacoRetry(monacoLoaderUrl, "loader");
+});
+
+test("CatTasks retries the Monaco editor module while its original request is still unresolved", {timeout: 90_000}, async () => {
+  await assertUnresolvedMonacoRetry(monacoEditorModuleUrl, "editor module");
+});
+
+test("CatTasks retries the Monaco editor stylesheet while its original request is still unresolved", {timeout: 90_000}, async () => {
+  await assertUnresolvedMonacoRetry(monacoEditorStylesheetUrl, "editor stylesheet");
+});
+
+async function assertSingleAppliedMonacoStylesheet(input) {
+  const actual = await input.evaluate((element, stylesheetUrl) => {
+    const expected = new URL(stylesheetUrl);
+    const sheets = [...document.styleSheets, ...document.adoptedStyleSheets];
+    const activeMonacoSheets = sheets.filter(sheet => {
+      if (sheet.disabled || (sheet.media.length && !matchMedia(sheet.media.mediaText).matches)) return false;
+      if (sheet.href) {
+        const url = new URL(sheet.href);
+        return url.origin === expected.origin && url.pathname === expected.pathname;
+      }
+      return [...sheet.cssRules].some(rule => rule instanceof CSSStyleRule
+        && rule.selectorText === ".monaco-editor .view-lines" && rule.style.whiteSpace === "nowrap");
+    });
+    const viewLines = element.closest(".monaco-editor")?.querySelector(".view-lines");
+    return {count: activeMonacoSheets.length, whiteSpace: viewLines && getComputedStyle(viewLines).whiteSpace};
+  }, monacoEditorStylesheetUrl);
+  assert.deepEqual(actual, {count: 1, whiteSpace: "nowrap"}, "one active Monaco stylesheet applies the editor line layout");
+}
+
+async function assertUnresolvedMonacoRetry(heldUrl, assetName) {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1440, height: 900}, reducedMotion: "reduce"});
   const page = await context.newPage();
   const loader = new URL(monacoLoaderUrl);
   const isLoader = url => url.origin === loader.origin && url.pathname === loader.pathname;
+  const editorModule = new URL(monacoEditorModuleUrl);
+  const heldAsset = new URL(heldUrl);
+  const isHeldAsset = url => url.origin === heldAsset.origin && url.pathname === heldAsset.pathname;
+  const holdsLoader = heldUrl === monacoLoaderUrl;
+  const holdsStylesheet = heldUrl === monacoEditorStylesheetUrl;
   const requests = [];
   const failures = [];
   const responses = new Map();
+  let loaderBeforeModule;
+  let editorModuleResponse;
   let releaseFirst;
   let releaseRetry;
   let settleFirstRoute;
@@ -338,9 +378,16 @@ test("CatTasks retries Monaco while the original loader request is still unresol
   try {
     page.on("requestfailed", request => failures.push(request));
     page.on("response", response => {
-      if (isLoader(new URL(response.url()))) responses.set(response.request(), response.status());
+      const url = new URL(response.url());
+      if (isHeldAsset(url)) responses.set(response.request(), response.status());
+      if (!holdsLoader && requests.length === 0 && isLoader(url) && response.status() === 200) {
+        loaderBeforeModule = response;
+      }
+      if (holdsStylesheet && url.origin === editorModule.origin && url.pathname === editorModule.pathname && response.status() === 200) {
+        editorModuleResponse = response;
+      }
     });
-    await page.route(isLoader, async route => {
+    await page.route(isHeldAsset, async route => {
       const request = route.request();
       const attempt = requests.push(request);
       const gate = attempt === 1 ? firstGate : retryGate;
@@ -357,33 +404,51 @@ test("CatTasks retries Monaco while the original loader request is still unresol
     const diagnostics = await prepare(page);
     const fallback = userFallback(page);
     await page.getByRole("status").filter({hasText: "Code editor failed to load. You can keep editing here."}).waitFor();
-    assert.equal(requests.length, 1, "the first real loader request reaches the held route before the timeout");
+    assert.equal(requests.length, 1, `the first real ${assetName} request reaches the held route before the timeout`);
     const [first] = requests;
     assert.equal(first.method(), "GET");
-    assert.equal(first.url(), monacoLoaderUrl);
-    assert.equal(responses.has(first), false, "the first attempt times out before receiving any loader response");
+    if (holdsLoader) {
+      assert.equal(first.url(), monacoLoaderUrl);
+    } else {
+      assert.ok(loaderBeforeModule, `the genuine loader receives HTTP 200 before the ${assetName} request starts`);
+      assert.equal(await loaderBeforeModule.finished(), null, "the genuine loader response completes successfully");
+    }
+    if (holdsStylesheet) {
+      // The module and stylesheet can be requested in parallel.
+      assert.ok(editorModuleResponse, "the genuine editor module receives HTTP 200 during the stalled stylesheet attempt");
+      assert.equal(await editorModuleResponse.finished(), null, "only the required stylesheet download is stalled");
+    }
+    assert.equal(responses.has(first), false, `the first attempt times out before receiving any ${assetName} response`);
     assert.equal(await fallback.inputValue(), catalog.tasks[0].starterCode);
-    const earlierCode = "// typed after the loader timed out\n" + catalog.tasks[0].starterCode;
+    const earlierCode = `// typed after the ${assetName} timed out\n` + catalog.tasks[0].starterCode;
     await fallback.fill(earlierCode);
 
     const retry = page.getByRole("button", {name: retryEditorLabel, exact: true});
     const [second] = await Promise.all([
-      page.waitForRequest(request => request !== first && isLoader(new URL(request.url())), {timeout: 10_000}),
+      page.waitForRequest(request => request !== first && isHeldAsset(new URL(request.url())), {timeout: 10_000}),
       retry.click(),
     ]);
     assert.equal(second.method(), "GET");
-    assert.equal(responses.has(first), false, "Retry starts a new loader request while the first response remains withheld");
+    assert.equal(responses.has(first), false, `Retry starts a new ${assetName} request while the first response remains withheld`);
     assert.equal(await fallback.inputValue(), earlierCode, "the pending Retry exposes the existing draft for more edits");
     const latestCode = "// typed while the fresh request was held\n" + catalog.tasks[0].starterCode + "\n";
     await fallback.fill(latestCode);
     assert.equal(await fallback.inputValue(), latestCode);
     const secondResponse = page.waitForResponse(response => response.request() === second);
     releaseRetry(true);
-    assert.equal((await secondResponse).status(), 200, "the fresh request receives the real loader");
+    const recoveredResponse = await secondResponse;
+    assert.equal(recoveredResponse.status(), 200, `the fresh request receives the real ${assetName}`);
     const editor = await assertRecoveredEditor(page, latestCode);
     const input = await editor.elementHandle();
     assert.ok(input, "the recovered Monaco exposes its one actual code input");
     await page.waitForFunction(element => document.activeElement === element, input);
+    let recoveredModel;
+    if (holdsStylesheet) {
+      assert.equal(await recoveredResponse.finished(), null, "the real stylesheet download completes on Retry");
+      await assertSingleAppliedMonacoStylesheet(input);
+      recoveredModel = await input.evaluateHandle(element => window.monaco.editor.getEditors()
+        .find(candidate => candidate.getDomNode()?.contains(element))?.getModel());
+    }
 
     releaseFirst(true);
     const firstRouteError = await firstRouteDone;
@@ -395,13 +460,19 @@ test("CatTasks retries Monaco while the original loader request is still unresol
     } else {
       assert.equal(first.failure()?.errorText, "net::ERR_ABORTED", "the unresolved request may be retired by canceling that exact attempt");
       assert.deepEqual(failures, [first], "only the originally held request may be canceled");
-      assert.deepEqual(diagnostics.request, [`GET ${monacoLoaderUrl}`]);
+      assert.deepEqual(diagnostics.request, [`GET ${first.url()}`]);
     }
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await assertRecoveredEditor(page, latestCode);
     assert.equal(await input.evaluate(element => element.isConnected && document.activeElement === element), true,
       "the late original attempt cannot replace the recovered editor or move its focus");
-    assert.deepEqual(requests, [first, second], "recovery uses one fresh request and leaves no duplicate loader initialization");
+    if (recoveredModel) {
+      await assertSingleAppliedMonacoStylesheet(input);
+      assert.equal(await input.evaluate((element, model) => window.monaco.editor.getEditors()
+        .find(candidate => candidate.getDomNode()?.contains(element))?.getModel() === model, recoveredModel), true,
+      "the recovered input retains the same live model after the original stylesheet settles");
+    }
+    assert.deepEqual(requests, [first, second], `recovery uses one fresh request and leaves no duplicate ${assetName} initialization`);
     if (firstResponse) {
       assert.deepEqual(failures, []);
       assert.deepEqual(diagnostics.request, []);
@@ -416,7 +487,7 @@ test("CatTasks retries Monaco while the original loader request is still unresol
     await context.close();
     await browser.close();
   }
-});
+}
 
 test("CatTasks recovers separately from an unresponsive JavaScript worker and keeps reference code read-only", {timeout: 90_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});

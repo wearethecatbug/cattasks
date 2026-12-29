@@ -83,6 +83,13 @@ const TaskContext = createContext<TaskContextValue | undefined>(undefined);
 const modulo = (value: number, divisor: number) => ((value % divisor) + divisor) % divisor;
 const EMPTY_DRAFT_VIEW: TaskDraftView = {storage: {kind: 'ready'}, versions: []};
 
+function hasPendingDrafts(sessions: ReadonlyMap<string, TaskDraftSession>): boolean {
+    for (const session of sessions.values()) {
+        if (session.pending !== null) return true;
+    }
+    return false;
+}
+
 export function TaskProvider({children}: { children: React.ReactNode }) {
     const {tasks, error: catalogError, retry: retryCatalog} = useTasksArr();
     const [workspaceState, setWorkspaceState] = useState<TaskWorkspaceState>(createTaskWorkspaceState);
@@ -185,12 +192,12 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         setDraftViews(current => new Map(current).set(id, view));
     }, []);
 
-    const refreshDraftView = useCallback((id: string, restored: TaskDraftReadResult) => {
+    const refreshDraftView = useCallback(({id, starterCode}: CatalogTask, restored: TaskDraftReadResult) => {
         const session = draftSessions.current.get(id);
         if (!session) return;
         if (restored.storage.kind !== 'session') session.versions = restored.versions;
         if (!session.request && session.pending === null) {
-            const liveDraft = workspaceStateRef.current.workspaces.get(id)?.draft;
+            const liveDraft = workspaceStateRef.current.workspaces.get(id)?.draft ?? starterCode;
             const hasLiveVersion = session.versions.some(version => version.draft === liveDraft);
             session.storage = restored.storage.kind === 'session' ? restored.storage : {
                 kind: hasLiveVersion ? 'saved' : session.versions.length ? 'available' : 'ready',
@@ -199,24 +206,31 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         publishDraftView(id, session);
     }, [publishDraftView]);
 
+    const warnBeforeDraftUnload = useCallback((event: BeforeUnloadEvent) => {
+        event.preventDefault();
+        event.returnValue = true;
+    }, []);
+
     useEffect(() => {
         const sessions = draftSessions.current;
         getTaskDraftOwner();
+        if (hasPendingDrafts(sessions)) window.addEventListener('beforeunload', warnBeforeDraftUnload);
         return () => {
+            window.removeEventListener('beforeunload', warnBeforeDraftUnload);
             for (const session of sessions.values()) {
                 session.request?.abort();
                 session.request = null;
             }
         };
-    }, []);
+    }, [warnBeforeDraftUnload]);
 
     useEffect(() => {
-        const id = workspaceState.selectedId;
-        if (!id) return;
+        if (!selectedTask) return;
+        const {id} = selectedTask;
         const key = taskDraftStorageKey(id);
         const legacyKey = legacyTaskDraftStorageKey(id);
         const refresh = () => {
-            if (workspaceStateRef.current.selectedId === id) refreshDraftView(id, readTaskDraft(id));
+            if (workspaceStateRef.current.selectedId === id) refreshDraftView(selectedTask, readTaskDraft(id));
         };
         const onStorage = (event: StorageEvent) => {
             if (event.key === key || event.key === legacyKey || event.key === null) refresh();
@@ -234,7 +248,7 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
             window.removeEventListener('pageshow', refresh);
             document.removeEventListener('visibilitychange', onVisibility);
         };
-    }, [refreshDraftView, workspaceState.selectedId]);
+    }, [refreshDraftView, selectedTask]);
 
     const selectTask = useCallback((id: string) => {
         const task = allTasks.find(candidate => candidate.id === id);
@@ -256,7 +270,7 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         commitState(!known && restored.kind === 'found'
             ? hydrateTaskDraft(selection, task.id, task.starterCode, restored.draft)
             : selection);
-        refreshDraftView(task.id, restored);
+        refreshDraftView(task, restored);
     }, [allTasks, commitState, refreshDraftView]);
 
     useEffect(() => {
@@ -285,8 +299,11 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         commitState({...current, activeContentTab});
     }, [commitState]);
 
-    const persistDraft = useCallback(async (id: string, session: TaskDraftSession) => {
+    const persistDraft = useCallback(async (task: CatalogTask, session: TaskDraftSession) => {
         if (session.request || session.pending === null) return;
+        // Protect the live text before the save can wait on another tab's lock.
+        window.addEventListener('beforeunload', warnBeforeDraftUnload);
+        const {id} = task;
         const controller = new AbortController();
         const owner = getTaskDraftOwner();
         session.request = controller;
@@ -303,7 +320,7 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
                 if (session.pending !== draft) continue;
                 session.request = null;
                 session.storage = result;
-                refreshDraftView(id, readTaskDraft(id));
+                refreshDraftView(task, readTaskDraft(id));
                 return;
             }
             session.base = result.version;
@@ -313,8 +330,9 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
             if (session.pending === draft) session.pending = null;
         }
         session.request = null;
-        refreshDraftView(id, readTaskDraft(id));
-    }, [publishDraftView, refreshDraftView]);
+        if (!hasPendingDrafts(draftSessions.current)) window.removeEventListener('beforeunload', warnBeforeDraftUnload);
+        refreshDraftView(task, readTaskDraft(id));
+    }, [publishDraftView, refreshDraftView, warnBeforeDraftUnload]);
 
     const setSelectedDraft = useCallback((draft: string, expectedTaskId?: string) => {
         const task = allTasks.find(candidate => candidate.id === workspaceStateRef.current.selectedId);
@@ -325,7 +343,7 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         if (next === workspaceStateRef.current) return true;
         commitState(next);
         session.pending = draft;
-        void persistDraft(task.id, session);
+        void persistDraft(task, session);
         return true;
     }, [allTasks, commitState, persistDraft]);
 
@@ -334,13 +352,13 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         if (!id) return;
         const session = draftSessions.current.get(id);
         if (!session || session.request) return;
+        const task = allTasks.find(candidate => candidate.id === id);
+        if (!task) return;
         if (session.storage.kind === 'available') {
-            const task = allTasks.find(candidate => candidate.id === id);
-            if (!task) return;
             session.pending = workspaceStateRef.current.workspaces.get(id)?.draft ?? task.starterCode;
         }
-        if (session.pending === null) refreshDraftView(id, readTaskDraft(id));
-        else void persistDraft(id, session);
+        if (session.pending === null) refreshDraftView(task, readTaskDraft(id));
+        else void persistDraft(task, session);
     }, [allTasks, persistDraft, refreshDraftView]);
 
     const selectDraftVersion = useCallback((version: TaskDraftVersion) => {
@@ -352,14 +370,14 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         const restored = readTaskDraft(task.id);
         const durable = restored.versions.find(candidate => candidate.id === version.id);
         if (!durable || !isSameDraftVersion(durable, version)) {
-            refreshDraftView(task.id, restored);
+            refreshDraftView(task, restored);
             return false;
         }
         session.base = durable;
         session.replacementPolicy = 'owner-only';
         rememberTaskDraftVersion(task.id, durable.id);
         commitState(setTaskDraftState(workspaceStateRef.current, task.id, durable.draft, task.starterCode));
-        refreshDraftView(task.id, restored);
+        refreshDraftView(task, restored);
         return true;
     }, [allTasks, commitState, refreshDraftView]);
 
