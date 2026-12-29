@@ -25,6 +25,10 @@ export type TaskRunToken = {
 
 const emptyWorkspace = (starterCode: string): TaskWorkspace => ({draft: starterCode, draftGeneration: 0, runGeneration: 0});
 
+export function hasMeaningfulTaskDraft(draft: string, starterCode: string): boolean {
+    return draft !== starterCode && draft.trim().length > 0;
+}
+
 function workspaceFor(state: TaskWorkspaceState, id: string, starterCode: string): TaskWorkspace {
     return state.workspaces.get(id) ?? emptyWorkspace(starterCode);
 }
@@ -55,7 +59,7 @@ export function setTaskDraft(state: TaskWorkspaceState, id: string, draft: strin
     return withWorkspace(state, id, {...workspace, draft, draftGeneration: workspace.draftGeneration + 1, completedTestGeneration: undefined, result: undefined});
 }
 
-// Restored drafts create workspace state, so the catalogue accurately marks them In progress.
+// Restore the selected editor's text, including a saved empty draft.
 export function hydrateTaskDraft(state: TaskWorkspaceState, id: string, starterCode: string, draft: string): TaskWorkspaceState {
     if (state.workspaces.has(id)) return state;
     return withWorkspace(state, id, {...emptyWorkspace(starterCode), draft});

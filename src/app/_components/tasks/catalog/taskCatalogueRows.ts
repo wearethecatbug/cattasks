@@ -1,7 +1,6 @@
-import type {CatalogTask} from './taskCatalog';
-import type {TaskWorkspaceState} from '../context/taskWorkspaceState';
+import type {CatalogTask, TaskDifficulty} from './taskCatalog';
+import {hasMeaningfulTaskDraft, type TaskWorkspaceState} from '../context/taskWorkspaceState';
 import type {CustomTaskTopic} from '../customTasks/customTaskTypes';
-import type {TaskDifficulty} from './taskCatalog';
 
 export const TASK_TOPICS = ['Arrays', 'Strings', 'Numbers', 'Logic'] as const;
 export type TaskTopic = (typeof TASK_TOPICS)[number] | 'Uncategorized';
@@ -41,17 +40,23 @@ export function getBuiltInTaskTopic(id: string): TaskTopic {
     return builtInTopics.get(id) ?? 'Uncategorized';
 }
 
-function getTaskProgressStatus(state: TaskWorkspaceState, id: string): TaskProgressStatus {
-    const workspace = state.workspaces.get(id);
-    if (!workspace) return 'Not started';
+function getTaskProgressStatus(
+    task: CatalogTask,
+    state: TaskWorkspaceState,
+    savedDraftProgress: ReadonlySet<string>,
+): TaskProgressStatus {
+    const workspace = state.workspaces.get(task.id);
+    if (!workspace) return savedDraftProgress.has(task.id) ? 'In progress' : 'Not started';
     if (workspace.completedTestGeneration === workspace.draftGeneration) return 'Completed';
-    return 'In progress';
+    return workspace.runGeneration > 0 || hasMeaningfulTaskDraft(workspace.draft, task.starterCode)
+        ? 'In progress' : 'Not started';
 }
 
 export function getTaskCatalogueRows(
     tasks: readonly CatalogTask[],
     state: TaskWorkspaceState,
     customTopics: ReadonlyMap<string, CustomTaskTopic | undefined> = new Map(),
+    savedDraftProgress: ReadonlySet<string> = new Set(),
 ): readonly TaskCatalogueRow[] {
     return tasks.map(task => ({
         id: task.id,
@@ -59,7 +64,7 @@ export function getTaskCatalogueRows(
         title: task.title,
         description: task.description,
         topic: customTopics.has(task.id) ? customTopics.get(task.id) ?? 'Uncategorized' : getBuiltInTaskTopic(task.id),
-        status: getTaskProgressStatus(state, task.id),
+        status: getTaskProgressStatus(task, state, savedDraftProgress),
         isCurrent: task.id === state.selectedId,
         difficulty: task.difficulty ?? 'Unrated',
     }));

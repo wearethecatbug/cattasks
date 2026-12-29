@@ -7,76 +7,405 @@ const catalog = {
   version: 1,
   tasks: [
     {id: "race", title: "Tortoise race", description: "Find when B catches A.", entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["race"], expected: "race"}]},
-    {id: "digitize", title: "Array sum", description: "Add all numbers in an array.", entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["array"], expected: "array"}]},
+    {id: "digitize", title: "Array sum", description: "Add all numbers in an array.", entryPoint: "echo", starterCode: "function echo(value) { return value; }\n// Array starter", solution: "function echo(value) { return value; }", tests: [{args: ["array"], expected: "array"}]},
   ],
 };
 
-test("All tasks reflects successful Test completion through Run and invalidates it after an edit", {timeout: 45_000}, async () => {
+const [firstTask, secondTask] = catalog.tasks;
+const currentKey = `cattasks:task-draft:v2:${secondTask.id}`;
+const legacyKey = `cattasks:task-draft:v1:${secondTask.id}`;
+const browserTimeout = 60_000;
+const assertionTimeout = 8_000;
+
+async function catalogueContext(t, catalogRequests = []) {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
-  const context = await browser.newContext({viewport: {width: 1280, height: 900}});
-  const page = await context.newPage();
-  const consoleErrors = [];
-  const pageErrors = [];
-  const failedRequests = [];
-  const httpFailures = [];
-  const catalogRequests = [];
-  page.on("console", message => { if (message.type() === "error") consoleErrors.push(message.text()); });
-  page.on("pageerror", error => pageErrors.push(error.message));
-  page.on("requestfailed", request => failedRequests.push({url: request.url(), error: request.failure()?.errorText ?? null}));
-  page.on("response", response => {
-    if (response.status() >= 400) httpFailures.push({url: response.url(), method: response.request().method(), status: response.status()});
+  const diagnostics = [];
+  let context;
+  t.after(async () => {
+    try {
+      assert.deepEqual(diagnostics, [], "all fixture pages are free of console, page and network errors");
+    } finally {
+      try {
+        await context?.close();
+      } finally {
+        await browser.close();
+      }
+    }
   });
-  await context.route("**/task-catalog.v1.json", async route => {
+  context = await browser.newContext({viewport: {width: 1440, height: 1000}, reducedMotion: "reduce"});
+  context.on("page", page => {
+    page.on("console", message => { if (message.type() === "error") diagnostics.push(message.text()); });
+    page.on("pageerror", error => diagnostics.push(error.message));
+    page.on("requestfailed", request => diagnostics.push(`${request.method()} ${request.url()} ${request.failure()?.errorText}`));
+    page.on("response", response => { if (response.status() >= 400) diagnostics.push(`${response.status()} ${response.url()}`); });
+  });
+  await context.route(new URL("/task-catalog.v1.json", baseUrl).href, async route => {
     assert.equal(route.request().method(), "GET", "the fixture only serves the catalogue GET boundary");
     catalogRequests.push(route.request().url());
     await route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)});
   });
+  return context;
+}
 
-  try {
-    const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
-    assert.equal(response.status(), 200);
-    await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
-    await page.waitForFunction(() => Boolean(window.monaco?.editor.getModels().length));
+async function loadWorkspace(page) {
+  assert.equal((await page.goto(baseUrl, {waitUntil: "domcontentloaded"}))?.status(), 200);
+  await expectActiveDraft(page, firstTask.starterCode);
+}
 
-    await page.getByRole("button", {name: "Test solution"}).click();
-    await page.getByRole("tabpanel", {name: "Tests"}).getByText("All tests passed: 1/1", {exact: true}).waitFor({state: "visible"});
-    await page.getByRole("button", {name: "All tasks"}).click();
-    const currentRow = page.locator('li[aria-current="true"]');
-    await currentRow.getByText("Tortoise race", {exact: true}).waitFor({state: "visible"});
-    await currentRow.getByText("Completed", {exact: true}).waitFor({state: "visible"});
-    await page.getByRole("radio", {name: "Completed"}).check();
-    await currentRow.getByText("Tortoise race", {exact: true}).waitFor({state: "visible"});
-    assert.equal(await page.getByText("Array sum", {exact: true}).count(), 0, "Completed excludes a not-started row");
-    await page.getByRole("radio", {name: "All statuses"}).check();
-    await page.getByText("Array sum", {exact: true}).waitFor({state: "visible"});
+async function reloadWorkspace(page, expected = firstTask.starterCode) {
+  // Finish Monaco's in-flight worker startup before replacing the document.
+  await page.waitForFunction(async () => {
+    const input = document.querySelector('textarea[aria-label="User JavaScript code"]');
+    const monaco = window.monaco;
+    const model = monaco?.editor.getEditors().find(editor => editor.getDomNode()?.contains(input))?.getModel();
+    if (!model) return false;
+    const connect = await monaco.languages.typescript.getJavaScriptWorker();
+    const worker = await connect(model.uri);
+    return Array.isArray(await worker.getSyntacticDiagnostics(model.uri.toString()));
+  }, undefined, {timeout: 10_000});
+  assert.equal((await page.reload({waitUntil: "domcontentloaded"}))?.status(), 200);
+  await expectActiveDraft(page, expected);
+}
 
-    await page.getByRole("button", {name: "Back to task"}).click();
-    await page.getByRole("button", {name: "Run Code"}).click();
-    const runResults = page.getByRole("tabpanel", {name: "Tests", exact: true});
-    await runResults.getByText("Run completed", {exact: true}).waitFor({state: "visible"});
-    assert.match(await runResults.innerText(), /\bActual\b[\s\S]*race/, "Run completion records the selected entry-point's actual default-fixture result before navigation");
-    await page.getByRole("button", {name: "All tasks"}).click();
-    await currentRow.getByText("Completed", {exact: true}).waitFor({state: "visible"});
+function taskAction(page, task) {
+  return page.getByRole("button", {name: `Open ${task.title}`, exact: true});
+}
 
-    await page.getByRole("button", {name: "Back to task"}).click();
-    const changed = await page.evaluate(() => {
-      const model = (window.monaco?.editor.getModels() ?? []).find(candidate => candidate.getValue() === "function echo(value) { return value; }");
-      if (!model) return false;
-      model.setValue("function echo(value) { return value; }\n// changed");
-      return true;
-    });
-    assert.equal(changed, true, "the visible Monaco draft is the connected edit boundary");
-    await page.getByRole("button", {name: "All tasks"}).click();
-    await currentRow.getByText("In progress", {exact: true}).waitFor({state: "visible"});
-    assert.equal(await currentRow.getByText("Completed", {exact: true}).count(), 0, "editing a completed draft must revoke Completed");
+async function showCatalogue(page) {
+  await page.getByRole("button", {name: "All tasks", exact: true}).click();
+  await page.getByRole("radio", {name: "All statuses", exact: true}).check();
+  await taskAction(page, firstTask).waitFor({state: "visible"});
+  await taskAction(page, secondTask).waitFor({state: "visible"});
+}
 
-    assert.deepEqual(catalogRequests, [new URL("/task-catalog.v1.json", baseUrl).href]);
-    assert.deepEqual(consoleErrors, []);
-    assert.deepEqual(pageErrors, []);
-    assert.deepEqual(failedRequests, []);
-    assert.deepEqual(httpFailures, []);
-  } finally {
-    await context.close();
-    await browser.close();
+function taskStatus(page, task, status) {
+  const row = page.getByRole("listitem").filter({has: taskAction(page, task)});
+  return row.getByText(status, {exact: true});
+}
+
+async function expectSecondStatus(page, expected) {
+  await taskStatus(page, secondTask, expected).waitFor({state: "visible", timeout: assertionTimeout});
+}
+
+async function expectSecondStatusFilters(page, expected) {
+  await expectSecondStatus(page, expected);
+  await page.getByRole("radio", {name: "Not started", exact: true}).check();
+  await taskStatus(page, firstTask, "Not started").waitFor({state: "visible", timeout: assertionTimeout});
+  assert.equal(await taskAction(page, secondTask).count(), expected === "Not started" ? 1 : 0, "Not started includes task 02 only when its row is Not started");
+
+  await page.getByRole("radio", {name: "Completed", exact: true}).check();
+  await page.getByText("No tasks match these filters.", {exact: true}).waitFor({state: "visible", timeout: assertionTimeout});
+  assert.equal(await taskAction(page, secondTask).count(), 0, "task 02 is never Completed just from a draft or visit");
+
+  await page.getByRole("radio", {name: "All statuses", exact: true}).check();
+  await expectSecondStatus(page, expected);
+}
+
+async function expectActiveDraft(page, expected) {
+  await page.getByLabel("User JavaScript code", {exact: true}).waitFor({state: "visible"});
+  await page.waitForFunction(code => {
+    const input = document.querySelector('textarea[aria-label="User JavaScript code"]');
+    const editor = window.monaco?.editor.getEditors().find(candidate => candidate.getDomNode()?.contains(input));
+    return editor?.getModel()?.getValue() === code;
+  }, expected, {timeout: assertionTimeout});
+}
+
+async function editDraft(page, previous, next) {
+  await expectActiveDraft(page, previous);
+  const edited = await page.getByLabel("User JavaScript code", {exact: true}).evaluate((input, {previous, next}) => {
+    const editor = window.monaco?.editor.getEditors().find(candidate => candidate.getDomNode()?.contains(input));
+    const model = editor?.getModel();
+    if (model?.getValue() !== previous || editor.getOption(window.monaco.editor.EditorOption.readOnly)) return null;
+    model.setValue(next);
+    return model.getValue();
+  }, {previous, next});
+  assert.equal(edited, next, "the edit reaches the active Monaco model");
+}
+
+function autosaveMessage(page, text) {
+  return page.getByRole("status", {name: "Draft autosave status", exact: true}).filter({hasText: text});
+}
+
+async function waitForDurableCopies(page, ...drafts) {
+  // The exact stored text keeps an old autosave announcement from satisfying a later edit.
+  await page.waitForFunction(({key, taskId, drafts}) => {
+    const record = JSON.parse(localStorage.getItem(key) ?? "null");
+    if (record?.version !== 2 || record.taskId !== taskId) return false;
+    const copies = [record.draft, ...(record.alternateDrafts ?? [])];
+    return copies.length === drafts.length && drafts.every(draft => copies.includes(draft));
+  }, {key: currentKey, taskId: secondTask.id, drafts}, {timeout: assertionTimeout});
+}
+
+async function showDraftVersions(page) {
+  await page.getByText("Draft versions", {exact: true}).click({timeout: assertionTimeout});
+  return page.getByRole("region", {name: /^Draft [0-9]+$/});
+}
+
+async function useDraft(page, regions, code) {
+  const version = regions.filter({has: page.getByText(code, {exact: true})});
+  const preview = version.locator("pre");
+  await preview.waitFor({state: "visible", timeout: assertionTimeout});
+  assert.equal(await preview.textContent(), code, "the recovery preview exposes the exact stored copy");
+  await version.getByRole("button", {name: /^Use draft [0-9]+$/}).click();
+}
+
+async function openStorageWriter(context) {
+  const page = await context.newPage();
+  const url = new URL("/__draft-contract-legacy-writer", baseUrl).href;
+  await page.route(url, route => route.fulfill({contentType: "text/html", body: "<!doctype html><title>Draft storage fixture</title>"}));
+  assert.equal((await page.goto(url))?.status(), 200);
+  return page;
+}
+
+function v2Draft(draft, alternateDrafts = []) {
+  return JSON.stringify({
+    version: 2, taskId: secondTask.id, draft, updatedAt: 1, alternateDrafts,
+    draftRevisions: [draft, ...alternateDrafts].map((_, index) => `fixture-${index}`),
+  });
+}
+
+async function setStoredDraft(writer, key, record) {
+  await writer.evaluate(({key, record}) => {
+    if (record === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, record);
+  }, {key, record});
+}
+
+test("All tasks reflects successful Test completion through Run and invalidates it after an edit", {timeout: browserTimeout}, async t => {
+  const catalogRequests = [];
+  const context = await catalogueContext(t, catalogRequests);
+  const page = await context.newPage();
+  await loadWorkspace(page);
+
+  const results = page.getByRole("tabpanel", {name: "Tests", exact: true});
+  const passed = results.getByText("All tests passed: 1/1", {exact: true});
+  await page.getByRole("button", {name: "Test solution"}).click();
+  await passed.waitFor({state: "visible"});
+  await showCatalogue(page);
+  const currentRow = page.locator('li[aria-current="true"]');
+  await currentRow.getByText(firstTask.title, {exact: true}).waitFor({state: "visible"});
+  await currentRow.getByText("Completed", {exact: true}).waitFor({state: "visible"});
+  await page.getByRole("radio", {name: "Completed", exact: true}).check();
+  await currentRow.getByText(firstTask.title, {exact: true}).waitFor({state: "visible"});
+  assert.equal(await taskAction(page, secondTask).count(), 0, "Completed excludes a not-started row");
+
+  await page.getByRole("button", {name: "Back to task", exact: true}).click();
+  await page.getByRole("button", {name: "Run Code"}).click();
+  await results.getByText("Run completed", {exact: true}).waitFor({state: "visible"});
+  assert.match(await results.innerText(), /\bActual\b[\s\S]*race/, "Run completion records the selected entry-point's actual default-fixture result before navigation");
+  await showCatalogue(page);
+  await currentRow.getByText("Completed", {exact: true}).waitFor({state: "visible"});
+
+  await page.getByRole("button", {name: "Back to task", exact: true}).click();
+  const edited = firstTask.starterCode + "\n// changed";
+  await editDraft(page, firstTask.starterCode, edited);
+  await autosaveMessage(page, "Draft saved automatically").waitFor();
+  await showCatalogue(page);
+  await currentRow.getByText("In progress", {exact: true}).waitFor({state: "visible"});
+  assert.equal(await currentRow.getByText("Completed", {exact: true}).count(), 0, "editing a completed draft must revoke Completed");
+
+  await page.getByRole("button", {name: "Back to task", exact: true}).click();
+  await page.getByRole("button", {name: "Test solution"}).click();
+  await passed.waitFor({state: "visible"});
+  await showCatalogue(page);
+  await taskStatus(page, firstTask, "Completed").waitFor({state: "visible"});
+  await page.getByRole("button", {name: "Back to task", exact: true}).click();
+  await reloadWorkspace(page, edited);
+  await showCatalogue(page);
+  await taskStatus(page, firstTask, "In progress").waitFor({state: "visible"});
+  await page.getByRole("radio", {name: "Completed", exact: true}).check();
+  await page.getByText("No tasks match these filters.", {exact: true}).waitFor({state: "visible"});
+
+  const catalogueUrl = new URL("/task-catalog.v1.json", baseUrl).href;
+  assert.deepEqual(catalogRequests, [catalogueUrl, catalogueUrl]);
+});
+
+test("All tasks shows task 02's real autosave after reload before and after its first visit", {timeout: browserTimeout}, async t => {
+  const context = await catalogueContext(t);
+  const page = await context.newPage();
+  await loadWorkspace(page);
+  await showCatalogue(page);
+  await expectSecondStatusFilters(page, "Not started");
+  await taskAction(page, secondTask).click();
+  const draft = "// Autosaved task 02\n" + secondTask.starterCode;
+  await editDraft(page, secondTask.starterCode, draft);
+  await waitForDurableCopies(page, draft);
+  await autosaveMessage(page, "Draft saved automatically").waitFor();
+  const stored = await page.evaluate(key => localStorage.getItem(key), currentKey);
+
+  await reloadWorkspace(page);
+  const modelsBefore = await page.evaluate(() => window.monaco.editor.getModels().map(model => model.uri.toString()).sort());
+  assert.ok(modelsBefore.length > 0, "the first task's Monaco model is already observable before opening All tasks");
+  await showCatalogue(page);
+  await expectSecondStatusFilters(page, "In progress");
+  const modelsAfter = await page.evaluate(() => window.monaco.editor.getModels().map(model => model.uri.toString()).sort());
+  assert.deepEqual(modelsAfter, modelsBefore, "the catalogue projects the unvisited saved draft without loading a Monaco model for it");
+
+  await taskAction(page, secondTask).click();
+  await expectActiveDraft(page, draft);
+  await showCatalogue(page);
+  await expectSecondStatusFilters(page, "In progress");
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), currentKey), stored, "reading and revisiting a draft leaves its durable bytes unchanged");
+});
+
+test("All tasks updates after a pristine visit and keeps both tabs' drafts recoverable", {timeout: browserTimeout}, async t => {
+  const context = await catalogueContext(t);
+  const tabA = await context.newPage();
+  await loadWorkspace(tabA);
+  await showCatalogue(tabA);
+  await expectSecondStatusFilters(tabA, "Not started");
+  await taskAction(tabA, secondTask).click();
+  await expectActiveDraft(tabA, secondTask.starterCode);
+  await showCatalogue(tabA);
+  await expectSecondStatusFilters(tabA, "Not started");
+  await taskAction(tabA, firstTask).click();
+  await expectActiveDraft(tabA, firstTask.starterCode);
+  await showCatalogue(tabA);
+
+  const tabB = await context.newPage();
+  await loadWorkspace(tabB);
+  await showCatalogue(tabB);
+  await taskAction(tabB, secondTask).click();
+  const draftB = "// Independent draft in tab B\n" + secondTask.starterCode;
+  await editDraft(tabB, secondTask.starterCode, draftB);
+  await waitForDurableCopies(tabB, draftB);
+  await autosaveMessage(tabB, "Draft saved automatically").waitFor();
+  await expectSecondStatusFilters(tabA, "In progress");
+
+  await editDraft(tabB, draftB, secondTask.starterCode);
+  await waitForDurableCopies(tabB, secondTask.starterCode);
+  await expectSecondStatusFilters(tabA, "Not started");
+  await editDraft(tabB, secondTask.starterCode, draftB);
+  await waitForDurableCopies(tabB, draftB);
+  await expectSecondStatusFilters(tabA, "In progress");
+
+  const originalB = await tabB.evaluate(key => localStorage.getItem(key), currentKey);
+  // Use real sibling-tab storage events while A has only a pristine visit in this session.
+  await setStoredDraft(tabB, currentKey, null);
+  await expectSecondStatus(tabA, "Not started");
+  await setStoredDraft(tabB, currentKey, originalB);
+  await expectSecondStatus(tabA, "In progress");
+  await tabB.evaluate(() => localStorage.clear());
+  await expectSecondStatus(tabA, "Not started");
+  await setStoredDraft(tabB, currentKey, originalB);
+  await expectSecondStatusFilters(tabA, "In progress");
+
+  await taskAction(tabA, secondTask).click();
+  await expectActiveDraft(tabA, secondTask.starterCode);
+  assert.equal(await tabA.evaluate(key => localStorage.getItem(key), currentKey), originalB, "visiting leaves B's durable version untouched");
+  const availableInA = await showDraftVersions(tabA);
+  const previewB = availableInA.locator("pre");
+  await previewB.waitFor({state: "visible", timeout: assertionTimeout});
+  assert.equal(await previewB.textContent(), draftB, "A can read B's exact text without applying it");
+  await expectActiveDraft(tabA, secondTask.starterCode);
+  await useDraft(tabA, availableInA, draftB);
+  await expectActiveDraft(tabA, draftB);
+  assert.equal(await tabA.evaluate(key => localStorage.getItem(key), currentKey), originalB, "Use draft restores text without rewriting its shared record");
+
+  const draftA = "// Independent draft in tab A\n" + secondTask.starterCode;
+  await editDraft(tabA, draftB, draftA);
+  await waitForDurableCopies(tabA, draftB, draftA);
+  await autosaveMessage(tabA, "Draft conflict: multiple versions are saved.").waitFor();
+  await expectActiveDraft(tabB, draftB);
+
+  await reloadWorkspace(tabA);
+  await showCatalogue(tabA);
+  await expectSecondStatusFilters(tabA, "In progress");
+  await taskAction(tabA, secondTask).click();
+  await expectActiveDraft(tabA, draftA);
+  const recovered = await showDraftVersions(tabA);
+  assert.deepEqual((await recovered.locator("pre").allTextContents()).sort(), [draftA, draftB].sort(), "both exact copies remain available after reload");
+  await useDraft(tabA, recovered, draftB);
+  await expectActiveDraft(tabA, draftB);
+});
+
+test("All tasks follows the preferred draft and v1 fallback, and reverses progress when storage changes", {timeout: browserTimeout}, async t => {
+  const context = await catalogueContext(t);
+  const writer = await openStorageWriter(context);
+  const page = await context.newPage();
+  const preferred = "// Preferred v2 copy\n" + secondTask.starterCode;
+  const legacy = "// Legacy fallback\n" + secondTask.starterCode;
+  const legacyRecord = JSON.stringify({version: 1, taskId: secondTask.id, draft: legacy, updatedAt: 1});
+  await setStoredDraft(writer, legacyKey, legacyRecord);
+  await setStoredDraft(writer, currentKey, v2Draft(secondTask.starterCode, [preferred]));
+  await loadWorkspace(page);
+
+  await showCatalogue(page);
+  await expectSecondStatus(page, "Not started");
+  await taskAction(page, secondTask).click();
+  await expectActiveDraft(page, secondTask.starterCode);
+  await useDraft(page, await showDraftVersions(page), preferred);
+  await expectActiveDraft(page, preferred);
+  await reloadWorkspace(page);
+  await showCatalogue(page);
+  await expectSecondStatus(page, "In progress");
+  await taskAction(page, secondTask).click();
+  await expectActiveDraft(page, preferred);
+
+  await reloadWorkspace(page);
+  await showCatalogue(page);
+  // The preferred v2 slot disappears. The v1 copy still counts before task 02 is opened.
+  await setStoredDraft(writer, currentKey, null);
+  await expectSecondStatus(page, "In progress");
+  await setStoredDraft(writer, legacyKey, null);
+  await expectSecondStatus(page, "Not started");
+
+  for (const rejected of [v2Draft(""), v2Draft(" \t\n"), "{malformed JSON"]) {
+    await setStoredDraft(writer, currentKey, v2Draft(preferred));
+    await expectSecondStatus(page, "In progress");
+    await setStoredDraft(writer, currentKey, rejected);
+    await expectSecondStatus(page, "Not started");
   }
+  await setStoredDraft(writer, legacyKey, legacyRecord);
+  await expectSecondStatusFilters(page, "In progress");
+  await taskAction(page, secondTask).click();
+  await expectActiveDraft(page, legacy);
+});
+
+test("All tasks uses live work when draft reads or writes are denied", {timeout: browserTimeout}, async t => {
+  const context = await catalogueContext(t);
+  const writer = await openStorageWriter(context);
+  const page = await context.newPage();
+  const foreign = "// A durable foreign copy\n" + secondTask.starterCode;
+  const live = "// Unsaved live work\n" + secondTask.starterCode;
+  await setStoredDraft(writer, currentKey, v2Draft(foreign));
+  await page.addInitScript(({origin, keys}) => {
+    if (location.origin !== origin || window.top !== window) return;
+    const {getItem, setItem} = Storage.prototype;
+    Storage.prototype.getItem = function (key) {
+      if (this === localStorage && keys.includes(key)) throw new DOMException("Draft read denied", "SecurityError");
+      return getItem.call(this, key);
+    };
+    Storage.prototype.setItem = function (key, value) {
+      if (this === localStorage && keys.includes(key)) throw new DOMException("Draft write denied", "QuotaExceededError");
+      return setItem.call(this, key, value);
+    };
+    window.addEventListener("contract:restore-draft-reads", () => {
+      Storage.prototype.getItem = getItem;
+    }, {once: true});
+  }, {origin: new URL(baseUrl).origin, keys: [currentKey, legacyKey]});
+
+  await loadWorkspace(page);
+  await showCatalogue(page);
+  await expectSecondStatusFilters(page, "Not started");
+  await taskAction(page, secondTask).click();
+  await expectActiveDraft(page, secondTask.starterCode);
+  await autosaveMessage(page, "Draft kept in this tab.").waitFor();
+  await editDraft(page, secondTask.starterCode, live);
+  await showCatalogue(page);
+  await expectSecondStatusFilters(page, "In progress");
+  await taskAction(page, secondTask).click();
+  await expectActiveDraft(page, live);
+
+  await page.evaluate(() => window.dispatchEvent(new Event("contract:restore-draft-reads")));
+  const foreignStarter = v2Draft(secondTask.starterCode);
+  await setStoredDraft(writer, currentKey, foreignStarter);
+  const previews = (await showDraftVersions(page)).locator("pre");
+  const alternate = previews.and(page.getByText(secondTask.starterCode, {exact: true}));
+  await alternate.waitFor({state: "visible", timeout: assertionTimeout});
+  assert.equal(await alternate.textContent(), secondTask.starterCode, "A receives the now-readable external starter without replacing its unsaved code");
+  await expectActiveDraft(page, live);
+  await showCatalogue(page);
+  await expectSecondStatusFilters(page, "In progress");
+  assert.equal(await writer.evaluate(key => localStorage.getItem(key), currentKey), foreignStarter, "the write fault leaves the durable foreign copy unchanged");
 });

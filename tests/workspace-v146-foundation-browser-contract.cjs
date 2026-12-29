@@ -588,14 +588,16 @@ test("v146 foundation restores the real catalogue opener before a second keyboar
   } finally { await context.close(); await browser.close(); }
 });
 
-test("v146 foundation keeps live controls, title cases, boundaries and editor state independent of decoration", {timeout: 90_000}, async () => {
+async function verifyLiveControls(t, {width, compact}) {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1800, height: 1100}});
   const page = await context.newPage();
   try {
     const diagnostics = await prepare(page);
     await chooseTheme(page, "Khorne");
-    await setOwningContainerWidth(page, 834);
+    const measuredWidth = await setOwningContainerWidth(page, width);
+    const viewport = page.viewportSize();
+    t.diagnostic(`Measured ${measuredWidth}px workspace in a ${viewport.width}×${viewport.height} viewport`);
     const previous = page.getByRole("button", {name: "Select previous task", exact: true});
     const next = page.getByRole("button", {name: "Select next task", exact: true});
     const themeToggle = page.getByRole("button", {name: /Choose theme.*current:/i});
@@ -608,7 +610,7 @@ test("v146 foundation keeps live controls, title cases, boundaries and editor st
     assert.equal(await themeToggle.evaluate(node => node.matches(":focus-visible")), true, "ThemeToggle receives visible focus through the natural header Tab order");
     assert.equal(await page.getByRole("heading", {name: "Short", exact: true}).count(), 1, "first boundary keeps the selected task visible");
     for (const title of ["Съешь ещё этих мягких французских булок", "A two line fixture title preserves the common content start", metricFitTitle, "A deliberately long fixture title that must not move the shared workspace content start or cover its live controls"]) {
-      await clickWithKeyboard(page, next, "Enter", {theme: "Khorne", width: 834, target: "Select next task"});
+      await clickWithKeyboard(page, next, "Enter", {theme: "Khorne", width, target: "Select next task"});
       const heading = page.getByRole("heading", {name: title, exact: true});
       await heading.waitFor();
       const [titleBox, previousBox, nextBox] = await Promise.all([heading.boundingBox(), previous.boundingBox(), next.boundingBox()]);
@@ -642,17 +644,31 @@ test("v146 foundation keeps live controls, title cases, boundaries and editor st
     const editedSelection = edited.selection;
     assert.ok(editedSelection, "the edited draft has a representable Monaco selection before the view transition");
     const allTasks = page.getByRole("button", {name: "All tasks", exact: true});
-    await clickWithKeyboard(page, allTasks, "Enter", {theme: "Khorne", width: 834, target: "All tasks"});
+    await clickWithKeyboard(page, allTasks, "Enter", {theme: "Khorne", width, target: "All tasks"});
     const search = page.getByRole("searchbox", {name: "Search tasks"});
     await search.fill("short");
     const notStarted = page.getByRole("radio", {name: "Not started", exact: true});
+    const filters = page.getByRole("button", {name: "Filters", exact: true});
+    const revealStatusFilter = async ({firstOpen = false} = {}) => {
+      if (compact) {
+        await filters.waitFor({state: "visible"});
+        const expanded = await filters.getAttribute("aria-expanded");
+        if (firstOpen) assert.equal(expanded, "false", "the compact Filters disclosure starts collapsed");
+        if (expanded === "false") await filters.click();
+        assert.equal(await filters.getAttribute("aria-expanded"), "true", "the visible compact Filters disclosure is expanded before using Status");
+      } else {
+        assert.equal(await filters.isVisible(), false, "the wide catalogue shows Status without a Filters disclosure");
+      }
+      await notStarted.waitFor({state: "visible"});
+    };
+    await revealStatusFilter({firstOpen: true});
     await notStarted.check();
     const taskList = page.locator("section[aria-labelledby='taskListTitle']");
     const shortRow = taskList.getByRole("heading", {name: "Short", exact: true});
     await shortRow.waitFor({state: "visible"});
     assert.equal(await shortRow.count(), 1, "the real search/filter pair reaches exactly the untouched Short task");
     assert.equal(await taskList.getByRole("heading", {name: /deliberately long fixture/i}).count(), 0, "the active query excludes the edited long task from the untouched-task filter control");
-    await clickWithKeyboard(page, page.getByRole("button", {name: "Back to task", exact: true}), "Space", {theme: "Khorne", width: 834, target: "Back to task"});
+    await clickWithKeyboard(page, page.getByRole("button", {name: "Back to task", exact: true}), "Space", {theme: "Khorne", width, target: "Back to task"});
     await chooseTheme(page, "Nurgle");
     const stateAfter = await page.evaluate(() => {
       const editor = window.monaco.editor.getEditors().find(candidate => candidate.hasTextFocus()) ?? window.monaco.editor.getEditors()[0];
@@ -669,9 +685,11 @@ test("v146 foundation keeps live controls, title cases, boundaries and editor st
     assert.equal(stateAfter.value, typed, "theme/view changes retain the draft");
     assert.equal(stateAfter.selection, editedSelection, "theme/view changes retain the edited Monaco selection");
     assert.equal(await page.getByRole("heading", {name: /deliberately long fixture/i}).count(), 1, "the selected task survives the view/theme transition");
-    await clickWithKeyboard(page, page.getByRole("button", {name: "All tasks", exact: true}), "Enter", {theme: "Nurgle", width: 834, target: "All tasks"});
+    await clickWithKeyboard(page, page.getByRole("button", {name: "All tasks", exact: true}), "Enter", {theme: "Nurgle", width, target: "All tasks"});
     assert.equal(await search.inputValue(), "short", "the public Search tasks control retains its query after re-opening");
+    await revealStatusFilter();
     assert.equal(await notStarted.isChecked(), true, "the public status filter retains its selection after re-opening");
+    await shortRow.waitFor({state: "visible"});
     assert.equal(await shortRow.count(), 1, "the retained search/filter pair still reaches exactly the untouched Short task");
     assert.equal(await taskList.getByRole("heading", {name: /deliberately long fixture/i}).count(), 0, "the retained query continues to exclude the edited long task");
     const decoration = await page.evaluate(() => [...document.querySelectorAll("[data-cattasks-decoration]")].filter(node => {
@@ -681,9 +699,13 @@ test("v146 foundation keeps live controls, title cases, boundaries and editor st
     }).map(node => ({pointerEvents: getComputedStyle(node).pointerEvents})));
     assert.ok(decoration.length > 0, "the pointer-safety assertion observes at least one visible decorative layer");
     assert.ok(decoration.every(layer => layer.pointerEvents === "none"), "visible decorative layers cannot capture pointers");
-    assertDiagnostics(diagnostics);
+    await assertDiagnostics(diagnostics);
   } finally { await context.close(); await browser.close(); }
-});
+}
+
+for (const layout of [{width: 834, compact: true}, {width: 1280, compact: false}]) {
+  test(`v146 foundation keeps live controls, title cases, boundaries and editor state independent of decoration (${layout.width}px workspace)`, {timeout: 90_000}, t => verifyLiveControls(t, layout));
+}
 
 test("v146 foundation presents the genuine unavailable-catalogue fallback for an invalid public response", {timeout: 90_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});

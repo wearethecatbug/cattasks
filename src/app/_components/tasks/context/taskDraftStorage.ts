@@ -87,6 +87,16 @@ export function legacyTaskDraftStorageKey(taskId: string): string {
     return `${LEGACY_DRAFT_STORAGE_PREFIX}${encodeURIComponent(taskId)}`;
 }
 
+export function getTaskIdFromDraftStorageKey(key: string): string | null {
+    const prefix = [DRAFT_STORAGE_PREFIX, LEGACY_DRAFT_STORAGE_PREFIX].find(candidate => key.startsWith(candidate));
+    if (!prefix) return null;
+    try {
+        return decodeURIComponent(key.slice(prefix.length));
+    } catch {
+        return null;
+    }
+}
+
 function isDraft(value: unknown): value is string {
     return typeof value === 'string' && value.length <= MAX_DRAFT_LENGTH;
 }
