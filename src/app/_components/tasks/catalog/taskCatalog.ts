@@ -22,12 +22,14 @@ export type TaskDefinition = {
     readonly difficulty?: TaskDifficulty;
 };
 
+type BuiltinTaskDefinition = TaskDefinition & { readonly preserveInput?: true };
+
 export type TaskCatalog = {
     readonly version: 1;
-    readonly tasks: readonly TaskDefinition[];
+    readonly tasks: readonly BuiltinTaskDefinition[];
 };
 
-export type CatalogTask = TaskDefinition & { readonly ordinal: number };
+export type CatalogTask = BuiltinTaskDefinition & { readonly ordinal: number };
 
 export class CatalogValidationError extends Error {
     constructor(message: string) {
@@ -153,20 +155,24 @@ export function parseTaskCatalog(value: unknown): TaskCatalog {
     if (value.version !== 1) fail("catalog.version", "must equal 1");
     if (!Array.isArray(value.tasks) || value.tasks.length === 0) fail("catalog.tasks", "must be a non-empty array");
     const ids = new Set<string>(); const slugs = new Set<string>();
-    const tasks = value.tasks.map((task, index) => {
-        const parsed = parseTaskDefinition(task, `catalog.tasks[${index}]`);
-        if (ids.has(parsed.id)) fail(`catalog.tasks[${index}].id`, `duplicate id '${parsed.id}'`);
+    const tasks = value.tasks.map((task, index): BuiltinTaskDefinition => {
+        const path = `catalog.tasks[${index}]`;
+        if (!isRecord(task)) fail(path, "must be an object");
+        const parsed = parseTaskDefinition(task, path);
+        const hasPreserveInput = Object.prototype.hasOwnProperty.call(task, 'preserveInput');
+        if (hasPreserveInput && task.preserveInput !== true) fail(`${path}.preserveInput`, 'must be true when present');
+        if (ids.has(parsed.id)) fail(`${path}.id`, `duplicate id '${parsed.id}'`);
         const expectedId = `ct-js-${String(index + 1).padStart(2, '0')}`;
-        if (parsed.id.startsWith('ct-js-') && (parsed.id !== expectedId || 'ordinal' in (task as Record<string, unknown>) || !parsed.slug || (parsed.hints?.length ?? 0) < 2 || (parsed.solutions?.length ?? 0) === 0 || !parsed.difficulty)) fail(`catalog.tasks[${index}]`, 'built-in tasks require canonical sequence, no ordinal, slug, two hints, solutions, and difficulty');
-        if (parsed.slug && slugs.has(parsed.slug)) fail(`catalog.tasks[${index}].slug`, `duplicate slug '${parsed.slug}'`);
+        if (parsed.id.startsWith('ct-js-') && (parsed.id !== expectedId || 'ordinal' in task || !parsed.slug || (parsed.hints?.length ?? 0) < 2 || (parsed.solutions?.length ?? 0) === 0 || !parsed.difficulty)) fail(path, 'built-in tasks require canonical sequence, no ordinal, slug, two hints, solutions, and difficulty');
+        if (parsed.slug && slugs.has(parsed.slug)) fail(`${path}.slug`, `duplicate slug '${parsed.slug}'`);
         ids.add(parsed.id);
         if (parsed.slug) slugs.add(parsed.slug);
-        return parsed;
+        return hasPreserveInput ? {...parsed, preserveInput: true} : parsed;
     });
     return {version: 1, tasks};
 }
 
-function toCatalogTask(task: TaskDefinition, ordinal: number): CatalogTask {
+function toCatalogTask(task: BuiltinTaskDefinition, ordinal: number): CatalogTask {
     return {...task, ordinal};
 }
 

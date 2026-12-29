@@ -24,6 +24,7 @@ export default function MainBtnTest({isDisabled, isPending = false, material, ex
             code: selectedWorkspace?.draft ?? "",
             entryPoint: selectedTask?.entryPoint,
             tests: selectedTask?.tests,
+            preserveInput: selectedTask?.preserveInput,
         }, event.currentTarget);
     };
 

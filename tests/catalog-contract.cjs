@@ -183,6 +183,28 @@ test("built-in loader requests the canonical asset, derives ordinals, and reject
   });
 });
 
+test("built-in catalogue validates and projects exactly the three input-preserving tasks", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(publicRoot, "task-catalog.v1.json"), "utf8"));
+  const expected = [["ct-js-29", true], ["ct-js-36", true], ["ct-js-49", true]];
+  const metadata = tasks => tasks.filter(task => Object.hasOwn(task, "preserveInput")).map(task => [task.id, task.preserveInput]);
+
+  assert.deepEqual(metadata(raw.tasks), expected, "published opt-in is exact and explicit");
+  assert.deepEqual(metadata(parseTaskCatalog(raw).tasks), expected, "the parser retains only explicit opt-in metadata");
+  await withFetch(async () => ({ok: true, json: async () => raw}), async () => {
+    assert.deepEqual(metadata(await loadBuiltinTaskCatalog()), expected, "the production loader projects the same metadata");
+  });
+
+  const withoutOptIn = structuredClone(raw);
+  delete withoutOptIn.tasks[28].preserveInput;
+  assert.deepEqual(metadata(parseTaskCatalog(withoutOptIn).tasks), expected.slice(1), "omission remains a valid default for built-in v1");
+
+  for (const invalid of [false, "true", 1, null, [], {}]) {
+    const malformed = structuredClone(raw);
+    malformed.tasks[28].preserveInput = invalid;
+    expectCatalogError(() => parseTaskCatalog(malformed), /^catalog\.tasks\[28\]\.preserveInput: .*\btrue\b/);
+  }
+});
+
 test("published catalogue is the complete ordered 50-task learning contract", async () => {
   const catalog = JSON.parse(fs.readFileSync(path.join(publicRoot, "task-catalog.v1.json"), "utf8"));
   const parsed = parseTaskCatalog(catalog);

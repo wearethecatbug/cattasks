@@ -30,9 +30,11 @@ async function prepare(page) {
 }
 
 async function replaceDraft(page, current, replacement) {
-  const actual = await page.evaluate(({current, replacement}) => {
-    const model = (window.monaco?.editor.getModels() ?? []).find(candidate => candidate.getValue() === current);
-    if (!model) throw new Error("expected active inert Monaco model is unavailable");
+  await editorHas(page, current);
+  const actual = await page.getByLabel("User JavaScript code", {exact: true}).evaluate((input, {current, replacement}) => {
+    const editor = window.monaco?.editor.getEditors().find(candidate => candidate.getDomNode()?.contains(input));
+    const model = editor?.getModel();
+    if (!model || model.getValue() !== current) throw new Error("expected active inert Monaco model is unavailable");
     model.setValue(replacement);
     return model.getValue();
   }, {current, replacement});
@@ -40,7 +42,11 @@ async function replaceDraft(page, current, replacement) {
 }
 
 async function editorHas(page, expected) {
-  await page.waitForFunction(expected => (window.monaco?.editor.getModels() ?? []).some(model => model.getValue() === expected), expected);
+  await page.waitForFunction(expected => {
+    const input = document.querySelector('textarea[aria-label="User JavaScript code"]');
+    const editor = window.monaco?.editor.getEditors().find(candidate => candidate.getDomNode()?.contains(input));
+    return editor?.getModel()?.getValue() === expected;
+  }, expected);
 }
 
 function mySolutionButton(page) {
@@ -176,6 +182,12 @@ test("CatTasks keeps one saved solution per task, restores only after confirmati
     const currentDraft = "function echo(value) { return `current:${value}`; }";
     await page.getByLabel(/Task:/).click();
     await replaceDraft(page, replacementSaved, currentDraft);
+    await page.waitForFunction(({taskId, draft}) => {
+      const stored = JSON.parse(localStorage.getItem(`cattasks:task-draft:v2:${encodeURIComponent(taskId)}`));
+      return stored?.taskId === taskId && stored.draft === draft;
+    }, {taskId: catalog.tasks[0].id, draft: currentDraft});
+    await page.getByRole("status", {name: "Draft autosave status", exact: true})
+      .filter({hasText: "Draft saved automatically"}).waitFor();
     await page.reload({waitUntil: "domcontentloaded"});
     await page.getByLabel("User JavaScript code").waitFor();
     await editorHas(page, currentDraft);
