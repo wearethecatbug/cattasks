@@ -129,10 +129,9 @@ self.onmessage = ({data}) => {
   const postMessage = self.postMessage.bind(self), arrayIsArray = Array.isArray, numberIsFinite = Number.isFinite, numberIsNaN = Number.isNaN, ownKeys = Reflect.ownKeys, objectNames = Object.getOwnPropertyNames, objectDescriptor = Object.getOwnPropertyDescriptor, objectPrototypeOf = Object.getPrototypeOf, objectPrototype = Object.prototype, isPrototypeOf = Object.prototype.isPrototypeOf, reflectApply = Reflect.apply, arrayPush = Array.prototype.push, arrayMap = Array.prototype.map, arrayJoin = Array.prototype.join, arrayFind = Array.prototype.find, string = String, stringSlice = String.prototype.slice, jsonStringify = JSON.stringify, mathMin = Math.min, mathMax = Math.max, mathRound = Math.round, promisePrototype = Promise.prototype, errorConstructor = Error, set = Set, now = performance.now.bind(performance);
   const cloneArguments = self.structuredClone;
   const hasOwnProperty = Object.prototype.hasOwnProperty;
-  const objectConstructor = Object, promiseResolve = Promise.resolve, promiseThen = Promise.prototype.then;
-  const errorIsError = Error.isError;
-  const setHas = Set.prototype.has, setAdd = Set.prototype.add;
-  const nonRecordBrandChecks = [Map.prototype.has, setHas, Date.prototype.getTime];
+  const objectConstructor = Object, objectDefineProperty = Object.defineProperty;
+  const promiseConstructor = Promise, promiseResolve = Promise.resolve, promiseThen = Promise.prototype.then;
+  const nonRecordBrandChecks = [Map.prototype.has, Set.prototype.has, Date.prototype.getTime];
   const hasOwnValue = descriptor => reflectApply(hasOwnProperty, descriptor, ['value']);
   const text = value => { try { return reflectApply(stringSlice, string(value), [0, MAX_LOG_LENGTH]); } catch { return '[unprintable]'; } };
   const errorText = error => { try { return error && typeof error === 'object' && typeof error.message === 'string' ? reflectApply(stringSlice, error.message, [0, MAX_LOG_LENGTH]) : text(error); } catch { return 'Unknown error'; } };
@@ -216,37 +215,26 @@ self.onmessage = ({data}) => {
     };
     try { return cut(inspect(value, 0)); } catch { return uninspectable; }
   };
-  const hasCloneSafeDescriptors = (value, seen, rootFields) => {
-    if (value === null) return true;
-    const kind = typeof value;
-    if (kind !== 'object') return kind !== 'function' && kind !== 'symbol';
-    if (reflectApply(setHas, seen, [value])) return true;
-    if (!arrayIsArray(value) && (!hasRecordPrototype(value) || hasNonRecordBrand(value) || errorIsError(value))) return false;
-    reflectApply(setAdd, seen, [value]);
-    // Cloning can traverse existing own fields of a sparse array as well as a
-    // dense one. Each field must be safe to inspect through its descriptor.
-    const keys = ownKeys(value);
-    for (let index = 0; index < keys.length; index += 1) {
-      const key = keys[index], descriptor = objectDescriptor(value, key);
-      if (typeof key !== 'string' || !descriptor || !hasOwnValue(descriptor) ||
-          !hasCloneSafeDescriptors(descriptor.value, seen)) return false;
-      if (rootFields && descriptor.enumerable) reflectApply(arrayPush, rootFields, [descriptor.value]);
-    }
-    return true;
-  };
-  const hasUncloneableRecordBrand = value => {
-    const fields = [];
-    if (typeof errorIsError !== 'function' || !hasCloneSafeDescriptors(value, new set(), fields)) return false;
+  const promiseThenErrorMessage = receiver => {
     try {
-      reflectApply(cloneArguments, self, [value]);
-      return false;
-    } catch {
-      // A plain record can fail cloning because of a nested Promise. Verify
-      // the fields independently before attributing the failure to the record.
-      reflectApply(cloneArguments, self, [fields]);
-      return true;
+      reflectApply(promiseThen, receiver, []);
+    } catch (error) {
+      const message = objectDescriptor(error, 'message');
+      if (message && hasOwnValue(message)) return message.value;
     }
   };
+  // A primitive constructor makes then fail after the Promise brand check.
+  // Engines may use the same diagnostic for both failures, so require distinct
+  // native messages from this worker before using them to recognize the brand.
+  const invalidPromiseConstructorMessage = (() => {
+    const promise = reflectApply(promiseResolve, promiseConstructor, []);
+    objectDefineProperty(promise, 'constructor', {value: null});
+    const branded = promiseThenErrorMessage(promise);
+    const unbranded = promiseThenErrorMessage({constructor: null});
+    if (typeof branded === 'string' && branded && typeof unbranded === 'string' && unbranded && branded !== unbranded) {
+      return branded;
+    }
+  })();
   const isNativePromise = value => {
     try {
       if (reflectApply(isPrototypeOf, promisePrototype, [value])) return true;
@@ -257,13 +245,16 @@ self.onmessage = ({data}) => {
         (prototype === objectPrototype ? objectDescriptor(objectPrototype, 'constructor') : undefined);
       if (descriptor && !hasOwnValue(descriptor)) return false;
       const constructor = descriptor?.value;
-      if (constructor === objectConstructor) {
+      if (constructor === objectConstructor || (constructor !== null && typeof constructor === 'object')) {
         // Resolve returns a Promise with this constructor unchanged. For other receivers,
-        // Object cannot supply resolve/reject callbacks, so it fails before reading then.
-        return reflectApply(promiseResolve, objectConstructor, [value]) === value;
+        // a noncallable constructor or Object fails before Resolve can read then.
+        return reflectApply(promiseResolve, constructor, [value]) === value;
       }
-      // Other data constructors cannot safely provide a species for then.
-      if (constructor !== undefined) return hasUncloneableRecordBrand(value);
+      if (typeof constructor === 'function') return false;
+      if (constructor !== undefined) {
+        return invalidPromiseConstructorMessage !== undefined &&
+          promiseThenErrorMessage(value) === invalidPromiseConstructorMessage;
+      }
       // The intrinsic checks the brand first. An undefined constructor skips species
       // lookup, and neither handler forwards a value to the derived Promise.
       const ignore = () => undefined;

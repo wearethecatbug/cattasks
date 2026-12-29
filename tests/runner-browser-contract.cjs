@@ -268,6 +268,7 @@ test("CatTasks worker compares only structural JSON results", {timeout: 45_000},
       ["object-prototype Promise in record", "return {value: Object.setPrototypeOf(Promise.resolve({}), Object.prototype)};", false, {value: {}}],
       ["null-prototype Promise in record", "return {value: Object.setPrototypeOf(Promise.resolve({}), null)};", false, {value: {}}],
       ["record with own constructor", "return {constructor: null};", true, {constructor: null}],
+      ["frozen record with own constructor", "return Object.freeze({constructor: null});", true, {constructor: null}],
       ["nested record with own constructor", "return {value: [{constructor: null}]};", true, {value: [{constructor: null}]}],
       ["nested null-prototype Promise with own constructor", `return {value: [${promiseWithNullConstructor}]};`, false, {value: [{constructor: null}]}],
       ["record with constructor getter", "return {get constructor() { console.log('constructor getter called'); return null; }};", false, {constructor: null}],
@@ -332,6 +333,11 @@ test("CatTasks worker agrees on signed zero in Test and Run", {timeout: 30_000},
           `return Object.assign(${promiseWithNullConstructor}, {sibling: Array(1)});`,
           {constructor: null, sibling: [null]},
         ),
+        functionFieldPromise: await compareWithRecord(
+          "promise-with-nested-function",
+          `return Object.assign(${promiseWithNullConstructor}, {sibling: {value() {}}});`,
+          recordWithObjectField,
+        ),
         getterRecord: await compareWithRecord("record-then-getter", thenGetter),
       };
     }, {thenGetter: getterThen, promiseWithNullConstructor, promiseWithObjectField, recordWithObjectField});
@@ -354,6 +360,8 @@ test("CatTasks worker agrees on signed zero in Test and Run", {timeout: 30_000},
       ["promise-with-object-field-known", reports.objectFieldPromise.known],
       ["promise-with-sparse-field-test", reports.sparseFieldPromise.tested],
       ["promise-with-sparse-field-known", reports.sparseFieldPromise.known],
+      ["promise-with-nested-function-test", reports.functionFieldPromise.tested],
+      ["promise-with-nested-function-known", reports.functionFieldPromise.known],
     ]) {
       assert.equal(result.requestId, requestId);
       assert.equal(result.status, "runtime-error", requestId);
@@ -411,7 +419,7 @@ async function cancelStartedWorker(page, request, startupPreamble = "") {
   }
 }
 
-test("CatTasks worker bounds output and recovers from timeout and cancellation", {timeout: 45_000}, async () => {
+test("CatTasks worker bounds output and recovers from timeout and cancellation", {timeout: 45_000}, async t => {
   await withWorker(async page => {
     const slow = {mode: "test", entryPoint: "value", code: `function value() { ${finiteDelay} return 1; }`, tests: [{args: [], expected: 1}]};
     const reports = await page.evaluate(async slow => {
@@ -420,9 +428,16 @@ test("CatTasks worker bounds output and recovers from timeout and cancellation",
       const logged = await run("bounded-report", {mode: "run", code: chatter});
       const displayed = await run("bounded-display", {mode: "run", entryPoint: "value", args: [], tests: [],
         code: "function value() { return 'data:' + 'x'.repeat(3_000); }"});
+      const record = await run("bounded-record-display", {mode: "run", entryPoint: "value", args: ["custom"],
+        tests: [{args: ["known"], expected: null}], code: `function value() {
+          const tail = {get value() { console.log('tail getter called'); return 1; }};
+          let nested = tail;
+          for (let i = 0; i < 4; i++) nested = {child: nested};
+          return {constructor: null, preview: 'data:' + typeof Error.isError + ':' + 'x'.repeat(3_000), nested};
+        }`});
       const timeout = await run("timed-out-test", slow);
       const afterTimeout = document.querySelectorAll("iframe[sandbox]").length;
-      return {logged, displayed, timeout, afterTimeout};
+      return {logged, displayed, record, timeout, afterTimeout};
     }, slow);
     assert.equal(reports.logged.status, "completed");
     assert.equal(reports.logged.message.length, 500, "oversized terminal report clips at the report cap");
@@ -435,6 +450,16 @@ test("CatTasks worker bounds output and recovers from timeout and cancellation",
     assert.equal(reports.displayed.status, "completed");
     assert.equal(reports.displayed.run?.actualText.length, 2_000, "return preview clips at the display cap");
     assert.match(reports.displayed.run.actualText, /^"data:x/);
+    assert.equal(reports.record.requestId, "bounded-record-display");
+    assert.equal(reports.record.status, "completed");
+    assert.equal(reports.record.run?.inputText, '["custom"]');
+    assert.equal(reports.record.run?.expectedText, undefined);
+    assert.equal(reports.record.run?.matchesExpected, undefined);
+    assert.equal(reports.record.run?.actualText.length, 2_000, "an unknown Run clips a record with an own constructor field");
+    const preview = /^\{"constructor": null, "preview": "data:(function|undefined):x+$/.exec(reports.record.run.actualText);
+    assert.ok(preview, "the ordinary record preview reaches the cap before the nested tail");
+    assert.deepEqual(reports.record.logs, [], "previewing the record does not invoke the clipped tail's getter");
+    t.diagnostic(`Worker Error.isError is ${preview[1]}`);
     assert.deepEqual(reports.timeout, {requestId: "timed-out-test", status: "timeout", message: "Execution timed out.", logs: []});
     assert.equal(reports.afterTimeout, 0);
     const cancelled = await cancelStartedWorker(page, {requestId: "cancelled-test", ...slow});
