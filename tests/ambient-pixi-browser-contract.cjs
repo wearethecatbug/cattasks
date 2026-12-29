@@ -243,6 +243,15 @@ test("ambient Motion is persistent, noninteractive, and preserves the real task 
     assert.equal(await page.evaluate(path => window.monaco.editor.getModels().find(model => model.uri.path === path)?.getValue(), fixtureModelPath), modelValue, "Motion does not replace the real Monaco model");
     await feedWithKeyboard(page);
 
+    // Finish the real editor worker startup before testing persistence across a deliberate reload.
+    await page.waitForFunction(async path => {
+      const monaco = window.monaco;
+      const model = monaco?.editor.getModels().find(candidate => candidate.uri.path === path);
+      if (!model) return false;
+      const connect = await monaco.languages.typescript.getJavaScriptWorker();
+      const worker = await connect(model.uri);
+      return Array.isArray(await worker.getSyntacticDiagnostics(model.uri.toString()));
+    }, fixtureModelPath, {timeout: 10_000});
     await page.reload({waitUntil: "domcontentloaded"});
     await page.locator(".monaco-editor").first().waitFor({state: "visible"});
     await page.waitForFunction(path => Boolean(window.monaco?.editor.getModels().find(model => model.uri.path === path)), fixtureModelPath);
@@ -253,6 +262,76 @@ test("ambient Motion is persistent, noninteractive, and preserves the real task 
     await expectAmbient(page, "light", "running");
     assert.equal(await motionButton(page).then(button => button.getAttribute("aria-pressed")), "true", "re-enabled Motion reports its persistent user setting");
     assertDiagnostics(diagnostics, 2);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+async function observeIdleRootPhaseWrites(page, theme) {
+  return page.evaluate(async expectedTheme => {
+    const root = document.querySelector(`[data-cattasks-theme="${expectedTheme}"][data-cattasks-page="task"]`);
+    const canvas = root?.querySelector("[data-cattasks-ambient] canvas");
+    if (!(root instanceof HTMLElement) || !canvas) throw new Error("the active Task ambient canvas is required");
+
+    const properties = ["--cattasks-ambient-pulse", "--cattasks-ambient-pulse-a", "--cattasks-ambient-pulse-b"];
+    const style = root.style;
+    const {setProperty, removeProperty} = CSSStyleDeclaration.prototype;
+    const writes = Object.fromEntries(properties.map(name => [name, 0]));
+    const snapshots = new Set();
+    CSSStyleDeclaration.prototype.setProperty = function (name, ...args) {
+      if (this === style && properties.includes(name)) writes[name]++;
+      return setProperty.call(this, name, ...args);
+    };
+    const control = properties[0];
+    const initialValue = style.getPropertyValue(control);
+    const initialPriority = style.getPropertyPriority(control);
+    try {
+      style.setProperty(control, initialValue === "0.123" ? "0.456" : "0.123");
+      const observedControlWrites = writes[control];
+      if (initialValue) setProperty.call(style, control, initialValue, initialPriority);
+      else removeProperty.call(style, control);
+      writes[control] = 0;
+
+      let observedFrames = 0;
+      const started = performance.now();
+      do {
+        await new Promise(requestAnimationFrame);
+        observedFrames++;
+        snapshots.add(JSON.stringify(properties.map(name => style.getPropertyValue(name))));
+      } while (performance.now() - started < 600);
+      return {observedControlWrites, observedFrames, writes, phaseValues: snapshots.size,
+        canvasStayedMounted: canvas.isConnected && canvas.closest("[data-cattasks-theme]") === root};
+    } finally {
+      CSSStyleDeclaration.prototype.setProperty = setProperty;
+    }
+  }, theme);
+}
+
+test("Light and Dark keep moving on the Task canvas without idle root phase writes", {timeout: 60_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1440, height: 900}, reducedMotion: "no-preference"});
+  const page = await context.newPage();
+  try {
+    await installAmbientFramebufferProbe(page, true);
+    const diagnostics = await prepare(page);
+    for (const theme of ["Light", "Dark"]) {
+      await chooseTheme(page, theme);
+      await expectAmbient(page, theme.toLowerCase(), "running");
+      const audit = await observeIdleRootPhaseWrites(page, theme.toLowerCase());
+      assert.equal(audit.observedControlWrites, 1, `${theme} detects a controlled write on the actual Task root`);
+      assert.ok(audit.observedFrames >= 3 && audit.canvasStayedMounted, `${theme} observes a live editor and mounted canvas across idle frames`);
+      assert.deepEqual(Object.values(audit.writes), [0, 0, 0], `${theme} leaves all three root phase properties alone during idle: ${JSON.stringify(audit.writes)}`);
+      assert.equal(audit.phaseValues, 1, `${theme} root phase values remain stable between frames`);
+
+      const frames = await motifSamples(page, 4, 220);
+      const footprints = frames.map(frame => theme === "Dark" ? frame.fireflyCores
+        : [...frame.bee, ...frame.butterflyCopper, ...frame.butterflyViolet, ...frame.catbeetleAmber]);
+      const painted = footprints.filter(footprint => footprint.length > 0);
+      assert.ok(painted.length >= 2, `${theme} renders visible ambient life across successive real framebuffer captures`);
+      assert.ok(new Set(painted.map(footprint => JSON.stringify(footprint))).size > 1, `${theme} keeps changing the rendered ambient scene`);
+    }
+    assertDiagnostics(diagnostics);
   } finally {
     await context.close();
     await browser.close();

@@ -2193,6 +2193,50 @@ test("Tzeentch is the sixth native theme with real v146 Task and catalogue surfa
   } finally { await context.close(); await browser.close(); }
 });
 
+test("Tzeentch Industrial keeps its static gem and rune accents across Motion changes", {timeout: 60_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1440, height: 900}, reducedMotion: "no-preference"});
+  const page = await context.newPage();
+  try {
+    const diagnostics = await prepare(page);
+    await chooseTheme(page, "Tzeentch");
+    const header = page.locator("header[data-v146-construction='industrial'][data-warhammer-variant='tzeentch']");
+    await header.waitFor({state: "visible"});
+    const paintedAccents = () => header.locator("[data-ambient-header-light]").evaluateAll(elements => elements.map(element => {
+      const box = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return {kind: element.getAttribute("data-ambient-paint"), width: box.width, height: box.height,
+        visibility: style.visibility, background: style.backgroundImage, blend: style.mixBlendMode,
+        opacity: Number(style.opacity), pointerEvents: style.pointerEvents};
+    }));
+    const accents = await paintedAccents();
+    assert.deepEqual(accents.map(accent => accent.kind).sort(), ["gem", "rune"], "the real Industrial crest includes both painted accents");
+    for (const accent of accents) {
+      assert.ok(accent.width > 0 && accent.height > 0, `${accent.kind} has real paint geometry`);
+      assert.equal(accent.visibility, "visible", `${accent.kind} remains visible`);
+      assert.match(accent.background, /radial-gradient.*rgb[a]?\(118, 216, 255/, `${accent.kind} retains the cyan radial glow`);
+      assert.equal(accent.blend, "screen", `${accent.kind} retains the crest blend`);
+      assert.equal(accent.opacity, .08, `${accent.kind} retains its static baseline intensity`);
+      assert.equal(accent.pointerEvents, "none", `${accent.kind} cannot intercept the header controls`);
+    }
+    await page.waitForTimeout(350);
+    assert.deepEqual(await paintedAccents(), accents, "Motion does not introduce a new Tzeentch crest pulse");
+
+    const trigger = await themeTrigger(page);
+    if (await trigger.getAttribute("aria-expanded") !== "true") await trigger.click();
+    const motion = page.getByRole("button", {name: "Motion", exact: true});
+    assert.equal(await motion.getAttribute("aria-pressed"), "true", "Motion is enabled before the comparison");
+    await motion.click();
+    assert.equal(await motion.getAttribute("aria-pressed"), "false", "the real Motion control disables the scene");
+    await nextPaint(page);
+    assert.deepEqual(await paintedAccents(), accents, "Motion off preserves the same static Tzeentch crest accents");
+    assertDiagnostics(diagnostics);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
 test("Tzeentch keeps each v146 construction inside the approved 3 by 13 by 2 workspace envelope", {timeout: 240_000, concurrency: false}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1600, height: 1000}, reducedMotion: "reduce"});

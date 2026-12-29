@@ -1395,9 +1395,6 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             }
         }).catch(() => {
             if (disposed) return;
-            root.style.setProperty('--cattasks-ambient-pulse', '0');
-            root.style.setProperty('--cattasks-ambient-pulse-a', '0');
-            root.style.setProperty('--cattasks-ambient-pulse-b', '0');
             root.dataset.cattasksAmbientState = 'paused';
             setRunning(false);
         });
@@ -1420,7 +1417,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             disposeCatbeetleActionArt(ownedCatbeetleActionArt); ownedCatbeetleActionArt = null;
             disposeFireflyArt(ownedFireflyArt); ownedFireflyArt = null;
             target.replaceChildren(); app?.destroy(true);
-            root.style.setProperty('--cattasks-ambient-pulse', '0'); root.style.setProperty('--cattasks-ambient-pulse-a', '0'); root.style.setProperty('--cattasks-ambient-pulse-b', '0'); delete root.dataset.cattasksAmbientState;
+            delete root.dataset.cattasksAmbientState;
         };
     }, [shouldInitialize]);
 
@@ -1527,7 +1524,6 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
         if (!ready || !app || !root) return;
         const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
         const calm = () => {
-            root.style.setProperty('--cattasks-ambient-pulse', '0'); root.style.setProperty('--cattasks-ambient-pulse-a', '0'); root.style.setProperty('--cattasks-ambient-pulse-b', '0');
             for (const entry of motifs.current) {
                 entry.node.alpha = 1;
                 if (entry.firefly) {
@@ -1653,9 +1649,6 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                         }
                     }
                 }
-                root.style.setProperty('--cattasks-ambient-pulse', (.05 + (Math.sin(elapsed * .92) + 1) * .045).toFixed(3));
-                root.style.setProperty('--cattasks-ambient-pulse-a', (.035 + (Math.sin(elapsed * .92) + 1) * .035).toFixed(3));
-                root.style.setProperty('--cattasks-ambient-pulse-b', (.035 + (Math.sin(elapsed * .92 + 2.1) + 1) * .035).toFixed(3));
                 app.render();
             };
             tickRef.current = tick; app.ticker.start(); app.ticker.add(tick); root.dataset.cattasksAmbientState = 'running'; setRunning(true);

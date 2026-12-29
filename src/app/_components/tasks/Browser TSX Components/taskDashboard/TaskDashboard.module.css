@@ -33,9 +33,7 @@
     border-radius: 50%;
     background: radial-gradient(ellipse, rgb(255 238 180 / .52), transparent 68%);
     mix-blend-mode: screen;
-    /* The base artwork stays untouched; the private Pixi clock supplies only
-       the small additive phase for each real painted mask. */
-    opacity: calc(.08 + var(--ambient-phase, 0));
+    opacity: .08;
 }
 
 /* The V146 shell must not trap the dashboard-owned canvas above all header
@@ -45,13 +43,7 @@
 .taskDashboardRoot :global([data-cattasks-workspace-content]) { position: relative; z-index: 2; }
 
 .taskDashboardRoot[data-cattasks-ambient-state='running'] :global([data-rune-panel]) {
-    /* AmbientCanvas is the only clock: this static filter merely receives its
-       current intensity through the dashboard custom property. */
-    filter: drop-shadow(0 0 4px rgb(133 220 255 / .42)) brightness(calc(1 + var(--cattasks-ambient-pulse-b, 0)));
-}
-
-.taskDashboardRoot[data-cattasks-ambient-state='running'] :global([data-rune-pocket='left'] [data-rune-panel]) {
-    filter: drop-shadow(0 0 4px rgb(133 220 255 / .42)) brightness(calc(1 + var(--cattasks-ambient-pulse-a, 0)));
+    filter: drop-shadow(0 0 4px rgb(133 220 255 / .42)) brightness(1);
 }
 
 .taskDashboardRoot[data-cattasks-theme='nurgle'] [data-ambient-header-light] { background: radial-gradient(ellipse, rgb(178 220 94 / .52), transparent 68%); }
