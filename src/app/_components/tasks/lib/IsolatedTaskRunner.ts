@@ -14,7 +14,7 @@ const MAX_RESULT_LENGTH = 30_000;
 
 type LegacyRunRequest = { readonly requestId: string; readonly mode: 'run'; readonly code: string; readonly entryPoint?: undefined; readonly args?: undefined; readonly tests?: undefined; };
 type PositionalRunRequest = { readonly requestId: string; readonly mode: 'run'; readonly code: string; readonly entryPoint: string; readonly args: readonly JsonValue[]; readonly tests: readonly TaskTestCase[]; };
-type TestRequest = { readonly requestId: string; readonly mode: 'test'; readonly code: string; readonly entryPoint?: string; readonly tests?: readonly TaskTestCase[]; };
+type TestRequest = { readonly requestId: string; readonly mode: 'test'; readonly code: string; readonly entryPoint?: string; readonly tests?: readonly TaskTestCase[]; readonly preserveInput?: true; };
 
 export type IsolatedTaskRequest = LegacyRunRequest | PositionalRunRequest | TestRequest;
 export type TaskRunArgumentsResult = { readonly ok: true; readonly args: readonly JsonValue[] } | { readonly ok: false; readonly message: string };
@@ -125,23 +125,54 @@ function sandboxDocument(nonce: string, requestId: string): string {
     const workerSource = `
 const MAX_LOGS = ${MAX_LOGS}, MAX_LOG_LENGTH = ${MAX_LOG_LENGTH}, MAX_DISPLAY_LENGTH = ${MAX_DISPLAY_LENGTH}, MAX_DISPLAY_DEPTH = 5, MAX_DISPLAY_ENTRIES = 20, MAX_DISPLAY_NODES = 100;
 self.onmessage = ({data}) => {
-  const {nonce, requestId, mode, code, entryPoint, args, tests} = data || {}, logs = [];
-  const postMessage = self.postMessage.bind(self), objectIs = Object.is, arrayIsArray = Array.isArray, numberIsNaN = Number.isNaN, objectKeys = Object.keys, objectNames = Object.getOwnPropertyNames, objectDescriptor = Object.getOwnPropertyDescriptor, objectPrototypeOf = Object.getPrototypeOf, hasOwn = Object.prototype.hasOwnProperty, reflectApply = Reflect.apply, arrayPush = Array.prototype.push, arrayMap = Array.prototype.map, arrayJoin = Array.prototype.join, arrayFind = Array.prototype.find, string = String, stringSlice = String.prototype.slice, jsonStringify = JSON.stringify, mathMin = Math.min, mathMax = Math.max, mathRound = Math.round, promiseThen = Promise.prototype.then, errorConstructor = Error, set = Set, now = performance.now.bind(performance);
+  const {nonce, requestId, mode, code, entryPoint, args, tests, preserveInput} = data || {}, logs = [];
+  const postMessage = self.postMessage.bind(self), arrayIsArray = Array.isArray, numberIsFinite = Number.isFinite, numberIsNaN = Number.isNaN, ownKeys = Reflect.ownKeys, objectNames = Object.getOwnPropertyNames, objectDescriptor = Object.getOwnPropertyDescriptor, objectPrototypeOf = Object.getPrototypeOf, objectPrototype = Object.prototype, isPrototypeOf = Object.prototype.isPrototypeOf, reflectApply = Reflect.apply, arrayPush = Array.prototype.push, arrayMap = Array.prototype.map, arrayJoin = Array.prototype.join, arrayFind = Array.prototype.find, string = String, stringSlice = String.prototype.slice, jsonStringify = JSON.stringify, mathMin = Math.min, mathMax = Math.max, mathRound = Math.round, promisePrototype = Promise.prototype, errorConstructor = Error, set = Set, now = performance.now.bind(performance);
+  const cloneArguments = self.structuredClone;
   const text = value => { try { return reflectApply(stringSlice, string(value), [0, MAX_LOG_LENGTH]); } catch { return '[unprintable]'; } };
   const errorText = error => { try { return error && typeof error === 'object' && typeof error.message === 'string' ? reflectApply(stringSlice, error.message, [0, MAX_LOG_LENGTH]) : text(error); } catch { return 'Unknown error'; } };
+  const isPlainRecord = value => {
+    const prototype = objectPrototypeOf(value);
+    return prototype === objectPrototype || prototype === null;
+  };
+  // Read data descriptors so comparing a solution result never calls its property getters.
+  const equalDataProperty = (actual, expected, key, requireEnumerable) => {
+    const actualProperty = objectDescriptor(actual, key), expectedProperty = objectDescriptor(expected, key);
+    return actualProperty && expectedProperty && 'value' in actualProperty && 'value' in expectedProperty &&
+      (!requireEnumerable || (actualProperty.enumerable && expectedProperty.enumerable)) &&
+      equal(actualProperty.value, expectedProperty.value);
+  };
   const equal = (actual, expected) => {
-    if (typeof actual !== typeof expected) return false;
-    if (typeof actual === 'number' && numberIsNaN(actual)) return false;
-    if (actual === null || expected === null || typeof actual !== 'object') return objectIs(actual, expected);
-    if (arrayIsArray(actual) !== arrayIsArray(expected)) return false;
-    if (arrayIsArray(actual)) { if (actual.length !== expected.length) return false; for (let index = 0; index < actual.length; index += 1) { if (!reflectApply(hasOwn, actual, [index]) || !reflectApply(hasOwn, expected, [index]) || !equal(actual[index], expected[index])) return false; } return true; }
-    const actualKeys = objectKeys(actual), expectedKeys = objectKeys(expected);
+    const kind = typeof actual;
+    if (kind !== typeof expected) return false;
+    if (kind === 'number') return numberIsFinite(actual) && actual === expected;
+    if (actual === null || expected === null || kind === 'string' || kind === 'boolean') return actual === expected;
+    if (kind !== 'object') return false;
+    const isArray = arrayIsArray(actual);
+    if (isArray !== arrayIsArray(expected) || (!isArray && (!isPlainRecord(actual) || !isPlainRecord(expected)))) return false;
+    const actualKeys = ownKeys(actual), expectedKeys = ownKeys(expected);
     if (actualKeys.length !== expectedKeys.length) return false;
-    for (let index = 0; index < expectedKeys.length; index += 1) { const key = expectedKeys[index]; if (!reflectApply(hasOwn, actual, [key]) || !equal(actual[key], expected[key])) return false; }
+    if (isArray) {
+      const length = objectDescriptor(expected, 'length').value;
+      if (objectDescriptor(actual, 'length').value !== length || actualKeys.length !== length + 1) return false;
+      for (let index = 0; index < length; index += 1) {
+        if (!equalDataProperty(actual, expected, index, false)) return false;
+      }
+      return true;
+    }
+    for (let index = 0; index < expectedKeys.length; index += 1) {
+      const key = expectedKeys[index];
+      if (typeof key !== 'string' || !equalDataProperty(actual, expected, key, true)) return false;
+    }
     return true;
   };
   const display = value => {
     const seen = new set(), state = {nodes: 0}, cut = value => reflectApply(stringSlice, value, [0, MAX_DISPLAY_LENGTH]);
+    const inspectProperty = (current, key, depth) => {
+      const descriptor = objectDescriptor(current, key);
+      if (!descriptor) return 'undefined';
+      if ('value' in descriptor) return inspect(descriptor.value, depth);
+      return descriptor.get ? '[Getter]' : '[Setter]';
+    };
     const inspect = (current, depth) => {
       if (++state.nodes > MAX_DISPLAY_NODES) return '[Truncated]';
       if (current === undefined) return 'undefined'; if (current === null) return 'null';
@@ -149,18 +180,26 @@ self.onmessage = ({data}) => {
       if (kind === 'string') return jsonStringify(cut(current)); if (kind === 'boolean') return current ? 'true' : 'false'; if (kind === 'number') return numberIsNaN(current) ? 'NaN' : current === Infinity ? 'Infinity' : current === -Infinity ? '-Infinity' : string(current); if (kind === 'bigint') return string(current) + 'n'; if (kind === 'symbol') return '[Symbol]'; if (kind === 'function') return '[Function]'; if (kind !== 'object') return '[Unsupported]';
       if (seen.has(current)) return '[Circular]'; if (depth >= MAX_DISPLAY_DEPTH) return arrayIsArray(current) ? '[Array]' : '[Object]'; seen.add(current);
       try {
-        if (arrayIsArray(current)) { const values = [], limit = mathMin(current.length, MAX_DISPLAY_ENTRIES); for (let index = 0; index < limit; index += 1) values.push(inspect(current[index], depth + 1)); if (current.length > limit) values.push('…'); return '[' + reflectApply(arrayJoin, values, [', ']) + ']'; }
-        const allNames = reflectApply(objectNames, Object, [current]), names = allNames.slice(0, MAX_DISPLAY_ENTRIES), values = [];
-        for (const name of names) { const descriptor = reflectApply(objectDescriptor, Object, [current, name]); const rendered = descriptor && 'value' in descriptor ? inspect(descriptor.value, depth + 1) : descriptor?.get ? '[Getter]' : '[Setter]'; values.push(jsonStringify(name) + ': ' + rendered); }
-        if (allNames.length > names.length) values.push('…'); return '{' + reflectApply(arrayJoin, values, [', ']) + '}';
+        const values = [];
+        if (arrayIsArray(current)) {
+          const length = objectDescriptor(current, 'length').value, limit = mathMin(length, MAX_DISPLAY_ENTRIES);
+          for (let index = 0; index < limit; index += 1) reflectApply(arrayPush, values, [inspectProperty(current, index, depth + 1)]);
+          if (length > limit) reflectApply(arrayPush, values, ['…']);
+          return '[' + reflectApply(arrayJoin, values, [', ']) + ']';
+        }
+        const names = objectNames(current), limit = mathMin(names.length, MAX_DISPLAY_ENTRIES);
+        for (let index = 0; index < limit; index += 1) {
+          const name = names[index];
+          reflectApply(arrayPush, values, [jsonStringify(name) + ': ' + inspectProperty(current, name, depth + 1)]);
+        }
+        if (names.length > limit) reflectApply(arrayPush, values, ['…']);
+        return '{' + reflectApply(arrayJoin, values, [', ']) + '}';
       } catch (error) { return '[Uninspectable: ' + errorText(error) + ']'; } finally { seen.delete(current); }
     };
     try { return cut(inspect(value, 0)); } catch (error) { return '[Uninspectable: ' + errorText(error) + ']'; }
   };
   const isNativePromise = value => {
-    if (!value || (typeof value !== 'object' && typeof value !== 'function')) return false;
-    try { for (let current = value, depth = 0; current && depth < 8; current = reflectApply(objectPrototypeOf, Object, [current]), depth += 1) { const descriptor = reflectApply(objectDescriptor, Object, [current, 'then']); if (descriptor) return descriptor.value === promiseThen; } } catch { return false; }
-    return false;
+    try { return reflectApply(isPrototypeOf, promisePrototype, [value]); } catch { return false; }
   };
   const safeEqual = (actual, expected) => { try { return equal(actual, expected); } catch { return false; } };
   const report = (status, message, extra = {}) => postMessage({nonce, requestId, status, message: text(message), logs, ...extra});
@@ -168,7 +207,7 @@ self.onmessage = ({data}) => {
   try {
     self.console = {log: capture, info: capture, warn: capture, error: capture, debug: capture};
     if (mode === 'run' && typeof entryPoint === 'string' && arrayIsArray(args) && arrayIsArray(tests)) {
-      const known = reflectApply(arrayFind, tests, [test => test && arrayIsArray(test.args) && equal(args, test.args)]), inputText = display(args), expectedText = known ? display(known.expected) : undefined;
+      const known = reflectApply(arrayFind, tests, [test => test && arrayIsArray(test.args) && safeEqual(args, test.args)]), inputText = display(args), expectedText = known ? display(known.expected) : undefined;
       const entry = new Function('"use strict";\\n' + code + '\\nreturn typeof ' + entryPoint + ' === "function" ? ' + entryPoint + ' : undefined;')();
       if (typeof entry !== 'function') throw new errorConstructor('Entry point not found: ' + entryPoint);
       const startedAt = now(), actual = reflectApply(entry, undefined, args);
@@ -181,7 +220,20 @@ self.onmessage = ({data}) => {
     if (mode === 'run') { const returnValue = new Function('"use strict";\\n' + code)(), logsText = logs.length ? reflectApply(arrayJoin, logs, ['\\n']) : '', returnText = returnValue === undefined ? '' : 'Return value: ' + text(returnValue); report('completed', logsText && returnText ? logsText + '\\n' + returnText : logsText || returnText || 'Code executed.'); return; }
     if (typeof entry !== 'function') throw new errorConstructor('Entry point not found: ' + entryPoint);
     let passedCount = 0;
-    for (let index = 0; index < tests.length; index += 1) { const test = tests[index], actual = reflectApply(entry, undefined, test.args); if (actual && typeof actual.then === 'function') throw new errorConstructor('Async solutions are not supported.'); if (!equal(actual, test.expected)) { report('test-failed', 'Test ' + (index + 1) + ' failed.', {passedCount, totalTests: tests.length}); return; } passedCount += 1; }
+    for (let index = 0; index < tests.length; index += 1) {
+      const test = tests[index];
+      // Keep the fixture as a snapshot and compare the JSON argument state at synchronous return.
+      const testArgs = preserveInput === true ? reflectApply(cloneArguments, self, [test.args]) : test.args;
+      const actual = reflectApply(entry, undefined, testArgs);
+      if (isNativePromise(actual)) throw new errorConstructor('Async solutions are not supported.');
+      const inputChanged = preserveInput === true && !safeEqual(testArgs, test.args);
+      if (inputChanged || !safeEqual(actual, test.expected)) {
+        const reason = inputChanged ? ' failed: input was modified.' : ' failed.';
+        report('test-failed', 'Test ' + (index + 1) + reason, {passedCount, totalTests: tests.length});
+        return;
+      }
+      passedCount += 1;
+    }
     report('completed', 'All tests passed: ' + passedCount + '/' + tests.length, {passedCount, totalTests: tests.length});
   } catch (error) { report('runtime-error', 'Runtime error: ' + errorText(error)); }
 };`;

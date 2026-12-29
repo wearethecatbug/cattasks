@@ -52,6 +52,69 @@ jobs:
           # Default Next lint targets omit tests; retain explicit CJS coverage.
           node node_modules/next/dist/bin/next lint --no-cache --file tests/shelf-composition-browser-contract.cjs
 
+      - name: Check learning contracts and CI selection
+        shell: bash
+        run: |
+          set -euo pipefail
+          checker=tests/helpers/ci-selection.cjs
+          tap_log="$RUNNER_TEMP/cattasks-fast.tap"
+          incomplete='CI selector rejects incomplete, missing, renamed, duplicate and unexpected TAP results'
+          nonpassing='CI selector rejects nonpassing results and a failed pipeline with complete passing TAP'
+          cases=(
+            'catalog parser preserves JSON transport values, including zero-argument cases'
+            'catalog parser rejects malformed fields, duplicate IDs, and non-JSON values while retaining a valid control'
+            'built-in catalogue metadata is strict while legacy scalar or omitted hints remain compatible'
+            'built-in loader requests the canonical asset, derives ordinals, and rejects HTTP, JSON, and schema failures'
+            'built-in catalogue validates and projects exactly the three input-preserving tasks'
+            'task workspaces restore drafts by stable identity and invalidate only the edited task result'
+            'stale task-run completions cannot survive switching, ABA edits, repeated runs, or clear selection'
+            'workspace state safely supports inherited-looking and URI-unsafe stable IDs'
+            'same draft is a no-op and runs require the selected task'
+            'selection and clear reset the content pane to its description baseline without touching per-task work'
+            'per-task draft storage validates envelopes without aliasing unsafe task identities'
+            'draft storage reports session-only persistence when browser storage is unavailable'
+            'simultaneous edits from a legacy draft retain both versions and isolate another task'
+            'late legacy saves remain discoverable alongside the latest current edit'
+            'a failed write can be retried without replacing intervening foreign work'
+            'retry preserves a newer foreign draft even when it returns to the original text'
+            'custom records use the canonical definition validator and retain legacy omitted topics'
+            'custom records reject every missing, blank, or wrong-typed required canonical field'
+            'export is custom-only and import accepts legacy and approved topics without changing escapes'
+            'custom v1 keeps its legacy shape and cannot author built-in input preservation'
+            'preflight rejects complete invalid documents without yielding an appendable prefix'
+            'CI selector accepts complete TAP for exact top-level and nested paths'
+            'CI selector pattern runs exact literal names and includes selected descendants'
+            "$incomplete"
+            "$incomplete > empty TAP"
+            "$incomplete > no matching Node tests"
+            "$incomplete > empty approved selection"
+            "$incomplete > missing summary"
+            "$incomplete > missing top-level plan"
+            "$incomplete > wrong pass count"
+            "$incomplete > missing approved path"
+            "$incomplete > renamed nested result"
+            "$incomplete > unexpected nested result"
+            "$incomplete > duplicate TAP result"
+            "$incomplete > duplicate approved path"
+            "$nonpassing"
+            "$nonpassing > skipped"
+            "$nonpassing > todo"
+            "$nonpassing > fail"
+            "$nonpassing > cancelled"
+            "$nonpassing > nonzero pipeline status"
+          )
+          expected=41 # 21 learning contracts and 20 checker controls including their parents.
+          if [[ "${#cases[@]}" -ne "$expected" ]]; then
+            echo "Expected $expected fast test paths, got ${#cases[@]}."
+            exit 1
+          fi
+          pattern=$(node "$checker" pattern "${cases[@]}")
+          status=0
+          time node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern="$pattern" \
+            tests/catalog-contract.cjs tests/task-workspace-contract.cjs tests/custom-tasks-contract.cjs tests/ci-selection-contract.cjs \
+            | tee "$tap_log" || status=$?
+          node "$checker" check "$tap_log" "$status" "${cases[@]}"
+
   cattasks-browser-regressions:
     name: CatTasks browser regressions
     runs-on: ubuntu-24.04
@@ -106,7 +169,6 @@ jobs:
         run: |
           set -euo pipefail
           server_log="$RUNNER_TEMP/cattasks-next.log"
-          tap_log="$RUNNER_TEMP/cattasks-browser-regressions.tap"
           server_pid=""
 
           cleanup() {
@@ -158,17 +220,76 @@ jobs:
             exit 1
           fi
 
-          node --test --test-concurrency=1 --test-reporter=tap \
-            --test-name-pattern='^CatTasks initial dashboard|^Nurgle is the fourth native choice|^Tzeentch is the sixth native theme|^CatTasks restores the latest per-task draft and exposes one truthful autosave status$|^CatTasks ignores a malformed initial draft without replacing it before the user edits$|^CatTasks retains a live draft while reads fail and resumes autosave after storage returns$|^Two Sum preserves the 1012px industrial workbench geometry and idle Output tabs$|^Tzeentch Industrial wraps a long rejected import inside the live catalogue workspace$' \
-            --test-name-pattern='^Tzeentch Industrial catalogue management remains fully reachable at 320px$' \
-            --test-name-pattern='^TaskOutput presents only the selected latest runner record through accessible Tests and Console views$' \
-            --test-name-pattern='^themed creature action sheets are real, byte-identified, route-safe and Motion-controlled$' \
-            --test-name-pattern='^Nurgle Motion (?:loads the approved Mokhovik and Puzan v2 sheets across real Task and All tasks|keeps one nonblocking ambient surface when an approved turn sheet is unavailable)$' \
-            --test-name-pattern='^CatTasks Chaos Tyranid frames preserve local PetStrip behavior across themes and routes$' \
-            tests/all-tasks-browser-contract.cjs tests/runtime-regression.cjs tests/theme-browser-contract.cjs tests/task-workspace-browser-contract.cjs tests/task-output-browser-contract.cjs tests/custom-tasks-browser-contract.cjs tests/themed-creatures-browser-contract.cjs tests/ambient-pixi-browser-contract.cjs tests/pet-strip-browser-contract.cjs | tee "$tap_log"
+          checker=tests/helpers/ci-selection.cjs
+          learning=(
+            'CatTasks initial dashboard controls, description, and editor are reachable at 320px'
+            'CatTasks initial dashboard controls, description, and editor are reachable at 390px'
+            'CatTasks initial dashboard controls, description, and editor are reachable at 1268px'
+            'CatTasks initial dashboard controls, description, and editor are reachable at 1440px'
+            'CatTasks restores the latest per-task draft and exposes one truthful autosave status'
+            'CatTasks ignores a malformed initial draft without replacing it before the user edits'
+            'CatTasks retains a live draft while reads fail and resumes autosave after storage returns'
+            'TaskOutput presents only the selected latest runner record through accessible Tests and Console views'
+            'CatTasks isolates Product Except Self grading across published zero cases'
+            'CatTasks Test rejects Map on the published Count Character Frequencies empty fixture'
+            'CatTasks Test rejects input mutation on the published Merge Intervals fixture'
+            'CatTasks worker compares only structural JSON results'
+            'CatTasks worker agrees on signed zero in Test and Run'
+            'CatTasks worker bounds output and recovers from timeout and cancellation'
+            'CatTasks Test rejects input mutation on the published Reverse Linked List fixture'
+            'CatTasks Test rejects input mutation on the published Number of Islands fixture'
+            'CatTasks worker preserves each opted-in Test fixture and leaves Run unchanged'
+            'CatTasks Test still accepts mutation on an unmarked published task'
+            "CatTasks preserves both tabs' latest drafts from legacy code and keeps manual Save independent"
+            'CatTasks uses exact fallback code for Run and Test and retains late edits through loader retry'
+            'CatTasks keeps one saved solution per task, restores only after confirmation, and exposes the approved header controls'
+            'rejected JSON imports preserve the visible error, active catalogue search and list; valid JSON round-trips custom tasks'
+          )
+          tzeentch='Tzeentch is the sixth native theme with real v146 Task and catalogue surfaces'
+          rendering=(
+            'Nurgle is the fourth native choice with real Task/catalogue state, one rail, and responsive scene boundaries'
+            "$tzeentch"
+            "$tzeentch > Industrial keeps live Task controls and the mapped Tzeentch header"
+            "$tzeentch > Gothic keeps live Task controls and the mapped Tzeentch header"
+            "$tzeentch > Armor keeps live Task controls and the mapped Tzeentch header"
+            'Two Sum preserves the 1012px industrial workbench geometry and idle Output tabs'
+            'Tzeentch Industrial wraps a long rejected import inside the live catalogue workspace'
+            'Tzeentch Industrial catalogue management remains fully reachable at 320px'
+            'themed creature action sheets are real, byte-identified, route-safe and Motion-controlled'
+            'Nurgle Motion loads the approved Mokhovik and Puzan v2 sheets across real Task and All tasks'
+            'Nurgle Motion keeps one nonblocking ambient surface when an approved turn sheet is unavailable'
+            'CatTasks Chaos Tyranid frames preserve local PetStrip behavior across themes and routes'
+          )
 
-          grep -Ex 'ok [0-9]+ - Tzeentch Industrial catalogue management remains fully reachable at 320px' "$tap_log"
+          run_browser_group() {
+            local group=$1 expected=$2
+            local -n cases=$3
+            shift 3
+            local tap_log="$RUNNER_TEMP/cattasks-$group.tap" pattern status=0
+            echo "::group::CatTasks $group ($expected tests)"
+            if [[ "${#cases[@]}" -ne "$expected" ]]; then
+              echo "Expected $expected $group test paths, got ${#cases[@]}."
+              status=1
+            elif pattern=$(node "$checker" pattern "${cases[@]}"); then
+              time node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern="$pattern" "$@" \
+                | tee "$tap_log" || status=$?
+              node "$checker" check "$tap_log" "$status" "${cases[@]}" || status=$?
+            else
+              status=1
+            fi
+            echo "::endgroup::"
+            return "$status"
+          }
 
-          for expected in '# tests 20' '# pass 20' '# fail 0' '# cancelled 0' '# skipped 0' '# todo 0'; do
-            grep -Fx "$expected" "$tap_log"
-          done
+          learning_status=0
+          rendering_status=0
+          run_browser_group learning 22 learning \
+            tests/runtime-regression.cjs tests/task-workspace-browser-contract.cjs tests/task-output-browser-contract.cjs \
+            tests/runner-browser-contract.cjs tests/editor-controls-browser-contract.cjs tests/saved-solution-browser-contract.cjs \
+            tests/custom-tasks-browser-contract.cjs || learning_status=$?
+          run_browser_group rendering 12 rendering \
+            tests/all-tasks-browser-contract.cjs tests/theme-browser-contract.cjs tests/task-output-browser-contract.cjs \
+            tests/custom-tasks-browser-contract.cjs tests/themed-creatures-browser-contract.cjs \
+            tests/ambient-pixi-browser-contract.cjs tests/pet-strip-browser-contract.cjs || rendering_status=$?
+          echo "Browser group exit statuses: learning=$learning_status rendering=$rendering_status"
+          [[ "$learning_status" -eq 0 && "$rendering_status" -eq 0 ]]

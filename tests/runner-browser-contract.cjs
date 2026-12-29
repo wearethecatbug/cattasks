@@ -50,6 +50,448 @@ async function readResult(page, expectedTerminal) {
   return (await result.textContent()).trim();
 }
 
+async function withPublicTask(title, action) {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  try {
+    const context = await browser.newContext({viewport: {width: 1280, height: 900}});
+    try {
+      const page = await context.newPage();
+      const pageErrors = [];
+      page.on("pageerror", error => pageErrors.push(error.message));
+      const catalogResponse = page.waitForResponse(response =>
+        response.url() === new URL("/task-catalog.v1.json", baseUrl).href && response.request().method() === "GET");
+      const [response, catalog] = await Promise.all([page.goto(baseUrl, {waitUntil: "domcontentloaded"}), catalogResponse]);
+      assert.equal(response.status(), 200);
+      assert.equal(catalog.status(), 200, "the real public catalogue is loaded");
+      await page.getByRole("button", {name: "All tasks", exact: true}).click();
+      await page.getByRole("searchbox", {name: "Search tasks", exact: true}).fill(title);
+      await page.getByRole("button", {name: `Open ${title}`, exact: true}).click();
+      await action(page);
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+async function setPublicEditor(page, id, code) {
+  await page.getByLabel("User JavaScript code").waitFor({state: "visible", timeout: 10_000});
+  const modelPath = `/solution-${id}.js`;
+  await page.waitForFunction(path => window.monaco?.editor.getModels().some(model => model.uri.path === path), modelPath);
+  const actual = await page.evaluate(({modelPath, code}) => {
+    const model = window.monaco.editor.getModels().find(model => model.uri.path === modelPath);
+    model.setValue(code);
+    return model.getValue();
+  }, {modelPath, code});
+  assert.equal(actual, code, `the ${id} editor receives the exact submitted program`);
+}
+
+async function gradePublicTask(page, id, code) {
+  await setPublicEditor(page, id, code);
+  const panel = page.getByRole("tabpanel", {name: "Tests", exact: true});
+  await panel.getByText("Run code or tests to see output.", {exact: true}).waitFor({state: "visible", timeout: 5_000});
+  await page.getByRole("button", {name: "Test solution", exact: true}).click();
+  const message = await readResult(page, /^(?:All tests passed:|Test \d+ failed|Runtime error:|Execution timed out\.|Run cancelled\.)/);
+  return {
+    status: await panel.getByText(/^(?:Tests completed|Stopped at the first failing test|Runtime error|Timed out|Run cancelled)$/).innerText(),
+    message,
+    counts: await panel.getByText(/^Passed: \d+\/\d+$/).allTextContents(),
+  };
+}
+
+const passingTwoFixtures = {status: "Tests completed", message: "All tests passed: 2/2", counts: ["Passed: 2/2"]};
+
+test("CatTasks Test rejects Map on the published Count Character Frequencies empty fixture", {timeout: 45_000}, async () => {
+  const counter = `function charFrequency(text) {
+    const counts = {};
+    for (const char of text) counts[char] = (counts[char] ?? 0) + 1;
+    return counts;
+  }`;
+  const counterfeit = counter.replace("return counts;", "return text.length === 0 ? new Map([['unused', 1]]) : counts;");
+  await withPublicTask("Count Character Frequencies", async page => {
+    assert.deepEqual(await gradePublicTask(page, "ct-js-05", counter), passingTwoFixtures);
+    assert.deepEqual(await gradePublicTask(page, "ct-js-05", counterfeit), {
+      status: "Stopped at the first failing test", message: "Test 2 failed.", counts: ["Passed: 1/2"],
+    }, "the nonempty input passes while a Map cannot replace the expected empty JSON object");
+  });
+});
+
+const mergeIntervals = `function mergeIntervals(intervals) {
+  const sorted = intervals.slice().sort((left, right) => left[0] - right[0]);
+  const merged = [];
+  for (const [start, end] of sorted) {
+    const previous = merged[merged.length - 1];
+    if (previous && start <= previous[1]) previous[1] = Math.max(previous[1], end);
+    else merged.push([start, end]);
+  }
+  return merged;
+}`;
+
+test("CatTasks Test rejects input mutation on the published Merge Intervals fixture", {timeout: 45_000}, async () => {
+  const title = "Merging intervals while preserving the original array";
+  const mutating = mergeIntervals.replace("return merged;", "if (intervals.length > 0) intervals[0][1] = merged[0][1]; return merged;");
+  await withPublicTask(title, async page => {
+    assert.deepEqual(await gradePublicTask(page, "ct-js-29", mergeIntervals), passingTwoFixtures);
+    assert.deepEqual(await gradePublicTask(page, "ct-js-29", mutating), {
+      status: "Stopped at the first failing test", message: "Test 1 failed: input was modified.", counts: ["Passed: 0/2"],
+    }, "the correct merged value cannot hide a changed right boundary in the first input interval");
+    await page.getByRole("button", {name: "All tasks", exact: true}).click();
+    const current = page.locator('li[aria-current="true"]');
+    await current.getByRole("heading", {name: title, exact: true}).waitFor({state: "visible"});
+    await current.getByText("In progress", {exact: true}).waitFor({state: "visible"});
+    assert.equal(await current.getByText("Completed", {exact: true}).count(), 0);
+    await page.getByRole("button", {name: "Back to task", exact: true}).click();
+    assert.deepEqual(await gradePublicTask(page, "ct-js-29", mergeIntervals), passingTwoFixtures);
+  });
+});
+
+async function withWorker(action) {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  try {
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      const pageErrors = [];
+      page.on("pageerror", error => pageErrors.push(error.message));
+      const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
+      assert.equal(response.status(), 200);
+      await page.evaluate(({runnerSource, catalogSource}) => {
+        const catalogModule = {exports: {}};
+        new Function("exports", "module", "require", catalogSource)(catalogModule.exports, catalogModule, request => {
+          throw new Error(`unexpected catalog dependency: ${request}`);
+        });
+        const runnerModule = {exports: {}};
+        new Function("exports", "module", "require", runnerSource)(runnerModule.exports, runnerModule, request => {
+          if (request === "../catalog/taskCatalog") return catalogModule.exports;
+          throw new Error(`unexpected runner dependency: ${request}`);
+        });
+        window.runContractTask = runnerModule.exports.runIsolatedTask;
+      }, {runnerSource: runnerCommonJs, catalogSource: catalogCommonJs});
+      await action(page);
+      assert.equal(await page.locator("iframe[sandbox]").count(), 0, "the runner removes all of its sandbox frames");
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+function checkWorkerTest(result, requestId, message, passedCount, totalTests) {
+  const status = passedCount === totalTests ? "completed" : "test-failed";
+  assert.deepEqual(result, {requestId, status, message, logs: [], passedCount, totalTests}, requestId);
+}
+
+const getterArray = `return [Object.defineProperty([], 0, {enumerable: true, get() { console.log('array getter called'); return null; }})];`;
+const getterObject = `return {get value() { console.log('object getter called'); return null; }};`;
+const getterThen = `return {get then() { console.log('then getter called'); return null; }};`;
+
+test("CatTasks worker compares only structural JSON results", {timeout: 45_000}, async () => {
+  const accepted = [
+    ["nested reordered keys", "return {then: null, b: [false, {v: 0}], a: null};", {a: null, b: [false, {v: 0}], then: null}],
+    ["null-prototype record", "return Object.assign(Object.create(null), {flag: true});", {flag: true}],
+    ["dense null position", "return [null];", [null]],
+    ["literal null", "return null;", null],
+  ];
+  const rejected = [
+    ["additional record field", "return {a: 1, b: 2};", {a: 1}],
+    ["missing record field", "return {a: 1};", {a: 1, b: null}],
+    ["no primitive coercion", "return 1;", "1"],
+    ["array order", "return [2, 1];", [1, 2]],
+    ["array hole", "return new Array(1);", [null]],
+    ["array extra own field", "return Object.assign([null], {extra: 1});", [null]],
+    ["array hidden own field", "return Object.defineProperty([null], 'extra', {value: 1});", [null]],
+    ["undefined", "return undefined;", null],
+    ["NaN", "return NaN;", null],
+    ["infinity", "return Infinity;", null],
+    ["negative infinity", "return -Infinity;", null],
+    ["Set", "return new Set([1]);", {}],
+    ["Date", "return new Date(0);", {}],
+    ["nested Map", "return {values: [new Map([['value', 1]])]};", {values: [{}]}],
+    ["nested undefined", "return {values: [{value: undefined}]};", {values: [{}]}],
+    ["nested array getter", getterArray, [[null]]],
+    ["object getter", getterObject, {value: null}],
+    ["then getter", getterThen, {then: null}],
+  ];
+
+  await withWorker(async page => {
+    const results = await page.evaluate(async fixtures => {
+      const results = [];
+      for (const [requestId, body, expected] of fixtures) {
+        results.push(await window.runContractTask({requestId, mode: "test", entryPoint: "value",
+          code: `function value() { ${body} }`, tests: [{args: [], expected}]}));
+      }
+      return results;
+    }, [...accepted, ...rejected]);
+    assert.equal(results.length, accepted.length + rejected.length);
+    accepted.forEach(([label], index) => checkWorkerTest(results[index], label, "All tests passed: 1/1", 1, 1));
+    rejected.forEach(([label], index) => checkWorkerTest(results[accepted.length + index], label, "Test 1 failed.", 0, 1));
+
+    const previews = await page.evaluate(async bodies => {
+      const reports = [];
+      for (const [index, body] of bodies.entries()) {
+        reports.push(await window.runContractTask({requestId: `getter-preview-${index}`, mode: "run", entryPoint: "value",
+          code: `function value() { ${body} }`, args: [], tests: [{args: [], expected: null}]}));
+      }
+      return reports;
+    }, [getterArray, getterObject, getterThen]);
+    assert.equal(previews.length, 3);
+    for (const [index, result] of previews.entries()) {
+      assert.equal(result.requestId, `getter-preview-${index}`);
+      assert.equal(result.status, "completed");
+      assert.equal(result.run?.matchesExpected, false, "known fixture comparison still reports a result");
+      assert.ok(result.run?.actualText, "the returned value is actually rendered");
+      assert.deepEqual(result.logs, [], "neither known fixture comparison nor display executes accessors");
+    }
+  });
+});
+
+test("CatTasks worker agrees on signed zero in Test and Run", {timeout: 30_000}, async () => {
+  await withWorker(async page => {
+    const reports = await page.evaluate(async () => {
+      const code = "function value(number) { return number * -1; }";
+      const run = (requestId, options) => window.runContractTask({requestId, mode: "run", entryPoint: "value", code, ...options});
+      return {
+        tested: await run("signed-zero-test", {mode: "test", tests: [{args: [0], expected: 0}, {args: [-0], expected: -0}]}),
+        known: await run("signed-zero-known", {args: [-0], tests: [{args: [0], expected: -0}]}),
+        reverse: await run("signed-zero-known-reverse", {args: [0], tests: [{args: [-0], expected: 0}]}),
+        wrong: await run("signed-zero-known-mismatch", {args: [-0], tests: [{args: [0], expected: 1}]}),
+        unknown: await run("signed-zero-unknown", {args: [2], tests: [{args: [0], expected: 0}]}),
+        asyncValue: await run("promise-run", {args: [0], tests: [{args: [0], expected: 0}], code: "function value() { return Promise.resolve(0); }"}),
+        asyncTest: await run("promise-test", {mode: "test", tests: [{args: [0], expected: 0}], code: "async function value() { return 0; }"}),
+      };
+    });
+    checkWorkerTest(reports.tested, "signed-zero-test", "All tests passed: 2/2", 2, 2);
+    const details = result => [result.status, result.run?.inputText, result.run?.actualText, result.run?.expectedText, result.run?.matchesExpected];
+    assert.deepEqual(details(reports.known), ["completed", "[0]", "0", "0", true]);
+    assert.deepEqual(details(reports.reverse), ["completed", "[0]", "0", "0", true]);
+    assert.deepEqual(details(reports.wrong), ["completed", "[0]", "0", "1", false]);
+    assert.deepEqual(details(reports.unknown), ["completed", "[2]", "-2", undefined, undefined]);
+    for (const result of [reports.asyncValue, reports.asyncTest]) {
+      assert.equal(result.status, "runtime-error");
+      assert.equal(result.message, "Runtime error: Async solutions are not supported.");
+    }
+  });
+});
+
+const finiteDelay = "const until = performance.now() + 4_000; while (performance.now() < until) {}";
+
+test("CatTasks worker bounds output and recovers from timeout and cancellation", {timeout: 45_000}, async () => {
+  await withWorker(async page => {
+    const reports = await page.evaluate(async delay => {
+      const run = (requestId, request, signal) => window.runContractTask({requestId, ...request}, signal);
+      const chatter = "for (let i = 0; i < 45; i++) console.log(i + ':' + 'x'.repeat(700));";
+      const logged = await run("bounded-report", {mode: "run", code: chatter});
+      const displayed = await run("bounded-display", {mode: "run", entryPoint: "value", args: [], tests: [],
+        code: "function value() { return 'data:' + 'x'.repeat(3_000); }"});
+      const slow = {mode: "test", entryPoint: "value", code: `function value() { ${delay} return 1; }`, tests: [{args: [], expected: 1}]};
+      const timeout = await run("timed-out-test", slow);
+      const afterTimeout = document.querySelectorAll("iframe[sandbox]").length;
+
+      const controller = new AbortController();
+      const cancelledRun = run("cancelled-test", slow, controller.signal);
+      const frame = document.querySelector("iframe[sandbox]");
+      controller.abort();
+      const cancelled = await cancelledRun;
+      const afterAbort = document.querySelectorAll("iframe[sandbox]").length;
+      const fresh = await run("fresh-after-cancel", {...slow, code: "function value() { return 1; }"});
+      return {logged, displayed, timeout, afterTimeout, cancelStarted: Boolean(frame), cancelled, afterAbort, fresh};
+    }, finiteDelay);
+    assert.equal(reports.logged.status, "completed");
+    assert.equal(reports.logged.message.length, 500, "oversized terminal report clips at the report cap");
+    assert.match(reports.logged.message, /^0:x/);
+    assert.equal(reports.logged.logs.length, 40);
+    for (const [index, line] of reports.logged.logs.entries()) {
+      assert.equal(line.length, 500, `log ${index} clips at the per-line cap`);
+      assert.ok(line.startsWith(`${index}:x`), `captured log ${index} keeps its sequence`);
+    }
+    assert.equal(reports.displayed.status, "completed");
+    assert.equal(reports.displayed.run?.actualText.length, 2_000, "return preview clips at the display cap");
+    assert.match(reports.displayed.run.actualText, /^"data:x/);
+    assert.deepEqual(reports.timeout, {requestId: "timed-out-test", status: "timeout", message: "Execution timed out.", logs: []});
+    assert.equal(reports.afterTimeout, 0);
+    assert.equal(reports.cancelStarted, true, "the abort interrupts an active sandbox");
+    assert.deepEqual(reports.cancelled, {requestId: "cancelled-test", status: "cancelled", message: "Run cancelled.", logs: []});
+    assert.equal(reports.afterAbort, 0);
+    checkWorkerTest(reports.fresh, "fresh-after-cancel", "All tests passed: 1/1", 1, 1);
+  });
+
+  await withPublicTask("Count Character Frequencies", async page => {
+    await setPublicEditor(page, "ct-js-05", `function charFrequency() { ${finiteDelay} return null; }`);
+    await page.getByRole("button", {name: "Test solution", exact: true}).click();
+    const panel = page.getByRole("tabpanel", {name: "Tests", exact: true});
+    await panel.getByText("Running code…", {exact: true}).waitFor({state: "visible"});
+    const frame = page.locator("iframe[sandbox]");
+    await frame.waitFor({state: "attached"});
+    assert.deepEqual(await frame.evaluate(node => [...node.sandbox]), ["allow-scripts"]);
+    await page.waitForFunction(() => document.querySelector("iframe[sandbox]")?.contentDocument === null);
+    assert.deepEqual(await gradePublicTask(page, "ct-js-05", `function charFrequency(text) {
+      const counts = {};
+      for (const char of text) counts[char] = (counts[char] ?? 0) + 1;
+      return counts;
+    }`), passingTwoFixtures);
+    await frame.waitFor({state: "detached"});
+    await page.waitForTimeout(1_800);
+    assert.equal(await panel.locator("pre").innerText(), "All tests passed: 2/2", "the superseded Test cannot replace the fresh terminal result after its timeout window");
+    assert.equal(await panel.getByText("Passed: 2/2", {exact: true}).count(), 1);
+  });
+});
+
+const reverseList = `function reverseList(nodes, head) {
+  const copy = nodes.map(node => ({...node}));
+  let previous = null;
+  for (let current = head; current !== null;) {
+    const next = copy[current].next;
+    copy[current].next = previous;
+    previous = current;
+    current = next;
+  }
+  return {nodes: copy, head: previous};
+}`;
+
+const inputChangedFirst = {status: "Stopped at the first failing test", message: "Test 1 failed: input was modified.", counts: ["Passed: 0/2"]};
+
+test("CatTasks Test rejects input mutation on the published Reverse Linked List fixture", {timeout: 45_000}, async () => {
+  const mutating = reverseList.replace("return {nodes:", "if (head !== null) nodes[head].next = null; return {nodes:");
+  const wrong = "function reverseList() { return null; }";
+  const both = "function reverseList(nodes, head) { if (head !== null) nodes[head].next = null; return null; }";
+  await withPublicTask("Reverse Linked List", async page => {
+    assert.deepEqual(await gradePublicTask(page, "ct-js-36", reverseList), passingTwoFixtures);
+    assert.deepEqual(await gradePublicTask(page, "ct-js-36", mutating), inputChangedFirst);
+    const originalInput = [[{value: 1, next: 1}, {value: 2, next: null}], 0];
+    assert.deepEqual(JSON.parse(await page.getByLabel("Arguments JSON array", {exact: true}).inputValue()), originalInput);
+    await page.getByLabel("User JavaScript code").focus();
+    await page.keyboard.press(process.platform === "darwin" ? "Meta+Enter" : "Control+Enter");
+    const panel = page.getByRole("tabpanel", {name: "Tests", exact: true});
+    await panel.getByText("Run completed", {exact: true}).waitFor({state: "visible"});
+    await panel.getByText("Matches expected result", {exact: true}).waitFor({state: "visible"});
+    const input = panel.locator("dl > div").filter({has: page.getByText("Input", {exact: true})}).locator("dd");
+    assert.deepEqual(JSON.parse(await input.innerText()), originalInput, "Run operates on the original published input after the failed Test");
+    assert.deepEqual(await gradePublicTask(page, "ct-js-36", wrong), {
+      status: "Stopped at the first failing test", message: "Test 1 failed.", counts: ["Passed: 0/2"],
+    }, "a wrong result alone has no input-mutation reason");
+    assert.deepEqual(await gradePublicTask(page, "ct-js-36", both), inputChangedFirst,
+      "input mutation is visible before a simultaneous result mismatch");
+  });
+});
+
+const countIslands = `function countIslands(grid) {
+  const remaining = grid.map(row => row.split(''));
+  let count = 0;
+  for (let row = 0; row < remaining.length; row++) {
+    for (let column = 0; column < remaining[row].length; column++) {
+      if (remaining[row][column] !== '1') continue;
+      count++;
+      const stack = [[row, column]];
+      while (stack.length > 0) {
+        const [y, x] = stack.pop();
+        if (remaining[y]?.[x] !== '1') continue;
+        remaining[y][x] = '0';
+        stack.push([y - 1, x], [y + 1, x], [y, x - 1], [y, x + 1]);
+      }
+    }
+  }
+  return count;
+}`;
+
+test("CatTasks Test rejects input mutation on the published Number of Islands fixture", {timeout: 45_000}, async () => {
+  const mutating = countIslands.replace("return count;", "if (count === 0 && grid.length > 0) grid[0] = '1'; return count;");
+  await withPublicTask("Number of Islands", async page => {
+    assert.deepEqual(await gradePublicTask(page, "ct-js-49", countIslands), passingTwoFixtures);
+    assert.deepEqual(await gradePublicTask(page, "ct-js-49", mutating), {
+      status: "Stopped at the first failing test", message: "Test 2 failed: input was modified.", counts: ["Passed: 1/2"],
+    }, "the nonempty islands fixture passes and the unchanged numeric answer cannot hide overwriting the all-water row");
+  });
+});
+
+test("CatTasks worker preserves each opted-in Test fixture and leaves Run unchanged", {timeout: 45_000}, async () => {
+  await withWorker(async page => {
+    const results = await page.evaluate(async ({mergeIntervals, countIslands, delay}) => {
+      const test = (requestId, code, tests, options = {preserveInput: true}) => window.runContractTask({
+        requestId, mode: "test", entryPoint: "value", code, tests, ...options,
+      });
+      const sameFixtures = [
+        {args: ["keep", {bounds: [[1, 3]], marker: true}], expected: 7},
+        {args: ["change", {bounds: [[1, 3]], marker: true}], expected: 7},
+        {args: ["unreached", {bounds: [[1, 3]], marker: true}], expected: 7},
+      ];
+      const secondArg = `function value(label, options) {
+        if (label === 'unreached') console.log('later fixture executed');
+        if (label === 'change') options.bounds[0][1] = 9;
+        return options.bounds[0][0] + 6;
+      }`;
+      const runFixture = [sameFixtures[1]];
+      const intervalFixture = [{args: [[[8, 10], [2, 6], [1, 3]]], expected: [[1, 6], [8, 10]]}];
+      const intervalCode = mergeIntervals.replace("function mergeIntervals", "function value");
+      const emptyGrid = [{args: [[]], expected: 0}];
+      const altered = await test("changed-second-argument", secondArg, sameFixtures);
+      const repeat = await test("repeat-before-original-run", secondArg, sameFixtures);
+      const originalRun = await window.runContractTask({requestId: "original-positional-run", mode: "run",
+        entryPoint: "value", code: secondArg, args: runFixture[0].args, tests: runFixture});
+      return {
+        altered, repeat, originalRun,
+        isolated: await test("unchanged-repeated-fixtures", "function value(label, options) { return options.bounds[0][1] + 4; }", sameFixtures),
+        restored: await test("restored-json-record", `function value(label, options) {
+          const bounds = options.bounds.map(pair => [...pair]);
+          options.bounds[0][1] = 9;
+          delete options.bounds;
+          options.bounds = bounds;
+          return 7;
+        }`, sameFixtures),
+        order: await test("sort-in-place", intervalCode.replace("intervals.slice().sort", "intervals.sort"), intervalFixture),
+        copiedSort: await test("sort-copy", intervalCode, intervalFixture),
+        removed: await test("delete-input-property", "function value(label, options) { delete options.marker; return 7; }", runFixture),
+        added: await test("add-input-property", "function value(label, options) { options.extra = null; return 7; }", runFixture),
+        noArgs: await test("zero-arguments", "function value(...args) { return args.length; }", [{args: [], expected: 0}]),
+        empty: await test("empty-grid", countIslands.replace("function countIslands", "function value"), emptyGrid),
+        unmarked: await test("unmarked-mutation", secondArg, runFixture, {}),
+        crashed: await test("mutation-before-error", "function value(label, options) { options.marker = false; throw new Error('fixture failure'); }", runFixture),
+        timedOut: await test("mutation-before-timeout", `function value(label, options) { options.marker = false; ${delay} return 7; }`, runFixture),
+        cancelled: await (async () => {
+          const controller = new AbortController();
+          const pending = window.runContractTask({requestId: "preserving-test-aborted", mode: "test", entryPoint: "value",
+            code: `function value(label, options) { options.marker = false; ${delay} return 7; }`, tests: runFixture, preserveInput: true}, controller.signal);
+          const active = Boolean(document.querySelector("iframe[sandbox]"));
+          controller.abort();
+          return {active, result: await pending};
+        })(),
+        afterInterruption: await test("fresh-preserving-test", "function value(label, options) { return options.bounds[0][1] + 4; }", runFixture),
+      };
+    }, {mergeIntervals, countIslands, delay: finiteDelay});
+    checkWorkerTest(results.altered, "changed-second-argument", "Test 2 failed: input was modified.", 1, 3);
+    checkWorkerTest(results.repeat, "repeat-before-original-run", "Test 2 failed: input was modified.", 1, 3);
+    assert.equal(results.originalRun.status, "completed");
+    assert.deepEqual(JSON.parse(results.originalRun.run?.inputText), ["change", {bounds: [[1, 3]], marker: true}]);
+    assert.deepEqual([results.originalRun.run?.actualText, results.originalRun.run?.expectedText, results.originalRun.run?.matchesExpected], ["7", "7", true]);
+    checkWorkerTest(results.isolated, "unchanged-repeated-fixtures", "All tests passed: 3/3", 3, 3);
+    checkWorkerTest(results.restored, "restored-json-record", "All tests passed: 3/3", 3, 3);
+    checkWorkerTest(results.order, "sort-in-place", "Test 1 failed: input was modified.", 0, 1);
+    checkWorkerTest(results.removed, "delete-input-property", "Test 1 failed: input was modified.", 0, 1);
+    checkWorkerTest(results.added, "add-input-property", "Test 1 failed: input was modified.", 0, 1);
+    for (const [result, name] of [[results.copiedSort, "sort-copy"], [results.noArgs, "zero-arguments"], [results.empty, "empty-grid"],
+      [results.unmarked, "unmarked-mutation"], [results.afterInterruption, "fresh-preserving-test"]]) {
+      checkWorkerTest(result, name, "All tests passed: 1/1", 1, 1);
+    }
+    assert.deepEqual(results.crashed, {requestId: "mutation-before-error", status: "runtime-error", message: "Runtime error: fixture failure", logs: []});
+    assert.deepEqual(results.timedOut, {requestId: "mutation-before-timeout", status: "timeout", message: "Execution timed out.", logs: []});
+    assert.equal(results.cancelled.active, true);
+    assert.deepEqual(results.cancelled.result, {requestId: "preserving-test-aborted", status: "cancelled", message: "Run cancelled.", logs: []});
+  });
+});
+
+test("CatTasks Test still accepts mutation on an unmarked published task", {timeout: 45_000}, async () => {
+  await withPublicTask("Remove Duplicates from an Array", async page => {
+    assert.deepEqual(await gradePublicTask(page, "ct-js-04", `function removeDuplicates(values) {
+      const unique = [...new Set(values)];
+      values.splice(0, values.length);
+      return unique;
+    }`), passingTwoFixtures);
+  });
+});
+
 test("CatTasks executes Test and Run through a browser-isolated runner with terminal outcomes and recovery", {timeout: 45_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext();

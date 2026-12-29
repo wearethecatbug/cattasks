@@ -68,6 +68,21 @@ test("export is custom-only and import accepts legacy and approved topics withou
   assert.deepEqual(transfer.preflightCustomTaskImport(exported, builtInIds, new Set()), {ok: true, tasks: [legacy, tagged]});
 });
 
+test("custom v1 keeps its legacy shape and cannot author built-in input preservation", () => {
+  const legacy = task("legacy-collection", {
+    starterCode: "function echo(values) { return values.pop(); }",
+    solution: "function echo(values) { return values.pop(); }",
+    tests: [{args: [["first", "last"]], expected: "last"}],
+  });
+  assert.deepEqual(transfer.parseCustomTask(legacy), legacy);
+  assert.deepEqual(JSON.parse(transfer.exportCustomTasks([legacy])), {version: 1, tasks: [legacy]});
+  assert.deepEqual(transfer.preflightCustomTaskImport(document([legacy]), builtInIds, new Set()), {ok: true, tasks: [legacy]});
+
+  const extraField = {...legacy, preserveInput: true};
+  assert.deepEqual(transfer.parseCustomTask(extraField), legacy, "an unknown custom field does not turn into built-in metadata");
+  assert.deepEqual(transfer.preflightCustomTaskImport(document([extraField]), builtInIds, new Set()), {ok: true, tasks: [legacy]});
+});
+
 test("preflight rejects complete invalid documents without yielding an appendable prefix", () => {
   const savedIds = new Set(["saved"]);
   const cases = [
