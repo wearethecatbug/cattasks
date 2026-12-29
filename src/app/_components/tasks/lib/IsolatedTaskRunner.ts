@@ -128,6 +128,8 @@ self.onmessage = ({data}) => {
   const {nonce, requestId, mode, code, entryPoint, args, tests, preserveInput} = data || {}, logs = [];
   const postMessage = self.postMessage.bind(self), arrayIsArray = Array.isArray, numberIsFinite = Number.isFinite, numberIsNaN = Number.isNaN, ownKeys = Reflect.ownKeys, objectNames = Object.getOwnPropertyNames, objectDescriptor = Object.getOwnPropertyDescriptor, objectPrototypeOf = Object.getPrototypeOf, objectPrototype = Object.prototype, isPrototypeOf = Object.prototype.isPrototypeOf, reflectApply = Reflect.apply, arrayPush = Array.prototype.push, arrayMap = Array.prototype.map, arrayJoin = Array.prototype.join, arrayFind = Array.prototype.find, string = String, stringSlice = String.prototype.slice, jsonStringify = JSON.stringify, mathMin = Math.min, mathMax = Math.max, mathRound = Math.round, promisePrototype = Promise.prototype, errorConstructor = Error, set = Set, now = performance.now.bind(performance);
   const cloneArguments = self.structuredClone;
+  const hasOwnProperty = Object.prototype.hasOwnProperty;
+  const hasOwnValue = descriptor => reflectApply(hasOwnProperty, descriptor, ['value']);
   const text = value => { try { return reflectApply(stringSlice, string(value), [0, MAX_LOG_LENGTH]); } catch { return '[unprintable]'; } };
   const errorText = error => { try { return error && typeof error === 'object' && typeof error.message === 'string' ? reflectApply(stringSlice, error.message, [0, MAX_LOG_LENGTH]) : text(error); } catch { return 'Unknown error'; } };
   const isPlainRecord = value => {
@@ -137,7 +139,7 @@ self.onmessage = ({data}) => {
   // Read data descriptors so comparing a solution result never calls its property getters.
   const equalDataProperty = (actual, expected, key, requireEnumerable) => {
     const actualProperty = objectDescriptor(actual, key), expectedProperty = objectDescriptor(expected, key);
-    return actualProperty && expectedProperty && 'value' in actualProperty && 'value' in expectedProperty &&
+    return actualProperty && expectedProperty && hasOwnValue(actualProperty) && hasOwnValue(expectedProperty) &&
       (!requireEnumerable || (actualProperty.enumerable && expectedProperty.enumerable)) &&
       equal(actualProperty.value, expectedProperty.value);
   };
@@ -166,11 +168,12 @@ self.onmessage = ({data}) => {
     return true;
   };
   const display = value => {
+    const uninspectable = '[Uninspectable]';
     const seen = new set(), state = {nodes: 0}, cut = value => reflectApply(stringSlice, value, [0, MAX_DISPLAY_LENGTH]);
     const inspectProperty = (current, key, depth) => {
       const descriptor = objectDescriptor(current, key);
       if (!descriptor) return 'undefined';
-      if ('value' in descriptor) return inspect(descriptor.value, depth);
+      if (hasOwnValue(descriptor)) return inspect(descriptor.value, depth);
       return descriptor.get ? '[Getter]' : '[Setter]';
     };
     const inspect = (current, depth) => {
@@ -194,9 +197,9 @@ self.onmessage = ({data}) => {
         }
         if (names.length > limit) reflectApply(arrayPush, values, ['…']);
         return '{' + reflectApply(arrayJoin, values, [', ']) + '}';
-      } catch (error) { return '[Uninspectable: ' + errorText(error) + ']'; } finally { seen.delete(current); }
+      } catch { return uninspectable; } finally { seen.delete(current); }
     };
-    try { return cut(inspect(value, 0)); } catch (error) { return '[Uninspectable: ' + errorText(error) + ']'; }
+    try { return cut(inspect(value, 0)); } catch { return uninspectable; }
   };
   const isNativePromise = value => {
     try { return reflectApply(isPrototypeOf, promisePrototype, [value]); } catch { return false; }

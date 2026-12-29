@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const {once} = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
@@ -243,7 +244,7 @@ test("CatTasks worker compares only structural JSON results", {timeout: 45_000},
       assert.equal(result.requestId, `getter-preview-${index}`);
       assert.equal(result.status, "completed");
       assert.equal(result.run?.matchesExpected, false, "known fixture comparison still reports a result");
-      assert.ok(result.run?.actualText, "the returned value is actually rendered");
+      assert.equal(result.run?.actualText, ["[[[Getter]]]", '{"value": [Getter]}', '{"then": [Getter]}'][index]);
       assert.deepEqual(result.logs, [], "neither known fixture comparison nor display executes accessors");
     }
   });
@@ -279,27 +280,59 @@ test("CatTasks worker agrees on signed zero in Test and Run", {timeout: 30_000},
 
 const finiteDelay = "const until = performance.now() + 4_000; while (performance.now() < until) {}";
 
+async function cancelStartedWorker(page, request, startupPreamble = "") {
+  const marker = `cattasks-${request.requestId}-started`;
+  const code = request.code.replace(finiteDelay, `${startupPreamble} self.postMessage(${JSON.stringify(marker)}); ${finiteDelay}`);
+  assert.notEqual(code, request.code, "the startup marker belongs inside the cancellable fixture");
+  // Observe the fixture's plain string in the sandbox without replacing the runner's message handler.
+  await page.addInitScript(marker => {
+    if (location.href !== "about:srcdoc") return;
+    globalThis.Worker = class extends Worker {
+      constructor(...args) {
+        super(...args);
+        this.addEventListener("message", event => {
+          if (event.data === marker) console.info(marker);
+        });
+      }
+    };
+  }, marker);
+  const controller = await page.evaluateHandle(() => new AbortController());
+  try {
+    const created = page.waitForEvent("worker", {predicate: worker => worker.url().startsWith("blob:null/"), timeout: 5_000});
+    const started = page.waitForEvent("console", {
+      predicate: message => message.type() === "info" && message.text() === marker,
+      timeout: 5_000,
+    });
+    const pending = page.evaluate(({request, controller}) => window.runContractTask(request, controller.signal), {
+      request: {...request, code}, controller,
+    });
+    const earlyTerminal = pending.then(result => {
+      throw new Error(`${request.requestId} finished with ${result.status} before its fixture startup was observed`);
+    });
+    const [worker] = await Promise.race([Promise.all([created, started]), earlyTerminal]);
+    const closed = once(worker, "close", {signal: AbortSignal.timeout(5_000)});
+    await Promise.all([controller.evaluate(controller => controller.abort()), closed]);
+    const result = await pending;
+    assert.equal(await page.locator("iframe[sandbox]").count(), 0, "cancelling a running worker removes its sandbox frame");
+    return result;
+  } finally {
+    await controller.dispose();
+  }
+}
+
 test("CatTasks worker bounds output and recovers from timeout and cancellation", {timeout: 45_000}, async () => {
   await withWorker(async page => {
-    const reports = await page.evaluate(async delay => {
-      const run = (requestId, request, signal) => window.runContractTask({requestId, ...request}, signal);
+    const slow = {mode: "test", entryPoint: "value", code: `function value() { ${finiteDelay} return 1; }`, tests: [{args: [], expected: 1}]};
+    const reports = await page.evaluate(async slow => {
+      const run = (requestId, request) => window.runContractTask({requestId, ...request});
       const chatter = "for (let i = 0; i < 45; i++) console.log(i + ':' + 'x'.repeat(700));";
       const logged = await run("bounded-report", {mode: "run", code: chatter});
       const displayed = await run("bounded-display", {mode: "run", entryPoint: "value", args: [], tests: [],
         code: "function value() { return 'data:' + 'x'.repeat(3_000); }"});
-      const slow = {mode: "test", entryPoint: "value", code: `function value() { ${delay} return 1; }`, tests: [{args: [], expected: 1}]};
       const timeout = await run("timed-out-test", slow);
       const afterTimeout = document.querySelectorAll("iframe[sandbox]").length;
-
-      const controller = new AbortController();
-      const cancelledRun = run("cancelled-test", slow, controller.signal);
-      const frame = document.querySelector("iframe[sandbox]");
-      controller.abort();
-      const cancelled = await cancelledRun;
-      const afterAbort = document.querySelectorAll("iframe[sandbox]").length;
-      const fresh = await run("fresh-after-cancel", {...slow, code: "function value() { return 1; }"});
-      return {logged, displayed, timeout, afterTimeout, cancelStarted: Boolean(frame), cancelled, afterAbort, fresh};
-    }, finiteDelay);
+      return {logged, displayed, timeout, afterTimeout};
+    }, slow);
     assert.equal(reports.logged.status, "completed");
     assert.equal(reports.logged.message.length, 500, "oversized terminal report clips at the report cap");
     assert.match(reports.logged.message, /^0:x/);
@@ -313,10 +346,12 @@ test("CatTasks worker bounds output and recovers from timeout and cancellation",
     assert.match(reports.displayed.run.actualText, /^"data:x/);
     assert.deepEqual(reports.timeout, {requestId: "timed-out-test", status: "timeout", message: "Execution timed out.", logs: []});
     assert.equal(reports.afterTimeout, 0);
-    assert.equal(reports.cancelStarted, true, "the abort interrupts an active sandbox");
-    assert.deepEqual(reports.cancelled, {requestId: "cancelled-test", status: "cancelled", message: "Run cancelled.", logs: []});
-    assert.equal(reports.afterAbort, 0);
-    checkWorkerTest(reports.fresh, "fresh-after-cancel", "All tests passed: 1/1", 1, 1);
+    const cancelled = await cancelStartedWorker(page, {requestId: "cancelled-test", ...slow});
+    assert.deepEqual(cancelled, {requestId: "cancelled-test", status: "cancelled", message: "Run cancelled.", logs: []});
+    const fresh = await page.evaluate(request => window.runContractTask(request), {
+      ...slow, requestId: "fresh-after-cancel", code: "function value() { return 1; }",
+    });
+    checkWorkerTest(fresh, "fresh-after-cancel", "All tests passed: 1/1", 1, 1);
   });
 
   await withPublicTask("Count Character Frequencies", async page => {
@@ -409,7 +444,9 @@ test("CatTasks Test rejects input mutation on the published Number of Islands fi
 
 test("CatTasks worker preserves each opted-in Test fixture and leaves Run unchanged", {timeout: 45_000}, async () => {
   await withWorker(async page => {
-    const results = await page.evaluate(async ({mergeIntervals, countIslands, delay}) => {
+    const runFixture = [{args: ["change", {bounds: [[1, 3]], marker: true}], expected: 7}];
+    const slowCode = `function value(label, options) { options.marker = false; ${finiteDelay} return 7; }`;
+    const results = await page.evaluate(async ({mergeIntervals, countIslands, runFixture, slowCode}) => {
       const test = (requestId, code, tests, options = {preserveInput: true}) => window.runContractTask({
         requestId, mode: "test", entryPoint: "value", code, tests, ...options,
       });
@@ -423,7 +460,6 @@ test("CatTasks worker preserves each opted-in Test fixture and leaves Run unchan
         if (label === 'change') options.bounds[0][1] = 9;
         return options.bounds[0][0] + 6;
       }`;
-      const runFixture = [sameFixtures[1]];
       const intervalFixture = [{args: [[[8, 10], [2, 6], [1, 3]]], expected: [[1, 6], [8, 10]]}];
       const intervalCode = mergeIntervals.replace("function mergeIntervals", "function value");
       const emptyGrid = [{args: [[]], expected: 0}];
@@ -449,18 +485,9 @@ test("CatTasks worker preserves each opted-in Test fixture and leaves Run unchan
         empty: await test("empty-grid", countIslands.replace("function countIslands", "function value"), emptyGrid),
         unmarked: await test("unmarked-mutation", secondArg, runFixture, {}),
         crashed: await test("mutation-before-error", "function value(label, options) { options.marker = false; throw new Error('fixture failure'); }", runFixture),
-        timedOut: await test("mutation-before-timeout", `function value(label, options) { options.marker = false; ${delay} return 7; }`, runFixture),
-        cancelled: await (async () => {
-          const controller = new AbortController();
-          const pending = window.runContractTask({requestId: "preserving-test-aborted", mode: "test", entryPoint: "value",
-            code: `function value(label, options) { options.marker = false; ${delay} return 7; }`, tests: runFixture, preserveInput: true}, controller.signal);
-          const active = Boolean(document.querySelector("iframe[sandbox]"));
-          controller.abort();
-          return {active, result: await pending};
-        })(),
-        afterInterruption: await test("fresh-preserving-test", "function value(label, options) { return options.bounds[0][1] + 4; }", runFixture),
+        timedOut: await test("mutation-before-timeout", slowCode, runFixture),
       };
-    }, {mergeIntervals, countIslands, delay: finiteDelay});
+    }, {mergeIntervals, countIslands, runFixture, slowCode});
     checkWorkerTest(results.altered, "changed-second-argument", "Test 2 failed: input was modified.", 1, 3);
     checkWorkerTest(results.repeat, "repeat-before-original-run", "Test 2 failed: input was modified.", 1, 3);
     assert.equal(results.originalRun.status, "completed");
@@ -471,14 +498,19 @@ test("CatTasks worker preserves each opted-in Test fixture and leaves Run unchan
     checkWorkerTest(results.order, "sort-in-place", "Test 1 failed: input was modified.", 0, 1);
     checkWorkerTest(results.removed, "delete-input-property", "Test 1 failed: input was modified.", 0, 1);
     checkWorkerTest(results.added, "add-input-property", "Test 1 failed: input was modified.", 0, 1);
-    for (const [result, name] of [[results.copiedSort, "sort-copy"], [results.noArgs, "zero-arguments"], [results.empty, "empty-grid"],
-      [results.unmarked, "unmarked-mutation"], [results.afterInterruption, "fresh-preserving-test"]]) {
+    for (const [result, name] of [[results.copiedSort, "sort-copy"], [results.noArgs, "zero-arguments"], [results.empty, "empty-grid"], [results.unmarked, "unmarked-mutation"]]) {
       checkWorkerTest(result, name, "All tests passed: 1/1", 1, 1);
     }
     assert.deepEqual(results.crashed, {requestId: "mutation-before-error", status: "runtime-error", message: "Runtime error: fixture failure", logs: []});
     assert.deepEqual(results.timedOut, {requestId: "mutation-before-timeout", status: "timeout", message: "Execution timed out.", logs: []});
-    assert.equal(results.cancelled.active, true);
-    assert.deepEqual(results.cancelled.result, {requestId: "preserving-test-aborted", status: "cancelled", message: "Run cancelled.", logs: []});
+    const preservingTest = {mode: "test", entryPoint: "value", tests: runFixture, preserveInput: true};
+    const startupPreamble = "const readyAt = performance.now() + 350; while (performance.now() < readyAt) {}";
+    const cancelled = await cancelStartedWorker(page, {...preservingTest, requestId: "preserving-test-aborted", code: slowCode}, startupPreamble);
+    assert.deepEqual(cancelled, {requestId: "preserving-test-aborted", status: "cancelled", message: "Run cancelled.", logs: []});
+    const fresh = await page.evaluate(request => window.runContractTask(request), {
+      ...preservingTest, requestId: "fresh-preserving-test", code: "function value(label, options) { return options.bounds[0][1] + 4; }",
+    });
+    checkWorkerTest(fresh, "fresh-preserving-test", "All tests passed: 1/1", 1, 1);
   });
 });
 
