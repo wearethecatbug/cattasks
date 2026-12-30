@@ -11,6 +11,7 @@ import {
     clearTaskSelection,
     completeTaskRun,
     createTaskWorkspaceState,
+    hasMeaningfulTaskDraft,
     hydrateTaskDraft,
     type ContentTab,
     type TaskRunRecord,
@@ -23,11 +24,10 @@ import {
 import type {IsolatedTaskResult} from '../lib/IsolatedTaskRunner';
 import {
     getTaskDraftOwner,
+    getTaskIdFromDraftStorageKey,
     isSameDraftVersion,
-    legacyTaskDraftStorageKey,
     readTaskDraft,
     rememberTaskDraftVersion,
-    taskDraftStorageKey,
     writeTaskDraft,
     type DraftReplacementPolicy,
     type DraftStorageState,
@@ -90,10 +90,15 @@ function hasPendingDrafts(sessions: ReadonlyMap<string, TaskDraftSession>): bool
     return false;
 }
 
+function hasSavedDraftProgress(task: CatalogTask, restored: TaskDraftReadResult): boolean {
+    return restored.kind === 'found' && hasMeaningfulTaskDraft(restored.draft, task.starterCode);
+}
+
 export function TaskProvider({children}: { children: React.ReactNode }) {
     const {tasks, error: catalogError, retry: retryCatalog} = useTasksArr();
     const [workspaceState, setWorkspaceState] = useState<TaskWorkspaceState>(createTaskWorkspaceState);
     const [draftViews, setDraftViews] = useState<ReadonlyMap<string, TaskDraftView>>(new Map());
+    const [savedDraftProgress, setSavedDraftProgress] = useState<ReadonlySet<string>>(() => new Set());
     const draftSessions = useRef(new Map<string, TaskDraftSession>());
     const workspaceStateRef = useRef(workspaceState);
     const [customTasks, setCustomTasks] = useState<readonly CustomTaskRecord[]>([]);
@@ -129,8 +134,8 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         : null;
     const selectedDraftView = (selectedTask && draftViews.get(selectedTask.id)) || EMPTY_DRAFT_VIEW;
     const catalogueRows = useMemo(
-        () => getTaskCatalogueRows(allTasks, workspaceState, customTopics),
-        [allTasks, customTopics, workspaceState],
+        () => getTaskCatalogueRows(allTasks, workspaceState, customTopics, savedDraftProgress),
+        [allTasks, customTopics, savedDraftProgress, workspaceState],
     );
 
     const enqueueStorageOperation = useCallback(<T,>(operation: () => Promise<T>): Promise<T> => {
@@ -206,6 +211,18 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         publishDraftView(id, session);
     }, [publishDraftView]);
 
+    const refreshDraft = useCallback((task: CatalogTask, restored = readTaskDraft(task.id)) => {
+        const hasProgress = hasSavedDraftProgress(task, restored);
+        setSavedDraftProgress(current => {
+            if (current.has(task.id) === hasProgress) return current;
+            const next = new Set(current);
+            if (hasProgress) next.add(task.id);
+            else next.delete(task.id);
+            return next;
+        });
+        refreshDraftView(task, restored);
+    }, [refreshDraftView]);
+
     const warnBeforeDraftUnload = useCallback((event: BeforeUnloadEvent) => {
         event.preventDefault();
         event.returnValue = true;
@@ -225,30 +242,43 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
     }, [warnBeforeDraftUnload]);
 
     useEffect(() => {
-        if (!selectedTask) return;
-        const {id} = selectedTask;
-        const key = taskDraftStorageKey(id);
-        const legacyKey = legacyTaskDraftStorageKey(id);
-        const refresh = () => {
-            if (workspaceStateRef.current.selectedId === id) refreshDraftView(selectedTask, readTaskDraft(id));
+        const catalogueById = new Map(allTasks.map(task => [task.id, task] as const));
+        const refreshAll = () => {
+            const next = new Set<string>();
+            const selectedId = workspaceStateRef.current.selectedId;
+            for (const task of catalogueById.values()) {
+                const restored = readTaskDraft(task.id);
+                if (hasSavedDraftProgress(task, restored)) next.add(task.id);
+                if (task.id === selectedId) refreshDraftView(task, restored);
+            }
+            setSavedDraftProgress(current => (
+                current.size === next.size && [...next].every(id => current.has(id)) ? current : next
+            ));
         };
         const onStorage = (event: StorageEvent) => {
-            if (event.key === key || event.key === legacyKey || event.key === null) refresh();
+            if (event.key === null) {
+                refreshAll();
+                return;
+            }
+            const id = getTaskIdFromDraftStorageKey(event.key);
+            const task = id === null ? undefined : catalogueById.get(id);
+            if (task) refreshDraft(task);
         };
         const onVisibility = () => {
-            if (!document.hidden) refresh();
+            if (!document.hidden) refreshAll();
         };
         window.addEventListener('storage', onStorage);
-        window.addEventListener('focus', refresh);
-        window.addEventListener('pageshow', refresh);
+        window.addEventListener('focus', refreshAll);
+        window.addEventListener('pageshow', refreshAll);
         document.addEventListener('visibilitychange', onVisibility);
+        refreshAll();
         return () => {
             window.removeEventListener('storage', onStorage);
-            window.removeEventListener('focus', refresh);
-            window.removeEventListener('pageshow', refresh);
+            window.removeEventListener('focus', refreshAll);
+            window.removeEventListener('pageshow', refreshAll);
             document.removeEventListener('visibilitychange', onVisibility);
         };
-    }, [refreshDraftView, selectedTask]);
+    }, [allTasks, refreshDraft, refreshDraftView]);
 
     const selectTask = useCallback((id: string) => {
         const task = allTasks.find(candidate => candidate.id === id);
@@ -267,11 +297,12 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
                 storage: restored.storage,
             });
         }
+        // A later foreign save is available through recovery after the first visit.
         commitState(!known && restored.kind === 'found'
             ? hydrateTaskDraft(selection, task.id, task.starterCode, restored.draft)
             : selection);
-        refreshDraftView(task, restored);
-    }, [allTasks, commitState, refreshDraftView]);
+        refreshDraft(task, restored);
+    }, [allTasks, commitState, refreshDraft]);
 
     useEffect(() => {
         if (didInitializeSelection.current || tasks.length === 0) return;
@@ -320,7 +351,7 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
                 if (session.pending !== draft) continue;
                 session.request = null;
                 session.storage = result;
-                refreshDraftView(task, readTaskDraft(id));
+                refreshDraft(task);
                 return;
             }
             session.base = result.version;
@@ -331,8 +362,8 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         }
         session.request = null;
         if (!hasPendingDrafts(draftSessions.current)) window.removeEventListener('beforeunload', warnBeforeDraftUnload);
-        refreshDraftView(task, readTaskDraft(id));
-    }, [publishDraftView, refreshDraftView, warnBeforeDraftUnload]);
+        refreshDraft(task);
+    }, [publishDraftView, refreshDraft, warnBeforeDraftUnload]);
 
     const setSelectedDraft = useCallback((draft: string, expectedTaskId?: string) => {
         const task = allTasks.find(candidate => candidate.id === workspaceStateRef.current.selectedId);
@@ -357,9 +388,9 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         if (session.storage.kind === 'available') {
             session.pending = workspaceStateRef.current.workspaces.get(id)?.draft ?? task.starterCode;
         }
-        if (session.pending === null) refreshDraftView(task, readTaskDraft(id));
+        if (session.pending === null) refreshDraft(task);
         else void persistDraft(task, session);
-    }, [allTasks, persistDraft, refreshDraftView]);
+    }, [allTasks, persistDraft, refreshDraft]);
 
     const selectDraftVersion = useCallback((version: TaskDraftVersion) => {
         const task = allTasks.find(candidate => candidate.id === workspaceStateRef.current.selectedId);
@@ -370,16 +401,16 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         const restored = readTaskDraft(task.id);
         const durable = restored.versions.find(candidate => candidate.id === version.id);
         if (!durable || !isSameDraftVersion(durable, version)) {
-            refreshDraftView(task, restored);
+            refreshDraft(task, restored);
             return false;
         }
         session.base = durable;
         session.replacementPolicy = 'owner-only';
         rememberTaskDraftVersion(task.id, durable.id);
         commitState(setTaskDraftState(workspaceStateRef.current, task.id, durable.draft, task.starterCode));
-        refreshDraftView(task, restored);
+        refreshDraft(task);
         return true;
-    }, [allTasks, commitState, refreshDraftView]);
+    }, [allTasks, commitState, refreshDraft]);
 
     const beginSelectedRun = useCallback((mode: TaskRunRecord['mode']) => {
         const task = allTasks.find(candidate => candidate.id === workspaceStateRef.current.selectedId);
