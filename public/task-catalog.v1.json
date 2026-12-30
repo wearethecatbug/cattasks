@@ -258,7 +258,7 @@
       "id": "ct-js-07",
       "slug": "two-sum",
       "title": "Two Sum",
-      "description": "Given number array numbers and number target, return indexes of the first discovered pair whose values sum to target, or [] when no pair exists. Examples: twoSum([2,7,11,15],9) returns [0,1]; twoSum([1,2],9) returns [].",
+      "description": "Given number array numbers and number target, return indexes of the first discovered pair whose values sum to target, or [] when no pair exists. Use the smallest right index that forms a pair and the latest earlier index that matches it. Examples: twoSum([2,7,11,15],9) returns [0,1]; twoSum([1,2],9) returns [].",
       "entryPoint": "twoSum",
       "starterCode": "function twoSum(numbers, target) {\n  // Return matching indexes or an empty array.\n}\n",
       "solution": "function twoSum(numbers, target) {\n  const seen = new Map();\n  for (let i = 0; i < numbers.length; i++) {\n    const need = target - numbers[i];\n    if (seen.has(need)) return [seen.get(need), i];\n    seen.set(numbers[i], i);\n  }\n  return [];\n}\n",

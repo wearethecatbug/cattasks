@@ -21,7 +21,7 @@ const catalog = {version: 1, tasks: [
   {id: "output-a", title: "Output A", description: "Trusted output fixture.", entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["first"], expected: "first"}, {args: ["second"], expected: "second"}]},
   {id: "output-b", title: "Output B", description: "Independent output fixture.", entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["other"], expected: "other"}]},
   {id: "output-feedback", title: feedbackTitle, description: "Three-case feedback fixture.", entryPoint: "echo", starterCode: feedbackStarter,
-    solution: `function echo(value) { return value.startsWith('feedback-input:') ? ${JSON.stringify(feedbackExpected)} : value; }`,
+    solution: "function echo(value) { return value.startsWith('feedback-input:') ? 'feedback-value:one  two ' + 'x'.repeat(1200) : value; }",
     tests: [{args: ["control-first"], expected: "control-first"}, {args: [feedbackInput], expected: feedbackExpected}, {args: ["control-third"], expected: "control-third"}]},
 ]};
 
@@ -348,7 +348,7 @@ async function exerciseThreeCaseFeedback(page, output, testsPanel, consolePanel,
   }
   await page.setViewportSize({width: 768, height: 900});
 
-  const printable = feedbackDraft(`return ${JSON.stringify(feedbackActual)};`);
+  const printable = feedbackDraft("return 'feedback-value:one two ' + 'x'.repeat(1200);");
   await replaceActiveDraft(page, feedbackStarter, printable);
   await testButton.click();
   await assertFeedbackFailure(output, testsPanel, JSON.stringify(feedbackActual));
@@ -395,7 +395,7 @@ async function exerciseThreeCaseFeedback(page, output, testsPanel, consolePanel,
   await testsPanel.getByText("Running code…", {exact: true}).waitFor({state: "visible"});
   await page.locator("iframe[sandbox]").waitFor({state: "attached"});
   await assertNoComparison("pending rerun");
-  const passing = feedbackDraft(`return ${JSON.stringify(feedbackExpected)};`);
+  const passing = feedbackDraft("return 'feedback-value:one  two ' + 'x'.repeat(1200);");
   await replaceActiveDraft(page, delayed, passing);
   await page.locator("iframe[sandbox]").waitFor({state: "detached"});
   await testsPanel.getByText("Run code or tests to see output.", {exact: true}).waitFor({state: "visible"});
