@@ -2,7 +2,7 @@ import {isTaskEntryPoint, type JsonValue, type TaskTestCase} from '../catalog/ta
 
 const RUN_TIMEOUT_MS = 1_500;
 const PARENT_GRACE_MS = 200;
-const MAX_ARGUMENT_TEXT_LENGTH = 12_000;
+const MAX_JSON_TEXT_LENGTH = 12_000;
 const MAX_JSON_DEPTH = 12;
 const MAX_JSON_NODES = 500;
 const MAX_JSON_ENTRIES = 100;
@@ -39,13 +39,17 @@ function isBoundedJsonValue(value: unknown, depth = 0, nodes = {count: 0}): valu
         descriptor.enumerable && 'value' in descriptor && isBoundedJsonValue(descriptor.value, depth + 1, nodes));
 }
 
+/** Validates one Run value and measures its compact JSON in UTF-16 code units. */
+export function isBoundedCompactJsonValue(value: unknown): value is JsonValue {
+    return isBoundedJsonValue(value) && JSON.stringify(value).length <= MAX_JSON_TEXT_LENGTH;
+}
+
 function isBoundedRunArguments(value: unknown): value is readonly JsonValue[] {
-    return Array.isArray(value) && isBoundedJsonValue(value) &&
-        JSON.stringify(value).length <= MAX_ARGUMENT_TEXT_LENGTH;
+    return Array.isArray(value) && isBoundedCompactJsonValue(value);
 }
 
 export function parseTaskRunArguments(text: string): TaskRunArgumentsResult {
-    if (text.length > MAX_ARGUMENT_TEXT_LENGTH) return {ok: false, message: 'Arguments must be a smaller JSON array.'};
+    if (text.length > MAX_JSON_TEXT_LENGTH) return {ok: false, message: 'Arguments must be a smaller JSON array.'};
     try {
         const value: unknown = JSON.parse(text);
         if (!isBoundedRunArguments(value)) return {ok: false, message: 'Arguments must be a bounded JSON array.'};

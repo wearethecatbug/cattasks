@@ -7,6 +7,7 @@ const legacyStorageKey = "cattasks.custom-tasks.v1";
 const databaseName = "cattasks.custom-tasks";
 const storeName = "documents";
 const documentKey = "v1";
+const importByteLimit = 1_048_576;
 const catalog = {
   version: 1,
   tasks: [
@@ -26,6 +27,29 @@ function customTask(id, overrides = {}) {
     tests: [{args: [id], expected: id}],
     ...overrides,
   };
+}
+
+function importPayload(name, tasks, bytes) {
+  const text = JSON.stringify({version: 1, tasks});
+  const compactBytes = Buffer.byteLength(text, "utf8");
+  const buffer = Buffer.from(bytes === undefined ? text : text + " ".repeat(bytes - compactBytes));
+  if (bytes !== undefined) assert.equal(buffer.length, bytes, `${name} must have the exact native File.size`);
+  return {name, mimeType: "application/json", buffer};
+}
+
+async function seedLegacyDocument(target, raw) {
+  await target.addInitScript(({origin, key, raw}) => {
+    if (location.origin === origin) localStorage.setItem(key, raw);
+  }, {origin: new URL(baseUrl).origin, key: legacyStorageKey, raw});
+}
+
+async function downloadCustomTasks(page, name = "Export tasks") {
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", {name, exact: true}).click();
+  const stream = await (await download).createReadStream();
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  return Buffer.concat(chunks);
 }
 
 function opaqueRgb(color, context) {
@@ -280,7 +304,7 @@ async function waitForTaskEditorReady(page) {
   await page.waitForLoadState("networkidle");
 }
 
-async function fillTaskForm(page, record) {
+async function fillTaskForm(page, record, testsText = JSON.stringify(record.tests)) {
   await page.getByRole("button", {name: "New task"}).click();
   await page.getByLabel("Task ID").fill(record.id);
   await page.getByLabel("Title").fill(record.title);
@@ -288,7 +312,7 @@ async function fillTaskForm(page, record) {
   await page.getByLabel("Entry point").fill(record.entryPoint);
   await page.getByLabel("Starter code").fill(record.starterCode);
   await page.getByLabel("Reference solution").fill(record.solution);
-  await page.getByLabel("Tests (JSON)").fill(JSON.stringify(record.tests));
+  await page.getByLabel("Tests (JSON)").fill(testsText);
   if (record.topic) await page.getByLabel("Topic (optional)").selectOption(record.topic);
 }
 
@@ -362,13 +386,35 @@ test("custom task controls validate accessibly, persist only custom definitions,
     assert.equal(await taggedRow.locator("[data-task-ordinal]").innerText(), "03", "a created custom task receives and displays its immutable source ordinal");
     assert.equal(await page.getByRole("radio", {name: "Uncategorized", exact: true}).count(), 0, "the optional Uncategorized filter stays absent without an untagged custom row");
 
-    await fillTaskForm(page, legacy);
+    const compactTests = JSON.stringify(legacy.tests);
+    const paddedTests = compactTests + " ".repeat(importByteLimit + 1 - Buffer.byteLength(compactTests, "utf8"));
+    assert.equal(Buffer.byteLength(paddedTests, "utf8"), importByteLimit + 1);
+    await fillTaskForm(page, legacy, paddedTests);
+    assert.equal((await page.getByLabel("Tests (JSON)").inputValue()).length, paddedTests.length, "the real form receives the entire padded input");
     await page.getByRole("button", {name: "Save task"}).click();
     const legacyRow = rows(page).filter({hasText: legacy.title});
     await legacyRow.waitFor({state: "visible"});
     assert.match(await legacyRow.innerText(), /Uncategorized/, "a legacy no-topic record uses the neutral label");
     assert.equal(await legacyRow.locator("[data-task-ordinal]").innerText(), "04", "later custom additions keep their own source ordinal");
     assert.equal(await page.getByRole("radio", {name: "Uncategorized", exact: true}).count(), 1, "the conditional Uncategorized filter appears only when an untagged custom record exists");
+
+    const beforeInvalidForm = await storedDocument(page);
+    assert.deepEqual(JSON.parse(beforeInvalidForm).tasks.find(record => record.id === legacy.id)?.tests, legacy.tests, "valid padded form JSON persists exactly its parsed tests");
+    const overLimit = customTask("form-over-limit", {tests: [{args: Array(101).fill(0), expected: 0}]});
+    await fillTaskForm(page, overLimit);
+    await page.getByRole("button", {name: "Save task"}).click();
+    const fixtureError = customAlerts(page).filter({hasText: /^custom task\.tests\[0\]\.args:/});
+    await fixtureError.waitFor({state: "visible"});
+    await page.waitForFunction(() => document.activeElement?.id === "custom-task-tests");
+    const testsField = page.getByRole("textbox", {name: /^Tests \(JSON\)/});
+    assert.equal(await testsField.getAttribute("aria-invalid"), "true", "the bounded fixture error marks Tests invalid");
+    const errorId = await fixtureError.getAttribute("id");
+    assert.ok(errorId, "the visible fixture error exposes an accessible description target");
+    assert.equal(await testsField.getAttribute("aria-describedby"), errorId, "Tests describes its visible field-specific alert");
+    assert.equal(await testsField.evaluate(node => node === document.activeElement), true, "focus returns to the accessible Tests field");
+    assert.equal(await storedDocument(page), beforeInvalidForm, "101 arguments cannot add a form record or alter committed bytes");
+    assert.equal(await rows(page).filter({hasText: overLimit.title}).count(), 0);
+    await page.getByRole("button", {name: "Cancel", exact: true}).click();
 
     const search = page.getByRole("searchbox", {name: "Search tasks"});
     await search.fill("custom-arrays");
@@ -423,18 +469,57 @@ test("rejected JSON imports preserve the visible error, active catalogue search 
   const page = await context.newPage();
   const seen = await diagnostics(page);
   const existing = customTask("existing", {topic: "Logic"});
-  const legacy = customTask("legacy-import");
+  const legacy = customTask("legacy-import", {description: "Uncategorized task 🐈 with an escaped quote \" and backslash \\."});
+  const firstArguments = Array.from({length: 100}, (_, index) => index);
+  const program = "function echo(...values) { return values.length * 1000 + values[values.length - 1]; }";
+  const runnable = customTask("runnable-import", {
+    topic: "Numbers", description: "Inert positional fixture 🐈.", starterCode: program, solution: program,
+    tests: [{args: firstArguments, expected: 100099}, ...Array.from({length: 31}, (_, index) => ({args: [index + 1], expected: 1001 + index}))],
+  });
+  const held = customTask("obsolete-file-read");
+  const heldName = "custom-intake-held.json";
+  const above = importPayload("custom-intake-above.json", [customTask("oversized-file", {description: "Unicode makes UTF-8 different 🐈."})], importByteLimit + 1);
+  const below = importPayload("custom-intake-below.json", [runnable], importByteLimit - 1);
+  const at = importPayload("retry.json", [legacy], importByteLimit);
 
   try {
-    await page.addInitScript(({key, existing}) => localStorage.setItem(key, JSON.stringify({version: 1, tasks: [existing]})), {key: legacyStorageKey, existing});
+    await seedLegacyDocument(page, JSON.stringify({version: 1, tasks: [existing]}));
+    await page.addInitScript(({heldName, databaseName, storeName, documentKey}) => {
+      window.__customIntakeReads = [];
+      window.__customIntakePuts = 0;
+      const nativeText = File.prototype.text;
+      File.prototype.text = function() {
+        window.__customIntakeReads.push({name: this.name, size: this.size});
+        if (this.name !== heldName) return nativeText.call(this);
+        return nativeText.call(this).then(text => new Promise(resolve => {
+          window.__releaseCustomIntakeRead = () => {
+            resolve(text);
+            return new Promise(done => setTimeout(done, 0));
+          };
+        }));
+      };
+      const nativePut = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function(value, key) {
+        if (this.transaction.db.name === databaseName && this.name === storeName && key === documentKey) window.__customIntakePuts++;
+        return nativePut.call(this, value, key);
+      };
+    }, {heldName, databaseName, storeName, documentKey});
     await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
     await openCatalogue(page);
-    await rows(page).filter({hasText: existing.title}).waitFor({state: "visible"});
+    const existingRow = rows(page).filter({hasText: existing.title});
+    await existingRow.getByRole("button", {name: /^Open(?: |$)/}).click();
+    const originalDraft = "function echo(value) { return `draft:${value}`; }";
+    await assertActiveDraft(page, existing.starterCode, "the existing custom task opens before testing rejected imports");
+    await setActiveDraft(page, existing.starterCode, originalDraft);
+    await openCatalogue(page);
     const search = page.getByRole("searchbox", {name: "Search tasks"});
     await search.fill(existing.id);
     assert.equal(await rows(page).count(), 1, "the inert existing custom row establishes the filtered catalogue prestate");
     const legacyBefore = await page.evaluate(key => localStorage.getItem(key), legacyStorageKey);
     const before = await storedDocument(page);
+    const putsBefore = await page.evaluate(() => window.__customIntakePuts);
+    assert.deepEqual(JSON.parse(before).tasks, [existing], "a committed known document anchors the no-write assertions");
+    assert.ok(putsBefore > 0, "the write observer saw the native migration of that known document");
 
     const badFile = page.getByLabel("Import tasks JSON");
     assert.equal(await badFile.getAttribute("accept"), "application/json", "native import control filters for JSON files");
@@ -463,22 +548,98 @@ test("rejected JSON imports preserve the visible error, active catalogue search 
     assert.equal(await search.inputValue(), existing.id, "a second rejected import retains the active catalogue search");
     assert.equal(await rows(page).count(), 1, "a second rejected import retains the filtered visible catalogue list");
 
+    const validPrefix = customTask("valid-before-invalid-fixture");
+    const invalidLater = customTask("invalid-later-fixture", {tests: [{args: ["valid"], expected: "valid"}, {args: [...firstArguments, 100], expected: "invalid"}]});
+    await badFile.setInputFiles(importPayload("invalid-later.json", [validPrefix, invalidLater]));
+    await alert.filter({hasText: /^custom tasks\.tasks\[1\]\.tests\[1\]\.args:/}).waitFor({state: "visible"});
+    assert.equal(await storedDocument(page), before, "an invalid later fixture preserves the exact committed document");
+    assert.equal(await page.evaluate(() => window.__customIntakePuts), putsBefore, "no valid prefix reaches an IndexedDB put");
+
+    const heldPayload = importPayload(heldName, [held]);
+    await badFile.setInputFiles(heldPayload);
+    await page.waitForFunction(() => typeof window.__releaseCustomIntakeRead === "function");
+    const readsWithHeldFile = await page.evaluate(() => window.__customIntakeReads);
+    assert.deepEqual(readsWithHeldFile.at(-1), {name: heldName, size: heldPayload.buffer.length}, "a valid file enters the real File.text boundary and is held before commit");
+    assert.equal(await storedDocument(page), before, "the held import has not modified the committed document");
+
+    assert.ok(above.buffer.toString("utf8").length < importByteLimit, "the oversized file would fit a UTF-16 ceiling");
+    await badFile.setInputFiles(above);
+    const sizeAlert = alert.filter({hasText: /1[ ,.]?048[ ,.]?576\s*bytes|1\s*MiB/i});
+    await sizeAlert.waitFor({state: "visible"});
+    const sizeMessage = await sizeAlert.innerText();
+    assert.match(sizeMessage, /smaller|at most|up to|maximum|limit|or less|exceed|too large|larger/i, "the oversized file error gives an actionable size limit");
+    assert.deepEqual(await page.evaluate(() => window.__customIntakeReads), readsWithHeldFile, "1 MiB + 1 rejects before any File.text call");
+    await page.evaluate(() => window.__releaseCustomIntakeRead());
+    assert.equal(await sizeAlert.innerText(), sizeMessage, "the obsolete read cannot replace the latest size error");
+    assert.equal(await storedDocument(page), before, "the superseded valid file cannot commit when its read resolves");
+    assert.equal(await page.evaluate(() => window.__customIntakePuts), putsBefore, "neither the oversized attempt nor its superseded read starts a write");
+    assert.equal(await search.inputValue(), existing.id, "oversize rejection and supersession preserve active search");
+    assert.equal(await rows(page).count(), 1);
+    await existingRow.waitFor({state: "visible"});
+    await page.getByRole("button", {name: "Back to task"}).click();
+    await assertActiveDraft(page, originalDraft, "rejection and pre-commit cancellation preserve the active editor draft");
+    await openCatalogue(page);
+    await search.fill("");
+
+    await badFile.setInputFiles(below);
+    await rows(page).filter({hasText: runnable.title}).waitFor({state: "visible"});
+    assert.deepEqual(await storedTasks(page), [existing, runnable], "1 MiB - 1 commits only the accepted file");
+
     await badFile.setInputFiles({name: "retry.json", mimeType: "application/json", buffer: Buffer.from("{")});
     await alert.waitFor({state: "visible"});
     await search.fill("");
-    await badFile.setInputFiles({name: "retry.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({version: 1, tasks: [legacy]}))});
+    await badFile.setInputFiles(at);
     await rows(page).filter({hasText: legacy.title}).waitFor({state: "visible"});
     assert.match(await rows(page).filter({hasText: legacy.title}).innerText(), /Uncategorized/, "valid legacy import remains usable");
+    const afterReads = await page.evaluate(() => window.__customIntakeReads);
+    assert.deepEqual(afterReads.slice(readsWithHeldFile.length), [
+      {name: below.name, size: importByteLimit - 1},
+      {name: at.name, size: 1},
+      {name: at.name, size: importByteLimit},
+    ], "both inclusive controls reach File.text, including a same-name retry after malformed JSON");
+    assert.equal(await page.evaluate(() => window.__customIntakePuts), putsBefore + 2, "only the two valid files reach a write");
+    assert.equal(await rows(page).filter({hasText: validPrefix.title}).count(), 0, "clearing search exposes no rejected prefix row");
+    assert.equal(await rows(page).filter({hasText: held.title}).count(), 0, "clearing search exposes no obsolete file row");
 
-    const download = page.waitForEvent("download");
-    await page.getByRole("button", {name: "Export tasks"}).click();
-    const exported = await download;
-    const exportedText = await exported.createReadStream().then(async stream => {
-      const parts = [];
-      for await (const part of stream) parts.push(part);
-      return Buffer.concat(parts).toString("utf8");
-    });
-    assert.deepEqual(JSON.parse(exportedText), {version: 1, tasks: [existing, legacy]}, "export reads only the IndexedDB custom-task snapshot");
+    const exported = await downloadCustomTasks(page);
+    const exportsExpected = {version: 1, tasks: [existing, runnable, legacy]};
+    assert.deepEqual(JSON.parse(exported.toString("utf8")), exportsExpected, "export reads only the committed custom snapshot");
+    assert.ok(exported.length <= importByteLimit, "the canonical export remains small enough for supported v1 intake");
+    const fresh = await browser.newContext({locale: "ru-RU"});
+    try {
+      const freshPage = await fresh.newPage();
+      const freshSeen = await diagnostics(freshPage);
+      await freshPage.goto(baseUrl, {waitUntil: "domcontentloaded"});
+      await openCatalogue(freshPage);
+      const freshInput = freshPage.getByLabel("Import tasks JSON");
+      await freshPage.waitForFunction(() => document.querySelector('input[type="file"][accept="application/json"]')?.disabled === false);
+      assert.deepEqual(await storedTasks(freshPage), [], "a fresh context begins with an independent empty repository");
+      await freshInput.setInputFiles({name: "fresh-roundtrip.json", mimeType: "application/json", buffer: exported});
+      const runnableRow = rows(freshPage).filter({hasText: runnable.title});
+      await runnableRow.waitFor({state: "visible"});
+      assert.deepEqual(JSON.parse(await storedDocument(freshPage)), exportsExpected, "reimport preserves every exported custom record, included metadata and escapes");
+      await runnableRow.getByRole("button", {name: /^Open(?: |$)/}).click();
+      await assertActiveDraft(freshPage, program, "opening the imported fixture uses its unedited inert starter");
+      const args = freshPage.getByLabel("Arguments JSON array", {exact: true});
+      assert.equal(await args.inputValue(), JSON.stringify(firstArguments), "the default positional input comes untouched from all 100 fixture entries");
+      await freshPage.getByRole("button", {name: "Run Code", exact: true}).click();
+      const resultPanel = freshPage.getByRole("tabpanel", {name: "Tests", exact: true});
+      await resultPanel.getByText("Run completed", {exact: true}).waitFor({state: "visible"});
+      assert.equal(await resultPanel.locator("dt", {hasText: /^Actual$/}).locator("xpath=following-sibling::dd").innerText(), "100099");
+      assert.equal(await resultPanel.locator("dt", {hasText: /^Expected$/}).locator("xpath=following-sibling::dd").innerText(), "100099");
+      await resultPanel.getByText("Matches expected result", {exact: true}).waitFor({state: "visible"});
+      await freshPage.getByRole("button", {name: "Test solution", exact: true}).click();
+      assert.equal(await outputText(freshPage, "All tests passed: 32/32"), "All tests passed: 32/32");
+      await resultPanel.getByText("Passed: 32/32", {exact: true}).waitFor({state: "visible"});
+      assert.deepEqual(freshSeen.consoleErrors, []);
+      assert.deepEqual(freshSeen.pageErrors, []);
+      assert.deepEqual(freshSeen.failedRequests, []);
+      assert.deepEqual(freshSeen.failedResponses, []);
+      assert.deepEqual(freshSeen.catalogMethods, ["GET"]);
+    } finally {
+      await fresh.close();
+    }
+
     assert.deepEqual(seen.consoleErrors, []);
     assert.deepEqual(seen.pageErrors, []);
     assert.deepEqual(seen.failedRequests, []);
@@ -711,25 +872,37 @@ test("legacy migration retains the raw v1 document and IndexedDB remains authori
   const context = await browser.newContext();
   const existing = customTask("persisted", {topic: "Logic"});
   const added = customTask("after-migration", {topic: "Numbers"});
-  const legacyRaw = JSON.stringify({version: 1, tasks: [existing]});
-  await context.addInitScript(({key, legacyRaw}) => localStorage.setItem(key, legacyRaw), {key: legacyStorageKey, legacyRaw});
+  const oversized = customTask("archived-over-limit", {
+    topic: "Strings", hints: ["An escaped quote \" and backslash \\."],
+    description: "🦊".repeat(importByteLimit / 4),
+    tests: [{args: Array(101).fill(0), expected: "0"}, ...Array.from({length: 32}, () => ({args: ["valid"], expected: "valid"}))],
+  });
+  const legacyRecords = [existing, oversized];
+  const legacyRaw = ` \n${JSON.stringify({version: 1, tasks: legacyRecords})}\n`;
+  assert.ok(Buffer.byteLength(legacyRaw, "utf8") > importByteLimit, "the stored archive exceeds the byte, test-count and fixture-entry limits");
+  await seedLegacyDocument(context, legacyRaw);
   const page = await context.newPage();
   const seen = await diagnostics(page);
   try {
     await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
     await openCatalogue(page);
     await rows(page).filter({hasText: existing.title}).waitFor({state: "visible"});
+    await rows(page).filter({hasText: oversized.title}).waitFor({state: "visible"});
     assert.equal(await page.evaluate(key => localStorage.getItem(key), legacyStorageKey), legacyRaw, "migration never rewrites the original legacy document");
-    assert.deepEqual(await storedTasks(page), [existing], "the first load commits the validated legacy snapshot to IndexedDB");
+    assert.equal(await storedDocument(page), legacyRaw, "migration commits all original legacy bytes to IndexedDB");
     await fillTaskForm(page, added);
     await page.getByRole("button", {name: "Save task"}).click();
     await rows(page).filter({hasText: added.title}).waitFor({state: "visible"});
     await page.reload({waitUntil: "domcontentloaded"});
     await openCatalogue(page);
     await rows(page).filter({hasText: existing.title}).waitFor({state: "visible"});
+    await rows(page).filter({hasText: oversized.title}).waitFor({state: "visible"});
     await rows(page).filter({hasText: added.title}).waitFor({state: "visible"});
-    assert.deepEqual(await storedTasks(page), [existing, added], "reload reads the committed IndexedDB document without remigrating duplicates");
+    assert.deepEqual(await storedTasks(page), [...legacyRecords, added], "reload reads the over-limit IndexedDB document and subsequent append without remigrating duplicates");
     assert.equal(await page.evaluate(key => localStorage.getItem(key), legacyStorageKey), legacyRaw, "subsequent appends keep legacy bytes untouched");
+    const archive = await downloadCustomTasks(page);
+    assert.ok(archive.length > importByteLimit, "the exported archival snapshot still exceeds intake size");
+    assert.deepEqual(JSON.parse(archive.toString("utf8")), {version: 1, tasks: [...legacyRecords, added]}, "archive export preserves every custom record, fixture, metadata field and escape");
     assert.deepEqual(seen.consoleErrors, []);
     assert.deepEqual(seen.pageErrors, []);
     assert.deepEqual(seen.failedRequests, []);
@@ -952,11 +1125,12 @@ test("an unavailable initial IndexedDB open blocks export until Retry migrates t
   }
 });
 
-test("a committed import publishes its row after its controls unmount too late to roll back", {timeout: 45_000}, async () => {
+test("a committed import publishes once after a late superseding file selection", {timeout: 45_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext();
   const committed = customTask("late-commit-import", {topic: "Logic"});
-  await context.addInitScript(({databaseName, storeName, documentKey}) => {
+  const supersedingText = JSON.stringify({version: 1, tasks: [customTask("late-commit-oversized")]});
+  await context.addInitScript(({databaseName, storeName, documentKey, importByteLimit, supersedingText}) => {
     const nativePut = IDBObjectStore.prototype.put;
     const nativeAbort = IDBTransaction.prototype.abort;
     window.__lateCommitArmed = false;
@@ -986,7 +1160,13 @@ test("a committed import publishes its row after its controls unmount too late t
         request.addEventListener("success", () => {
           window.__lateCommitPutSucceeded = true;
           window.__lateCommitTransaction = transaction;
+          const files = new DataTransfer();
+          files.items.add(new File([supersedingText.padEnd(importByteLimit + 1)], "late-commit-oversized.json", {type: "application/json"}));
+          // Dispatch in this callback so the real importer attempts abort before the completion event.
           transaction.commit();
+          const input = window.__lateCommitInput;
+          input.files = files.files;
+          input.dispatchEvent(new Event("change", {bubbles: true}));
           const back = Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Back to task"));
           window.__lateCommitBackClicked = Boolean(back);
           back?.click();
@@ -995,7 +1175,7 @@ test("a committed import publishes its row after its controls unmount too late t
       }
       return nativePut.call(this, value, key);
     };
-  }, {databaseName, storeName, documentKey});
+  }, {databaseName, storeName, documentKey, importByteLimit, supersedingText});
   const page = await context.newPage();
   const seen = await diagnostics(page);
 
@@ -1006,27 +1186,38 @@ test("a committed import publishes its row after its controls unmount too late t
     const preservedDraft = "function echo(value) { return `${value}`; }";
     await setActiveDraft(page, originalDraft, preservedDraft);
     await page.getByRole("button", {name: "All tasks"}).click();
-    await page.getByRole("heading", {name: "All tasks"}).waitFor({state: "visible"});
+    const catalogueHeading = page.getByRole("heading", {name: "All tasks"});
+    await catalogueHeading.waitFor({state: "visible"});
 
-    await page.evaluate(() => { window.__lateCommitArmed = true; });
-    await page.getByLabel("Import tasks JSON").setInputFiles({
+    const importer = page.getByLabel("Import tasks JSON");
+    await importer.evaluate(input => {
+      window.__lateCommitInput = input;
+      window.__lateCommitArmed = true;
+    });
+    await importer.setInputFiles({
       name: "late-commit.json",
       mimeType: "application/json",
       buffer: Buffer.from(JSON.stringify({version: 1, tasks: [committed]})),
     });
-    await page.waitForFunction(() => window.__lateCommitAbortName === "InvalidStateError");
+    await page.waitForFunction(() => window.__lateCommitPutSucceeded);
     assert.equal(await page.evaluate(() => window.__lateCommitPutSucceeded), true, "the native custom-task put succeeds before cancellation is requested");
-    assert.equal(await page.evaluate(() => window.__lateCommitBackClicked), true, "the actual Back control unmounts the import controls while the Provider remains mounted");
-    assert.equal(await page.evaluate(() => window.__lateCommitAbortName), "InvalidStateError", "the controls' AbortSignal reaches a committing native transaction too late to roll it back");
+    assert.equal(await page.evaluate(() => window.__lateCommitAbortName), "InvalidStateError", "the superseding file selection reaches a committing native transaction too late to roll it back");
+    assert.equal(await page.evaluate(() => window.__lateCommitBackClicked), true, "the actual Back control is clicked during the committing transaction");
+    await catalogueHeading.waitFor({state: "hidden"});
     await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
     await assertActiveDraft(page, preservedDraft, "the obsolete import leaves the current selection and draft untouched");
-    assert.deepEqual(await storedTasks(page), [committed], "the committed import is retained in the authoritative IndexedDB document");
+    assert.deepEqual(await storedTasks(page), [committed], "only the committed import is retained in the authoritative IndexedDB document");
 
     await page.getByRole("button", {name: "All tasks"}).click();
-    await page.getByRole("heading", {name: "All tasks"}).waitFor({state: "visible"});
+    await catalogueHeading.waitFor({state: "visible"});
     await rows(page).filter({hasText: committed.title}).waitFor({state: "visible"});
     assert.equal(await rows(page).filter({hasText: committed.title}).count(), 1, "the mounted Provider publishes the committed row without reload or Retry");
-    assert.equal(await customAlerts(page).count(), 0, "the obsolete import caller does not revive a stale error after its controls unmount");
+    const alert = customAlerts(page);
+    await alert.waitFor({state: "visible"});
+    assert.equal(await alert.count(), 1, "only the latest import error remains after the obsolete import commits");
+    const message = await alert.innerText();
+    assert.match(message, /1[ ,.]?048[ ,.]?576\s*bytes|1\s*MiB/i, "the visible error belongs to the oversized superseding file");
+    assert.match(message, /smaller|at most|up to|maximum|limit|or less|exceed|too large|larger/i, "the latest error gives an actionable size limit");
     assert.deepEqual(seen.consoleErrors, []);
     assert.deepEqual(seen.pageErrors, []);
     assert.deepEqual(seen.failedRequests, []);
@@ -1047,7 +1238,7 @@ test("a legacy custom document colliding with a loaded built-in is quarantined a
   const collisionCatalog = {version: 1, tasks: [
     {id: "ct-js-01", slug: "builtin-collision", title: "Built-in collision", description: "Inert built-in fixture.", hints: ["Read the input.", "Return a JSON value."], entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["built-in"], expected: "built-in"}], solutions: [{id: "reference", label: "Reference", code: "function echo(value) { return value; }", timeComplexity: "O(1)", spaceComplexity: "O(1)", rationale: "One return."}], difficulty: "Easy"},
   ]};
-  await context.addInitScript(({legacyStorageKey, raw}) => localStorage.setItem(legacyStorageKey, raw), {legacyStorageKey, raw});
+  await seedLegacyDocument(context, raw);
   const page = await context.newPage();
   const putCalls = [];
   await page.addInitScript(({databaseName, storeName, documentKey}) => {
