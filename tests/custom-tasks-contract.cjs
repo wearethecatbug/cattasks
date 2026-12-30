@@ -6,7 +6,9 @@ const {loadTypeScript} = require("./helpers/load-typescript.cjs");
 const appRoot = path.join(__dirname, "..", "src", "app", "_components", "tasks");
 const catalog = loadTypeScript(path.join(appRoot, "catalog", "taskCatalog.ts"));
 const transfer = loadTypeScript(path.join(appRoot, "customTasks", "customTaskTransfer.ts"));
+const {parseTaskRunArguments, runIsolatedTask} = loadTypeScript(path.join(appRoot, "lib", "IsolatedTaskRunner.ts"));
 const builtInIds = new Set(["ct-js-01", "ct-js-02"]);
+const importByteLimit = 1_048_576;
 
 function task(id = "valid-task", overrides = {}) {
   return {
@@ -23,6 +25,28 @@ function task(id = "valid-task", overrides = {}) {
 
 function document(tasks) {
   return JSON.stringify({version: 1, tasks});
+}
+
+function fixtureBoundaries() {
+  return [
+    ["array entries", [99, 100, 101], count => Array(count).fill(0)],
+    ["object entries", [99, 100, 101], count => Object.fromEntries(Array.from({length: count}, (_, index) => [`key${index}`, 0]))],
+    ["depth from root zero", [11, 12, 13], depth => {
+      let value = 0;
+      for (let index = 0; index < depth; index++) value = [value];
+      return value;
+    }],
+    // One root array, five child arrays, and the remaining nodes as scalar leaves.
+    ["value nodes including root", [499, 500, 501], count => [100, 100, 100, 100, count - 406].map(size => Array(size).fill(0))],
+    ["compact UTF-16 units", [11_999, 12_000, 12_001], units => {
+      const contentUnits = units - 4; // [""]
+      const value = [`${"🐈".repeat(Math.floor(contentUnits / 2))}${"x".repeat(contentUnits % 2)}`];
+      const text = JSON.stringify(value);
+      assert.equal(text.length, units);
+      assert.ok(Buffer.byteLength(text, "utf8") > 12_000, "UTF-8 size must differ from compact UTF-16 length");
+      return value;
+    }],
+  ];
 }
 
 test("custom records use the canonical definition validator and retain legacy omitted topics", () => {
@@ -66,6 +90,23 @@ test("export is custom-only and import accepts legacy and approved topics withou
   const exported = transfer.exportCustomTasks([legacy, tagged]);
   assert.deepEqual(JSON.parse(exported), {version: 1, tasks: [legacy, tagged]});
   assert.deepEqual(transfer.preflightCustomTaskImport(exported, builtInIds, new Set()), {ok: true, tasks: [legacy, tagged]});
+
+  const unicode = task("utf8-byte-boundary", {description: `An inert ${"🐈".repeat(12)} fixture.`});
+  const compact = document([unicode]);
+  const compactBytes = Buffer.byteLength(compact, "utf8");
+  for (const bytes of [importByteLimit - 1, importByteLimit, importByteLimit + 1]) {
+    const text = compact + " ".repeat(bytes - compactBytes);
+    assert.equal(Buffer.byteLength(text, "utf8"), bytes);
+    assert.ok(text.length < importByteLimit, "a code-unit ceiling would admit the oversized fixture");
+    const result = transfer.preflightCustomTaskImport(text, builtInIds, new Set());
+    if (bytes <= importByteLimit) assert.deepEqual(result, {ok: true, tasks: [unicode]});
+    else {
+      assert.equal(result.ok, false, `${bytes} UTF-8 bytes must exceed direct intake`);
+      assert.match(result.message, /1[ ,.]?048[ ,.]?576\s*bytes|1\s*MiB/i);
+      // Invalid JSON with the same byte size must still report the byte ceiling first.
+      assert.deepEqual(transfer.preflightCustomTaskImport("!" + text.slice(1), builtInIds, new Set()), result);
+    }
+  }
 });
 
 test("custom v1 keeps its legacy shape and cannot author built-in input preservation", () => {
@@ -83,7 +124,7 @@ test("custom v1 keeps its legacy shape and cannot author built-in input preserva
   assert.deepEqual(transfer.preflightCustomTaskImport(document([extraField]), builtInIds, new Set()), {ok: true, tasks: [legacy]});
 });
 
-test("preflight rejects complete invalid documents without yielding an appendable prefix", () => {
+test("preflight rejects complete invalid documents without yielding an appendable prefix", async t => {
   const savedIds = new Set(["saved"]);
   const cases = [
     ["malformed JSON", "{"],
@@ -101,4 +142,77 @@ test("preflight rejects complete invalid documents without yielding an appendabl
     assert.match(result.message, /\S/, `${label} must explain recoverable rejection`);
   }
   assert.deepEqual(transfer.preflightCustomTaskImport(document([]), builtInIds, savedIds), {ok: true, tasks: []}, "an empty document is a valid no-op input");
+
+  function assertRejected(tasks, path, detail) {
+    const result = transfer.preflightCustomTaskImport(document(tasks), builtInIds, savedIds);
+    assert.equal(result.ok, false, `${detail} must reject the complete import`);
+    assert.equal(Object.hasOwn(result, "tasks"), false, `${detail} must not return an appendable prefix`);
+    assert.match(result.message, path, `${detail} must identify the precise rejected field`);
+  }
+
+  for (const count of [99, 100, 101]) {
+    const records = Array.from({length: count}, (_, index) => task(`batch-${index}`));
+    if (count <= 100) assert.deepEqual(transfer.preflightCustomTaskImport(document(records), builtInIds, savedIds), {ok: true, tasks: records});
+    else assertRejected(records, /^custom tasks\.tasks:.*\b100\b/i, "101 tasks");
+  }
+  for (const count of [31, 32, 33]) {
+    const records = [task("valid-prefix"), task("suite", {tests: Array.from({length: count}, (_, index) => ({args: [index], expected: index}))})];
+    if (count <= 32) assert.deepEqual(transfer.preflightCustomTaskImport(document(records), builtInIds, savedIds), {ok: true, tasks: records});
+    else assertRejected(records, /^custom tasks\.tasks\[1\]\.tests:.*\b32\b/i, "33 tests in the second task");
+  }
+
+  const invalidRunArguments = [];
+  for (const [label, limits, makeValue] of fixtureBoundaries()) {
+    for (const [index, limit] of limits.entries()) {
+      const value = makeValue(limit);
+      // An object uses one extra level in args but is itself the expected root.
+      const args = Array.isArray(value) ? value : [value];
+      const records = field => [task("valid-prefix"), task("suite", {tests: [
+        {args: [0], expected: 0},
+        field === "args" ? {args, expected: null} : {args: [], expected: value},
+      ]})];
+      const rawArgs = JSON.stringify(args);
+      if (index < 2) {
+        for (const field of ["args", "expected"]) {
+          const valid = records(field);
+          assert.deepEqual(transfer.preflightCustomTaskImport(document(valid), builtInIds, savedIds), {ok: true, tasks: valid}, `${field} accepts ${limit} ${label}`);
+        }
+        assert.deepEqual(parseTaskRunArguments(rawArgs), {ok: true, args}, `manual Run accepts ${limit} ${label}`);
+      } else {
+        assertRejected(records("args"), /^custom tasks\.tasks\[1\]\.tests\[1\]\.args:/, `args with ${limit} ${label}`);
+        assertRejected(records("expected"), /^custom tasks\.tasks\[1\]\.tests\[1\]\.expected:/, `expected with ${limit} ${label}`);
+        assert.deepEqual(parseTaskRunArguments(rawArgs), {
+          ok: false,
+          message: rawArgs.length > 12_000 ? "Arguments must be a smaller JSON array." : "Arguments must be a bounded JSON array.",
+        }, `manual Run rejects ${limit} ${label}`);
+        invalidRunArguments.push([label, args]);
+      }
+    }
+  }
+
+  for (const [fixture, path] of [
+    [{args: 42, expected: 42}, /^custom tasks\.tasks\[1\]\.tests\[1\]\.args:/],
+    [{args: []}, /^custom tasks\.tasks\[1\]\.tests\[1\]\.expected:/],
+  ]) {
+    assertRejected([task("valid-prefix"), task("invalid-later", {tests: [{args: [], expected: null}, fixture]})], path, "invalid later fixture shape");
+  }
+  const paddedManualInput = "[]" + " ".repeat(11_999);
+  assert.deepEqual(parseTaskRunArguments(paddedManualInput.slice(0, -1)), {ok: true, args: []}, "manual Run accepts its exact raw text limit");
+  assert.deepEqual(parseTaskRunArguments(paddedManualInput), {ok: false, message: "Arguments must be a smaller JSON array."});
+
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const createElement = t.mock.fn(() => assert.fail("invalid positional Run must not create a frame"));
+  Object.defineProperty(globalThis, "document", {value: {createElement}, configurable: true});
+  try {
+    for (const [label, args] of [...invalidRunArguments, ["non-finite", [Infinity]], ["not positional", "not an array"]]) {
+      const requestId = `invalid-${label}`;
+      assert.deepEqual(await runIsolatedTask({requestId, mode: "run", entryPoint: "echo", code: "function echo(value) { return value; }", args, tests: []}), {
+        requestId, status: "runtime-error", message: "Invalid run arguments.", logs: [],
+      }, `direct Run rejects ${label} before frame creation`);
+    }
+    assert.equal(createElement.mock.callCount(), 0, "the direct Run rejection never reaches document.createElement");
+  } finally {
+    if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
+    else delete globalThis.document;
+  }
 });

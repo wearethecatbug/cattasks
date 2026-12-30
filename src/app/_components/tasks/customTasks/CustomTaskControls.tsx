@@ -1,7 +1,7 @@
 'use client';
 
 import {useEffect, useRef, useState} from 'react';
-import {parseCustomTask} from './customTaskTransfer';
+import {CUSTOM_TASK_IMPORT_SIZE_ERROR, MAX_CUSTOM_TASK_IMPORT_BYTES, parseCustomTask} from './customTaskTransfer';
 import {CUSTOM_TASK_TOPICS} from './customTaskTypes';
 import {useTaskContext} from '../context/TaskProvider';
 import {CatalogueFieldArt, CatalogueFileChoose, CatalogueMetalButton, CataloguePlus} from '../Browser TSX Components/allTasks/controlsV3/AllTasksControlsV3';
@@ -109,6 +109,11 @@ export function CustomTaskControls({useV3Controls = false, className}: CustomTas
         const request = ++importVersion.current;
         setTransferError(null);
         try {
+            // An oversized selection still supersedes any import waiting to commit.
+            if (file.size > MAX_CUSTOM_TASK_IMPORT_BYTES) {
+                setTransferError(CUSTOM_TASK_IMPORT_SIZE_ERROR);
+                return;
+            }
             const text = await file.text();
             if (!mounted.current || controller.signal.aborted || request !== importVersion.current) return;
             const incoming = prepareCustomTaskImport(text);

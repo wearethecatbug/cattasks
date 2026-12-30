@@ -1,4 +1,4 @@
-import {exportCustomTasks, parseCustomTask, preflightCustomTaskImport, validateCustomTaskRecords} from './customTaskTransfer';
+import {exportCustomTasks, parseCustomTask, readStoredCustomTasks, validateCustomTaskRecords} from './customTaskTransfer';
 import type {CustomTaskRecord, CustomTaskResult} from './customTaskTypes';
 
 export const CUSTOM_TASK_STORAGE_KEY = 'cattasks.custom-tasks.v1';
@@ -19,7 +19,7 @@ function cancelled(): CustomTaskResult {
 
 function readDocument(raw: unknown, builtInIds: ReadonlySet<string>): CustomTaskResult {
     if (typeof raw !== 'string') return {ok: false, message: 'Custom task storage document is invalid'};
-    const parsed = preflightCustomTaskImport(raw, new Set(), new Set());
+    const parsed = readStoredCustomTasks(raw);
     if (!parsed.ok) return parsed;
     const collision = parsed.tasks.find(task => builtInIds.has(task.id));
     return collision ? {ok: false, message: `custom tasks: id '${collision.id}' collides with a built-in task`, recoveryRaw: raw} : parsed;
@@ -222,7 +222,7 @@ export async function appendCustomTasks(
                 }
                 try {
                     const savedIds = new Set(saved.tasks.map(task => task.id));
-                    const validatedIncoming = incoming.map(parseCustomTask);
+                    const validatedIncoming = incoming.map((task, index) => parseCustomTask(task, `custom tasks.tasks[${index}]`));
                     validateCustomTaskRecords(validatedIncoming, builtInIds, savedIds);
                     const tasks = [...saved.tasks, ...validatedIncoming];
                     const next = {ok: true, tasks} as const;
