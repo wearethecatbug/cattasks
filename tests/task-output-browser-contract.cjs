@@ -11,9 +11,18 @@ const typescript = require("../node_modules/typescript");
 const {selectTaskFromCatalogue} = require("./helpers/catalogue-selection.cjs");
 
 const baseUrl = process.env.CATTASKS_BASE_URL || "http://127.0.0.1:3002";
+const feedbackTitle = "Output Feedback";
+const feedbackStarter = "function echo(value) { return value; }";
+const feedbackInput = `feedback-input:${"i".repeat(1_200)}`;
+const feedbackValueTail = `two ${"x".repeat(1_200)}`;
+const feedbackExpected = `feedback-value:one  ${feedbackValueTail}`;
+const feedbackActual = `feedback-value:one ${feedbackValueTail}`;
 const catalog = {version: 1, tasks: [
   {id: "output-a", title: "Output A", description: "Trusted output fixture.", entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["first"], expected: "first"}, {args: ["second"], expected: "second"}]},
   {id: "output-b", title: "Output B", description: "Independent output fixture.", entryPoint: "echo", starterCode: "function echo(value) { return value; }", solution: "function echo(value) { return value; }", tests: [{args: ["other"], expected: "other"}]},
+  {id: "output-feedback", title: feedbackTitle, description: "Three-case feedback fixture.", entryPoint: "echo", starterCode: feedbackStarter,
+    solution: `function echo(value) { return value.startsWith('feedback-input:') ? ${JSON.stringify(feedbackExpected)} : value; }`,
+    tests: [{args: ["control-first"], expected: "control-first"}, {args: [feedbackInput], expected: feedbackExpected}, {args: ["control-third"], expected: "control-third"}]},
 ]};
 
 async function replaceActiveDraft(page, expectedModelValue, value) {
@@ -154,6 +163,253 @@ async function assertLongRunDetailsRemainReachable(page, longValue) {
   }, {contentId: scrollTarget.id, value: longValue}, {timeout: 5_000});
 }
 
+function feedbackDraft(secondCase, preamble = "") {
+  return `${preamble}
+function echo(value) {
+  if (value === 'control-first') { console.log('feedback-fixture-one'); return value; }
+  if (value === 'control-third') { console.log('feedback-fixture-three'); return value; }
+  console.log('feedback-fixture-two');
+  ${secondCase}
+}`.trim();
+}
+
+async function assertFeedbackFailure(output, testsPanel, actual) {
+  await testsPanel.getByText("Test 2 failed.", {exact: true}).waitFor({state: "visible", timeout: 5_000});
+  assert.equal(await testsPanel.getByText("Stopped at the first failing test", {exact: true}).count(), 1);
+  assert.equal(await textOccurrences(output, "Passed: 1/3"), 1, "the graded count is displayed exactly once");
+  assert.doesNotMatch(await testsPanel.innerText(), /Tests completed|Passed: 3\/3|Timed out/, "a comparison failure retains its own terminal outcome");
+  assert.equal(await testsPanel.locator("dt").count(), 3, "only one comparison is rendered");
+  for (const [label, expected] of [["Input", JSON.stringify([feedbackInput])], ["Expected", JSON.stringify(feedbackExpected)], ["Actual", actual]]) {
+    assert.equal(await runDetailCount(testsPanel, label), 1, `${label} appears exactly once`);
+    assert.equal(await readRunDetail(testsPanel, label), expected, `${label} belongs to fixture two`);
+  }
+}
+
+async function assertFeedbackLog(consolePanel, completed) {
+  const terminal = completed ? "All tests passed: 3/3" : "Test 2 failed.";
+  await consolePanel.getByText(terminal, {exact: false}).waitFor({state: "visible", timeout: 5_000});
+  const log = await consolePanel.locator("pre").innerText();
+  const fixtures = completed ? ["one", "two", "three"] : ["one", "two"];
+  assert.deepEqual(log.split(/\s+/).filter(line => line.startsWith("feedback-fixture-")), fixtures.map(value => `feedback-fixture-${value}`),
+    "the reached fixtures log in order and a failing run stops before its third fixture");
+  assert.doesNotMatch(log, /feedback-(?:input|value):|Preview unavailable/, "Console retains the terminal message and logs");
+}
+
+async function assertFeedbackProgress(page, expected) {
+  await page.getByRole("button", {name: "All tasks", exact: true}).click();
+  await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible", timeout: 5_000});
+  await page.getByRole("searchbox", {name: "Search tasks"}).fill(feedbackTitle);
+  const row = page.locator("main ul > li").filter({has: page.getByRole("heading", {name: feedbackTitle, exact: true})});
+  await row.getByText(expected, {exact: true}).waitFor({state: "visible", timeout: 5_000});
+  assert.equal(await row.getByText(expected === "Completed" ? "In progress" : "Completed", {exact: true}).count(), 0,
+    "the catalog reflects the current draft's graded completion");
+  await page.getByRole("button", {name: "Back to task", exact: true}).click();
+  await page.getByRole("heading", {level: 1, name: feedbackTitle, exact: true}).waitFor({state: "visible", timeout: 5_000});
+}
+
+const feedbackViewports = [
+  {width: 390, height: 844, label: "compact"},
+  {width: 768, height: 900, label: "intermediate"},
+  {width: 1280, height: 900, label: "desktop"},
+  {width: 640, height: 450, label: "effective 200% reflow via CSS layout viewport"},
+];
+
+async function readFeedbackGeometry(output) {
+  return output.evaluate(node => {
+    const content = node.querySelector('[aria-label="Output details"]');
+    const panel = node.querySelector('[role="tabpanel"]:not([hidden])');
+    if (!content || !panel) throw new Error("Output content and its selected panel must exist");
+    const spill = element => element.scrollWidth - element.clientWidth;
+    const outputRect = node.getBoundingClientRect();
+    const rows = [...panel.querySelectorAll("dt")].map(term => {
+      const value = term.nextElementSibling;
+      if (value?.tagName !== "DD") throw new Error("Output term must have a visible value element");
+      const range = document.createRange();
+      range.selectNodeContents(value);
+      const boxes = [...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0);
+      const termRect = term.getBoundingClientRect();
+      return {
+        label: term.textContent,
+        visible: termRect.width > 0 && termRect.height > 0 && getComputedStyle(term).visibility === "visible" && getComputedStyle(value).visibility === "visible",
+        renderedText: value.innerText,
+        lines: new Set(boxes.map(rect => rect.top)).size,
+        fits: boxes.every(rect => rect.left >= outputRect.left - 1 && rect.right <= outputRect.right + 1),
+        spill: spill(value),
+      };
+    });
+    return {
+      width: window.innerWidth, height: window.innerHeight,
+      horizontal: {
+        document: spill(document.documentElement), body: spill(document.body),
+        output: spill(node), content: spill(content), panel: spill(panel),
+      }, rows,
+    };
+  });
+}
+
+async function assertVisibleKeyboardFocus(tab, location) {
+  assert.equal(await tab.evaluate(node => {
+    const style = getComputedStyle(node);
+    return document.activeElement === node && node.matches(":focus-visible") &&
+      style.outlineStyle !== "none" && Number.parseFloat(style.outlineWidth) > 0;
+  }), true, `${location}: the active Output tab has a visible keyboard focus indicator`);
+}
+
+async function assertLastComparisonRowReachable(output, testsPanel, location) {
+  await output.scrollIntoViewIfNeeded();
+  const lastTerm = testsPanel.locator("dt").filter({hasText: /^Actual$/});
+  const reachability = await lastTerm.evaluate(term => {
+    const content = term.closest('[aria-label="Output details"]');
+    const value = term.nextElementSibling;
+    const scroller = content && ["auto", "scroll"].includes(getComputedStyle(content).overflowY)
+      ? content : document.scrollingElement;
+    if (!content || value?.tagName !== "DD" || !scroller) throw new Error("the last comparison row is missing a scroll surface");
+    const bounds = () => {
+      const rect = content.getBoundingClientRect();
+      return [Math.max(0, rect.top), Math.min(window.innerHeight, rect.bottom)];
+    };
+    const reveal = (node, last) => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const line = () => [...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0).at(last ? -1 : 0);
+      const initial = line();
+      if (!initial) return false;
+      const [top, bottom] = bounds();
+      scroller.scrollBy({top: (initial.top + initial.bottom - top - bottom) / 2, behavior: "instant"});
+      const [scrolledTop, scrolledBottom] = bounds();
+      const reached = line();
+      return Boolean(reached && reached.top >= scrolledTop - 1 && reached.bottom <= scrolledBottom + 1);
+    };
+    return {canScroll: scroller.scrollHeight > scroller.clientHeight, label: reveal(term, false), endOfValue: reveal(value, true)};
+  });
+  assert.deepEqual(reachability, {canScroll: true, label: true, endOfValue: true}, `${location}: a user-scrollable surface exposes the last label and its value's last line`);
+}
+
+async function assertFeedbackReflow(page, output, testsPanel, idleGeometry, t) {
+  const testsTab = output.getByRole("tab", {name: "Tests", exact: true});
+  const consoleTab = output.getByRole("tab", {name: "Console", exact: true});
+  for (const [index, {width, height, label}] of feedbackViewports.entries()) {
+    await page.setViewportSize({width, height});
+    const location = `${label} ${width}×${height}`;
+    const geometry = await readFeedbackGeometry(output);
+    assert.deepEqual([geometry.width, geometry.height], [width, height], `${location}: actual browser layout viewport`);
+    for (const surface of ["document", "body"]) {
+      const before = idleGeometry[index].horizontal[surface];
+      if (before > 0) t.diagnostic(`${location}: initial ${surface} horizontal overflow=${before}px`);
+      assert.ok(geometry.horizontal[surface] <= before + 1, `${location}: comparison adds no ${surface} horizontal overflow`);
+    }
+    for (const surface of ["output", "content", "panel"]) {
+      assert.ok(geometry.horizontal[surface] <= 1, `${location}: ${surface} has no horizontal overflow`);
+    }
+    assert.deepEqual(geometry.rows.map(row => row.label), ["Input", "Expected", "Actual"], `${location}: all comparison labels are present`);
+    for (const row of geometry.rows) {
+      assert.ok(row.visible && row.fits && row.lines > 1 && row.spill <= 1, `${location}: ${row.label} wraps inside its visible row`);
+    }
+    const [, expected, actual] = geometry.rows;
+    assert.equal(expected.renderedText, JSON.stringify(feedbackExpected), `${location}: Expected renders both spaces between one and two`);
+    assert.equal(actual.renderedText, JSON.stringify(feedbackActual), `${location}: Actual renders one space between one and two`);
+
+    await output.getByRole("button", {name: /^Output/}).focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await output.getByLabel("Output details", {exact: true}).evaluate(node => node === document.activeElement), true,
+      `${location}: Output details remain keyboard reachable from the disclosure`);
+    await page.keyboard.press("Tab");
+    await assertVisibleKeyboardFocus(testsTab, location);
+    await page.keyboard.press("ArrowRight");
+    await assertVisibleKeyboardFocus(consoleTab, location);
+    assert.equal(await consoleTab.getAttribute("aria-selected"), "true");
+    assert.equal(await testsPanel.isVisible(), false);
+    await page.keyboard.press("ArrowLeft");
+    await assertVisibleKeyboardFocus(testsTab, location);
+    assert.equal(await testsTab.getAttribute("aria-selected"), "true");
+
+    await assertLastComparisonRowReachable(output, testsPanel, location);
+  }
+}
+
+async function exerciseThreeCaseFeedback(page, output, testsPanel, consolePanel, testButton, t) {
+  const testsTab = output.getByRole("tab", {name: "Tests", exact: true});
+  const consoleTab = output.getByRole("tab", {name: "Console", exact: true});
+  const assertNoComparison = async label => {
+    assert.equal(await testsPanel.locator("dt").count(), 0, `${label}: old comparison rows are absent`);
+    assert.doesNotMatch(await testsPanel.innerText(), /Passed: 1\/3|Test 2 failed\./, `${label}: old grade is absent`);
+  };
+  const showLogs = async completed => {
+    await consoleTab.click();
+    await assertFeedbackLog(consolePanel, completed);
+    await testsTab.click();
+  };
+  await selectTaskFromCatalogue(page, feedbackTitle);
+  await testsPanel.getByText(/checks 3 test cases/).waitFor({state: "visible"});
+  const idleGeometry = [];
+  for (const {width, height} of feedbackViewports) {
+    await page.setViewportSize({width, height});
+    idleGeometry.push(await readFeedbackGeometry(output));
+  }
+  await page.setViewportSize({width: 768, height: 900});
+
+  const printable = feedbackDraft(`return ${JSON.stringify(feedbackActual)};`);
+  await replaceActiveDraft(page, feedbackStarter, printable);
+  await testButton.click();
+  await assertFeedbackFailure(output, testsPanel, JSON.stringify(feedbackActual));
+  await showLogs(false);
+  await assertFeedbackReflow(page, output, testsPanel, idleGeometry, t);
+  await page.setViewportSize({width: 768, height: 900});
+  await assertFeedbackProgress(page, "In progress");
+
+  const throwing = feedbackDraft("return new Proxy({}, {ownKeys() { throw new Error('local preview control'); }});");
+  await replaceActiveDraft(page, printable, throwing);
+  await testsPanel.getByText("Run code or tests to see output.", {exact: true}).waitFor({state: "visible"});
+  await assertNoComparison("draft edit");
+  await testButton.click();
+  await assertFeedbackFailure(output, testsPanel, "Preview unavailable");
+  await showLogs(false);
+
+  const inspectionDelay = 350;
+  const delayed = feedbackDraft(`return new Proxy({localValue: 'late-preview'}, {ownKeys() {
+    const end = performance.now() + ${inspectionDelay};
+    while (performance.now() < end) {}
+    return ['localValue'];
+  }});`, "const started = performance.now(); while (performance.now() < started + 550) {}");
+  await replaceActiveDraft(page, throwing, delayed);
+  await testButton.click();
+  await assertFeedbackFailure(output, testsPanel, "Preview unavailable");
+  await page.waitForTimeout(inspectionDelay + 100);
+  await assertFeedbackFailure(output, testsPanel, "Preview unavailable");
+  assert.equal(await page.locator("iframe[sandbox]").count(), 0, "the graded fallback settles and removes its worker frame");
+  await showLogs(false);
+
+  await consoleTab.click();
+  await selectTaskFromCatalogue(page, "Output B");
+  assert.equal(await testsTab.getAttribute("aria-selected"), "true", "switching a task from Console restores the selected task's Tests tab");
+  assert.equal(await consolePanel.isVisible(), false);
+  await testsPanel.getByText(/checks 1 test case\b/).waitFor({state: "visible"});
+  await assertNoComparison("task switch");
+  await selectTaskFromCatalogue(page, feedbackTitle);
+  await assertFeedbackFailure(output, testsPanel, "Preview unavailable");
+
+  await Promise.all([
+    page.waitForEvent("worker", {predicate: worker => worker.url().startsWith("blob:null/"), timeout: 5_000}),
+    testButton.click(),
+  ]);
+  await testsPanel.getByText("Running code…", {exact: true}).waitFor({state: "visible"});
+  await page.locator("iframe[sandbox]").waitFor({state: "attached"});
+  await assertNoComparison("pending rerun");
+  const passing = feedbackDraft(`return ${JSON.stringify(feedbackExpected)};`);
+  await replaceActiveDraft(page, delayed, passing);
+  await page.locator("iframe[sandbox]").waitFor({state: "detached"});
+  await testsPanel.getByText("Run code or tests to see output.", {exact: true}).waitFor({state: "visible"});
+  await assertNoComparison("superseded rerun");
+  await testButton.click();
+  await testsPanel.getByText("All tests passed: 3/3", {exact: true}).waitFor({state: "visible"});
+  await page.waitForTimeout(1_800);
+  assert.equal(await testsPanel.getByText("All tests passed: 3/3", {exact: true}).count(), 1, "the superseded result cannot replace the new grade");
+  assert.equal(await textOccurrences(output, "Passed: 3/3"), 1);
+  await assertNoComparison("successful replacement after the old watchdog window");
+  await showLogs(true);
+  await assertFeedbackProgress(page, "Completed");
+}
+
 function renderTaskOutputRecord(record) {
   const sourcePath = path.join(__dirname, "..", "src", "app", "_components", "tasks", "Browser TSX Components", "main", "TaskOutput.tsx");
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cattasks-task-output-contract-"));
@@ -194,7 +450,7 @@ test("TaskOutput rejects invalid test counts while retaining actual terminal mes
   assert.match(cancelled, /Run cancelled\./, "cancelled is distinguishable from pass without executing uncontrolled code");
 });
 
-test("TaskOutput presents only the selected latest runner record through accessible Tests and Console views", {timeout: 20_000}, async () => {
+test("TaskOutput presents only the selected latest runner record through accessible Tests and Console views", {timeout: 45_000}, async t => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 768, height: 900}});
   const page = await context.newPage();
@@ -358,6 +614,8 @@ test("TaskOutput presents only the selected latest runner record through accessi
     assert.match(await testsPanel.innerText(), /\b1\s+(?:tests?|test cases?)\b/i, "switching to the independent one-case task refreshes the visible authoritative count");
     await consoleTab.click();
     assert.match(await consolePanel.innerText(), /(?:\b(?:console|logs?)\b.*\b(?:after|run|test)\b|\b(?:after|run|test)\b.*\b(?:console|logs?)\b)/i, "switching tasks restores selected-task idle Console guidance rather than stale terminal output");
+
+    await exerciseThreeCaseFeedback(page, output, testsPanel, consolePanel, testButton, t);
 
     assert.deepEqual(diagnostics, {console: [], page: [], request: [], response: [], catalogRequests: [`GET ${new URL("/task-catalog.v1.json", baseUrl).href}`]}, "trusted fixture uses one routed catalog request and has no diagnostics");
   } finally {

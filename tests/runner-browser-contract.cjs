@@ -181,9 +181,26 @@ async function withWorker(action) {
   }
 }
 
-function checkWorkerTest(result, requestId, message, passedCount, totalTests) {
+function checkWorkerTest(result, requestId, message, passedCount, totalTests, logs = []) {
   const status = passedCount === totalTests ? "completed" : "test-failed";
-  assert.deepEqual(result, {requestId, status, message, logs: [], passedCount, totalTests}, requestId);
+  const terminal = {requestId, status, message, logs, passedCount, totalTests};
+  if (status === "completed") {
+    assert.deepEqual(result, terminal, requestId);
+    return;
+  }
+
+  const failure = result.failure;
+  assert.ok(failure, `${requestId}: a graded failure exposes its comparison`);
+  const {inputText, expectedText, actualText} = failure;
+  assert.deepEqual(result, {
+    ...terminal,
+    failure: {testNumber: passedCount + 1, inputText, expectedText, actualText},
+  }, requestId);
+  for (const [field, preview] of Object.entries({inputText, expectedText, actualText})) {
+    assert.equal(typeof preview, "string", `${requestId}: ${field} is transported as plain text`);
+    assert.ok(preview.length > 0 && preview.length <= 2_000, `${requestId}: ${field} has a bounded preview`);
+  }
+  return failure;
 }
 
 const getterArray = `return [Object.defineProperty([], 0, {enumerable: true, get() { console.log('array getter called'); return null; }})];`;
@@ -210,6 +227,7 @@ test("CatTasks worker compares only structural JSON results", {timeout: 45_000},
     ["array extra own field", "return Object.assign([null], {extra: 1});", [null]],
     ["array hidden own field", "return Object.defineProperty([null], 'extra', {value: 1});", [null]],
     ["undefined", "return undefined;", null],
+    ["null differs from zero", "return null;", 0],
     ["NaN", "return NaN;", null],
     ["infinity", "return Infinity;", null],
     ["negative infinity", "return -Infinity;", null],
@@ -233,7 +251,18 @@ test("CatTasks worker compares only structural JSON results", {timeout: 45_000},
     }, [...accepted, ...rejected]);
     assert.equal(results.length, accepted.length + rejected.length);
     accepted.forEach(([label], index) => checkWorkerTest(results[index], label, "All tests passed: 1/1", 1, 1));
-    rejected.forEach(([label], index) => checkWorkerTest(results[accepted.length + index], label, "Test 1 failed.", 0, 1));
+    rejected.forEach(([label, , expected], index) => {
+      const failure = checkWorkerTest(results[accepted.length + index], label, "Test 1 failed.", 0, 1);
+      assert.deepEqual(JSON.parse(failure.inputText), [], `${label}: the preview preserves zero positional arguments`);
+      assert.deepEqual(JSON.parse(failure.expectedText), expected, `${label}: the preview identifies the expected value`);
+      if (label === "undefined") {
+        assert.equal(failure.actualText, "undefined", "a missing result is distinct from the expected null");
+      } else if (label === "null differs from zero") {
+        assert.equal(failure.actualText, "null", "an actual null is not labeled as a missing result");
+      } else if (["NaN", "infinity", "negative infinity", "Set", "Date", "nested Map"].includes(label)) {
+        assert.match(failure.actualText, /\[Unsupported\]/, `${label}: unsupported values cannot masquerade as JSON`);
+      }
+    });
 
     const previews = await page.evaluate(async bodies => {
       const reports = [];
@@ -293,14 +322,15 @@ test("CatTasks worker compares only structural JSON results", {timeout: 45_000},
       return reports;
     }, recordCases.map(([label, body, , expected = {}]) => [label, body, expected]));
 
-    assert.deepEqual(recordReports, recordCases.map(([label, , matchesExpected]) => ({
-      tested: {
-        requestId: `test-${label}`, status: matchesExpected ? "completed" : "test-failed",
-        message: matchesExpected ? "All tests passed: 1/1" : "Test 1 failed.",
-        logs: [], passedCount: matchesExpected ? 1 : 0, totalTests: 1,
-      },
-      previewed: {requestId: `run-${label}`, status: "completed", logs: [], matchesExpected},
-    })), "Test and known Run distinguish JSON records from unsupported values with the same fields");
+    assert.equal(recordReports.length, recordCases.length);
+    recordCases.forEach(([label, , matchesExpected, expected = {}], index) => {
+      const {tested, previewed} = recordReports[index];
+      const failure = checkWorkerTest(tested, `test-${label}`,
+        matchesExpected ? "All tests passed: 1/1" : "Test 1 failed.", matchesExpected ? 1 : 0, 1);
+      if (failure) assert.deepEqual(JSON.parse(failure.expectedText), expected, label);
+      assert.deepEqual(previewed, {requestId: `run-${label}`, status: "completed", logs: [], matchesExpected},
+        "Test and known Run distinguish JSON records from unsupported values with the same fields");
+    });
   });
 });
 
@@ -324,6 +354,7 @@ test("CatTasks worker agrees on signed zero in Test and Run", {timeout: 30_000},
         unknown: await run("signed-zero-unknown", {args: [2], tests: [{args: [0], expected: 0}]}),
         asyncValue: await run("promise-run", {args: [0], tests: [{args: [0], expected: 0}], code: "function value() { return Promise.resolve(0); }"}),
         asyncTest: await run("promise-test", {mode: "test", tests: [{args: [0], expected: 0}], code: "async function value() { return 0; }"}),
+        missingEntry: await run("missing-entry-test", {mode: "test", tests: [{args: [0], expected: 0}], code: "function other() { return 0; }"}),
         objectPrototypePromise: await compareWithRecord("promise-object-prototype", "return Object.setPrototypeOf(Promise.resolve({}), Object.prototype);"),
         nullPrototypePromise: await compareWithRecord("promise-null-prototype", "return Object.setPrototypeOf(Promise.resolve({}), null);"),
         nullConstructorPromise: await compareWithRecord("promise-null-constructor", `return ${promiseWithNullConstructor};`, {constructor: null}),
@@ -363,11 +394,11 @@ test("CatTasks worker agrees on signed zero in Test and Run", {timeout: 30_000},
       ["promise-with-nested-function-test", reports.functionFieldPromise.tested],
       ["promise-with-nested-function-known", reports.functionFieldPromise.known],
     ]) {
-      assert.equal(result.requestId, requestId);
-      assert.equal(result.status, "runtime-error", requestId);
-      assert.equal(result.message, "Runtime error: Async solutions are not supported.", requestId);
-      assert.deepEqual(result.logs, [], requestId);
+      assert.deepEqual(result, {requestId, status: "runtime-error", message: "Runtime error: Async solutions are not supported.", logs: []}, requestId);
     }
+    assert.deepEqual(reports.missingEntry, {
+      requestId: "missing-entry-test", status: "runtime-error", message: "Runtime error: Entry point not found: value", logs: [],
+    }, "missing entry point has neither graded counts nor a comparison");
     checkWorkerTest(reports.getterRecord.tested, "record-then-getter-test", "Test 1 failed.", 0, 1);
     assert.equal(reports.getterRecord.known.requestId, "record-then-getter-known");
     assert.equal(reports.getterRecord.known.status, "completed");
@@ -435,9 +466,26 @@ test("CatTasks worker bounds output and recovers from timeout and cancellation",
           for (let i = 0; i < 4; i++) nested = {child: nested};
           return {constructor: null, preview: 'data:' + typeof Error.isError + ':' + 'x'.repeat(3_000), nested};
         }`});
+      const comparison = await run("bounded-test-comparison", {mode: "test", entryPoint: "value",
+        tests: [{args: ["input:" + "i".repeat(3_000)], expected: "expected:" + "e".repeat(3_000)}],
+        code: `function value() {
+          for (let index = 0; index < 45; index += 1) console.log(index + ':' + 'x'.repeat(700));
+          return 'actual:' + 'a'.repeat(3_000);
+        }`});
+      const depth = await run("bounded-test-depth", {mode: "test", entryPoint: "value", tests: [{args: [], expected: 0}],
+        code: `function value() {
+          let record = {get tail() { console.log('deep getter called'); return 'deep-tail'; }};
+          for (let index = 0; index < 8; index += 1) record = {child: record};
+          return record;
+        }`});
+      const nodes = await run("bounded-test-nodes", {mode: "test", entryPoint: "value", tests: [{args: [], expected: 0}],
+        code: `function value() {
+          return Array.from({length: 12}, (_, row) =>
+            Array.from({length: 12}, (_, column) => row === 11 ? 'last-row' : row * 12 + column));
+        }`});
       const timeout = await run("timed-out-test", slow);
       const afterTimeout = document.querySelectorAll("iframe[sandbox]").length;
-      return {logged, displayed, record, timeout, afterTimeout};
+      return {logged, displayed, record, comparison, depth, nodes, timeout, afterTimeout};
     }, slow);
     assert.equal(reports.logged.status, "completed");
     assert.equal(reports.logged.message.length, 500, "oversized terminal report clips at the report cap");
@@ -460,6 +508,20 @@ test("CatTasks worker bounds output and recovers from timeout and cancellation",
     assert.ok(preview, "the ordinary record preview reaches the cap before the nested tail");
     assert.deepEqual(reports.record.logs, [], "previewing the record does not invoke the clipped tail's getter");
     t.diagnostic(`Worker Error.isError is ${preview[1]}`);
+    const expectedLogs = Array.from({length: 40}, (_, index) => `${index}:${"x".repeat(500)}`.slice(0, 500));
+    const clipped = checkWorkerTest(reports.comparison, "bounded-test-comparison", "Test 1 failed.", 0, 1, expectedLogs);
+    for (const [field, prefix] of [["inputText", /^\["input:i/], ["expectedText", /^"expected:e/], ["actualText", /^"actual:a/]]) {
+      assert.match(clipped[field], prefix, `${field} preserves the distinguishable start of its value`);
+      assert.match(clipped[field], /\[Truncated\]/, `${field} explicitly marks missing text within the cap`);
+    }
+    assert.ok(JSON.stringify(reports.comparison).length <= 30_000, "the result remains within the existing total budget");
+    const depth = checkWorkerTest(reports.depth, "bounded-test-depth", "Test 1 failed.", 0, 1);
+    assert.match(depth.actualText, /^\{"child".*\[Truncated\]/, "a compact but deeply nested result stops at the preview depth limit");
+    assert.doesNotMatch(depth.actualText, /tail/, "the deep getter remains beyond the preview depth");
+    const nodes = checkWorkerTest(reports.nodes, "bounded-test-nodes", "Test 1 failed.", 0, 1);
+    assert.match(nodes.actualText, /^\[\[0, *1/);
+    assert.match(nodes.actualText, /\[Truncated\]/, "the display node budget applies even before the text cap");
+    assert.doesNotMatch(nodes.actualText, /last-row/, "the node-limited preview cannot reach the last row");
     assert.deepEqual(reports.timeout, {requestId: "timed-out-test", status: "timeout", message: "Execution timed out.", logs: []});
     assert.equal(reports.afterTimeout, 0);
     const cancelled = await cancelStartedWorker(page, {requestId: "cancelled-test", ...slow});
@@ -600,12 +662,22 @@ test("CatTasks worker preserves each opted-in Test fixture and leaves Run unchan
         noArgs: await test("zero-arguments", "function value(...args) { return args.length; }", [{args: [], expected: 0}]),
         empty: await test("empty-grid", countIslands.replace("function countIslands", "function value"), emptyGrid),
         unmarked: await test("unmarked-mutation", secondArg, runFixture, {}),
+        unmarkedWrong: await test("unmarked-mutation-wrong", `function value(label, options) {
+          options.bounds[0][1] = 9;
+          return 8;
+        }`, runFixture, {}),
         crashed: await test("mutation-before-error", "function value(label, options) { options.marker = false; throw new Error('fixture failure'); }", runFixture),
         timedOut: await test("mutation-before-timeout", slowCode, runFixture),
       };
     }, {mergeIntervals, countIslands, runFixture, slowCode});
-    checkWorkerTest(results.altered, "changed-second-argument", "Test 2 failed: input was modified.", 1, 3);
-    checkWorkerTest(results.repeat, "repeat-before-original-run", "Test 2 failed: input was modified.", 1, 3);
+    for (const [result, requestId] of [[results.altered, "changed-second-argument"], [results.repeat, "repeat-before-original-run"]]) {
+      const failure = checkWorkerTest(result, requestId, "Test 2 failed: input was modified.", 1, 3);
+      assert.deepEqual(JSON.parse(failure.inputText), ["change", {bounds: [[1, 3]], marker: true}], "the original positional tuple survives an opted-in mutation");
+      assert.deepEqual([failure.expectedText, failure.actualText], ["7", "7"], "equal answers do not conceal an opted-in mutation failure");
+    }
+    const unmarkedWrong = checkWorkerTest(results.unmarkedWrong, "unmarked-mutation-wrong", "Test 1 failed.", 0, 1);
+    assert.deepEqual(JSON.parse(unmarkedWrong.inputText), ["change", {bounds: [[1, 3]], marker: true}], "an unmarked wrong answer still previews the pre-call input");
+    assert.deepEqual([unmarkedWrong.expectedText, unmarkedWrong.actualText], ["7", "8"]);
     assert.equal(results.originalRun.status, "completed");
     assert.deepEqual(JSON.parse(results.originalRun.run?.inputText), ["change", {bounds: [[1, 3]], marker: true}]);
     assert.deepEqual([results.originalRun.run?.actualText, results.originalRun.run?.expectedText, results.originalRun.run?.matchesExpected], ["7", "7", true]);
@@ -864,8 +936,14 @@ test("CatTasks isolates Product Except Self grading across published zero cases"
 
     assert.equal(task.tests.length, 5, "the published task supplies all five grading cases");
     assert.deepEqual(results.correct, {requestId: "product-correct", status: "completed", message: "All tests passed: 5/5", logs: [], passedCount: 5, totalTests: 5}, "a correct array implementation passes every published Product Except Self case");
-    assert.deepEqual(results.divisionOnly, {requestId: "product-division", status: "test-failed", message: "Test 4 failed.", logs: [], passedCount: 3, totalTests: 5}, "the first zero case rejects division-only code while preserving the structured count");
-    assert.deepEqual(results.singleZeroOnly, {requestId: "product-single-zero", status: "test-failed", message: "Test 5 failed.", logs: [], passedCount: 4, totalTests: 5}, "the multiple-zero case rejects code that only handles one zero while preserving the structured count");
+    const firstZero = checkWorkerTest(results.divisionOnly, "product-division", "Test 4 failed.", 3, 5);
+    assert.deepEqual(JSON.parse(firstZero.inputText), [[0, 2]], "the first zero case rejects division-only code on the first zero tuple");
+    assert.deepEqual(JSON.parse(firstZero.expectedText), [2, 0]);
+    assert.match(firstZero.actualText, /\[Unsupported\]/, "the non-JSON quotient cannot resemble the expected numeric array");
+    const multipleZeros = checkWorkerTest(results.singleZeroOnly, "product-single-zero", "Test 5 failed.", 4, 5);
+    assert.deepEqual(JSON.parse(multipleZeros.inputText), [[0, 0, 2]], "the multiple-zero case rejects code that only handles one zero");
+    assert.deepEqual(JSON.parse(multipleZeros.expectedText), [0, 0, 0]);
+    assert.deepEqual(JSON.parse(multipleZeros.actualText), [2, 2, 0]);
     assert.equal(results.frames, 0, "each direct isolated runner attempt removes its sandbox frame");
     assert.deepEqual(catalogRequests, ["GET"], "the public page performs one catalogue request before the direct runner checks");
     assert.deepEqual({consoleErrors, pageErrors, requestFailures, httpFailures}, {consoleErrors: [], pageErrors: [], requestFailures: [], httpFailures: []}, "the published runner regression has clean browser diagnostics");
