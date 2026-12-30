@@ -258,7 +258,7 @@
       "id": "ct-js-07",
       "slug": "two-sum",
       "title": "Two Sum",
-      "description": "Given number array numbers and number target, return indexes of the first discovered pair whose values sum to target, or [] when no pair exists. Examples: twoSum([2,7,11,15],9) returns [0,1]; twoSum([1,2],9) returns [].",
+      "description": "Given number array numbers and number target, return indexes of the first discovered pair whose values sum to target, or [] when no pair exists. Use the smallest right index that forms a pair and the latest earlier index that matches it. Examples: twoSum([2,7,11,15],9) returns [0,1]; twoSum([1,2],9) returns [].",
       "entryPoint": "twoSum",
       "starterCode": "function twoSum(numbers, target) {\n  // Return matching indexes or an empty array.\n}\n",
       "solution": "function twoSum(numbers, target) {\n  const seen = new Map();\n  for (let i = 0; i < numbers.length; i++) {\n    const need = target - numbers[i];\n    if (seen.has(need)) return [seen.get(need), i];\n    seen.set(numbers[i], i);\n  }\n  return [];\n}\n",
@@ -287,6 +287,34 @@
             9
           ],
           "expected": []
+        },
+        {
+          "args": [
+            [
+              3,
+              3
+            ],
+            6
+          ],
+          "expected": [
+            0,
+            1
+          ]
+        },
+        {
+          "args": [
+            [
+              1,
+              2,
+              3,
+              4
+            ],
+            5
+          ],
+          "expected": [
+            1,
+            2
+          ]
         }
       ],
       "hints": [
@@ -1048,6 +1076,26 @@
             2,
             false
           ]
+        },
+        {
+          "args": [
+            [
+              [
+                "pop"
+              ],
+              [
+                "peek"
+              ],
+              [
+                "isEmpty"
+              ]
+            ]
+          ],
+          "expected": [
+            null,
+            null,
+            true
+          ]
         }
       ],
       "hints": [
@@ -1103,6 +1151,26 @@
             "a",
             "a",
             1
+          ]
+        },
+        {
+          "args": [
+            [
+              [
+                "dequeue"
+              ],
+              [
+                "peek"
+              ],
+              [
+                "size"
+              ]
+            ]
+          ],
+          "expected": [
+            null,
+            null,
+            0
           ]
         }
       ],
@@ -1647,7 +1715,10 @@
       "solution": "function hasCycle(nodes, head) {\n  const nextOf = (index) => {\n    if (!Number.isInteger(index) || index < 0 || index >= nodes.length) return null;\n    const next = nodes[index].next;\n    return next === null || (Number.isInteger(next) && next >= 0 && next < nodes.length) ? next : null;\n  };\n  let slow = nextOf(head);\n  let fast = nextOf(nextOf(head));\n  while (slow !== null && fast !== null) {\n    if (slow === fast) return true;\n    slow = nextOf(slow);\n    fast = nextOf(nextOf(fast));\n  }\n  return false;\n}\n",
       "tests": [
         {"args":[[{"value":1,"next":1},{"value":2,"next":0}],0],"expected":true},
-        {"args":[[{"value":1,"next":null}],0],"expected":false}
+        {"args":[[{"value":1,"next":null}],0],"expected":false},
+        {"args":[[{"value":1,"next":0}],0],"expected":true},
+        {"args":[[{"value":0,"next":1},{"value":1,"next":2},{"value":2,"next":1}],0],"expected":true},
+        {"args":[[{"value":7,"next":1},{"value":7,"next":null}],0],"expected":false}
       ],
       "hints": [
         "Use indices rather than object references so the input stays JSON-safe.",
@@ -1760,7 +1831,8 @@
       "solution": "function isValidBST(tree) {\n  const visit = (index, lower, upper) => {\n    if (index >= tree.length || tree[index] === null) return true;\n    const value = tree[index];\n    if (value <= lower || value >= upper) return false;\n    return visit(index * 2 + 1, lower, value) && visit(index * 2 + 2, value, upper);\n  };\n  return visit(0, -Infinity, Infinity);\n}\n",
       "tests": [
         {"args":[[2,1,3]],"expected":true},
-        {"args":[[5,1,4,null,null,3,6]],"expected":false}
+        {"args":[[5,1,4,null,null,3,6]],"expected":false},
+        {"args":[[10,5,15,null,null,6,20]],"expected":false}
       ],
       "hints": [
         "A node must satisfy bounds inherited from every ancestor, not only its parent.",
@@ -2070,7 +2142,8 @@
       "solution": "function lruTranscript(capacity, ops) {\n  if (!Number.isInteger(capacity) || capacity < 0) return [];\n  const nodes = new Map();\n  const head = {key: null, value: null};\n  const tail = {key: null, value: null};\n  head.next = tail; tail.prev = head;\n  const remove = (node) => { node.prev.next = node.next; node.next.prev = node.prev; };\n  const append = (node) => { node.prev = tail.prev; node.next = tail; tail.prev.next = node; tail.prev = node; };\n  const results = [];\n  for (const operation of ops) {\n    if (operation[0] === 'get') {\n      const node = nodes.get(operation[1]);\n      if (!node) results.push(-1);\n      else { remove(node); append(node); results.push(node.value); }\n    } else if (operation[0] === 'put') {\n      if (capacity > 0) {\n        let node = nodes.get(operation[1]);\n        if (node) { node.value = operation[2]; remove(node); }\n        else { node = {key: operation[1], value: operation[2]}; nodes.set(node.key, node); }\n        append(node);\n        if (nodes.size > capacity) { const oldest = head.next; remove(oldest); nodes.delete(oldest.key); }\n      }\n      results.push(null);\n    } else results.push(null);\n  }\n  return results;\n}\n",
       "tests": [
         {"args":[2,[["put",1,1],["put",2,2],["get",1],["put",3,3],["get",2]]],"expected":[null,null,1,null,-1]},
-        {"args":[0,[["put",1,1],["get",1]]],"expected":[null,-1]}
+        {"args":[0,[["put",1,1],["get",1]]],"expected":[null,-1]},
+        {"args":[2,[["put",1,10],["put",2,20],["put",1,11],["put",3,30],["get",2],["get",1]]],"expected":[null,null,null,null,-1,11]}
       ],
       "hints": [
         "A Map can locate a key, but it cannot by itself express recency updates efficiently.",

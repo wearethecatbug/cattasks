@@ -93,6 +93,147 @@ function invokeCuratedReference(task, args) {
   return JSON.parse(JSON.stringify({result: context.__result, args: context.__args}));
 }
 
+function stackWithUndefinedEmptyReads(operations) {
+  const stack = [];
+  return operations.map(([operation, value]) => {
+    if (operation === "pop") return stack.pop();
+    if (operation === "peek") return stack.at(-1);
+    if (operation === "isEmpty") return stack.length === 0;
+    stack.push(value);
+    return null;
+  });
+}
+
+function queueWithNegativeEmptySentinel(operations) {
+  const queue = [];
+  return operations.map(([operation, value]) => {
+    if (operation === "dequeue") return queue.shift() ?? -1;
+    if (operation === "peek") return queue[0] ?? -1;
+    if (operation === "size") return queue.length;
+    queue.push(value);
+    return null;
+  });
+}
+
+function twoSumReusingIndex(numbers, target) {
+  for (const [right, value] of numbers.entries()) {
+    const left = numbers.findIndex((candidate, index) => index <= right && candidate + value === target);
+    if (left !== -1) return [left, right];
+  }
+  return [];
+}
+
+function twoSumIgnoringDuplicates(numbers, target) {
+  for (const [right, value] of numbers.entries()) {
+    if (numbers.indexOf(value) !== right) continue;
+    const left = numbers.findIndex((candidate, index) => index < right && candidate + value === target);
+    if (left !== -1) return [left, right];
+  }
+  return [];
+}
+
+function twoSumChoosingOuterPair(numbers, target) {
+  for (const [left, value] of numbers.entries()) {
+    const right = numbers.findIndex((candidate, index) => index > left && value + candidate === target);
+    if (right !== -1) return [left, right];
+  }
+  return [];
+}
+
+function walkLinks(nodes, head) {
+  const visited = [];
+  // A repeat must occur within node count + 1 visits if the chain never reaches null.
+  for (let index = head; index !== null && visited.length <= nodes.length; index = nodes[index].next) {
+    visited.push(index);
+  }
+  return visited;
+}
+
+function cycleIgnoringSingleNode(nodes, head) {
+  return nodes.length > 1 && walkLinks(nodes, head).length > nodes.length;
+}
+
+function cycleOnlyReturningToHead(nodes, head) {
+  return walkLinks(nodes, head).slice(1).includes(head);
+}
+
+function cycleComparingValues(nodes, head) {
+  const values = walkLinks(nodes, head).map(index => nodes[index].value);
+  return new Set(values).size < values.length;
+}
+
+function bstCheckingOnlyChildren(tree) {
+  return tree.every((value, index) => {
+    const left = tree[2 * index + 1] ?? null;
+    const right = tree[2 * index + 2] ?? null;
+    return value === null || ((left === null || left < value) && (right === null || right > value));
+  });
+}
+
+function lruWithoutOverwriteRefresh(capacity, operations) {
+  const cache = new Map();
+  return operations.map(([operation, key, value]) => {
+    if (operation === "get") {
+      if (!cache.has(key)) return -1;
+      const stored = cache.get(key);
+      cache.delete(key);
+      cache.set(key, stored);
+      return stored;
+    }
+    cache.set(key, value); // On overwrite, Map.set leaves the key in its old position.
+    if (cache.size > capacity) cache.delete(cache.keys().next().value);
+    return null;
+  });
+}
+
+function assertAppendedLearningCases(tasks) {
+  const exercises = [
+    ["ct-js-07", 2, [
+      {args: [[3, 3], 6], expected: [0, 1], wrong: [twoSumReusingIndex, twoSumIgnoringDuplicates]},
+      {args: [[1, 2, 3, 4], 5], expected: [1, 2], wrong: [twoSumChoosingOuterPair]},
+    ]],
+    ["ct-js-22", 1, [
+      {args: [[["pop"], ["peek"], ["isEmpty"]]], expected: [null, null, true], wrong: [stackWithUndefinedEmptyReads]},
+    ]],
+    ["ct-js-23", 1, [
+      {args: [[["dequeue"], ["peek"], ["size"]]], expected: [null, null, 0], wrong: [queueWithNegativeEmptySentinel]},
+    ]],
+    ["ct-js-35", 2, [
+      {args: [[{value: 1, next: 0}], 0], expected: true, wrong: [cycleIgnoringSingleNode]},
+      {args: [[{value: 0, next: 1}, {value: 1, next: 2}, {value: 2, next: 1}], 0], expected: true, wrong: [cycleOnlyReturningToHead]},
+      {args: [[{value: 7, next: 1}, {value: 7, next: null}], 0], expected: false, wrong: [cycleComparingValues]},
+    ]],
+    ["ct-js-39", 2, [
+      {args: [[10, 5, 15, null, null, 6, 20]], expected: false, wrong: [bstCheckingOnlyChildren]},
+    ]],
+    ["ct-js-50", 2, [
+      {
+        args: [2, [["put", 1, 10], ["put", 2, 20], ["put", 1, 11], ["put", 3, 30], ["get", 2], ["get", 1]]],
+        expected: [null, null, null, null, -1, 11],
+        wrong: [lruWithoutOverwriteRefresh],
+      },
+    ]],
+  ];
+
+  for (const [id, priorCount, additions] of exercises) {
+    const task = tasks.find(candidate => candidate.id === id);
+    assert.ok(task, `${id} is present in the published catalogue`);
+    const prior = task.tests.slice(0, priorCount);
+    const appended = task.tests.slice(priorCount);
+    assert.deepEqual(appended, additions.map(({args, expected}) => ({args, expected})), `${id} appends the approved JSON tuples in order`);
+
+    for (const [index, {wrong}] of additions.entries()) {
+      const {args, expected} = appended[index];
+      for (const solution of wrong) {
+        for (const [priorIndex, testCase] of prior.entries()) {
+          assert.deepEqual(solution(...structuredClone(testCase.args)), testCase.expected, `${id} ${solution.name} passes prior case ${priorIndex + 1}`);
+        }
+        assert.notDeepEqual(solution(...structuredClone(args)), expected, `${id} appended case ${index + 1} rejects ${solution.name}`);
+      }
+    }
+  }
+}
+
 test("catalog parser preserves JSON transport values, including zero-argument cases", () => {
   const values = ["quoted text", true, false, null, [0, {nested: ["value", null]}], {deep: {zero: 0}}];
   const parsed = parseTaskCatalog(validCatalog({tests: [{args: [], expected: null}, {args: values, expected: {ok: true, values}}]}));
@@ -191,7 +332,9 @@ test("built-in catalogue validates and projects exactly the three input-preservi
   assert.deepEqual(metadata(raw.tasks), expected, "published opt-in is exact and explicit");
   assert.deepEqual(metadata(parseTaskCatalog(raw).tasks), expected, "the parser retains only explicit opt-in metadata");
   await withFetch(async () => ({ok: true, json: async () => raw}), async () => {
-    assert.deepEqual(metadata(await loadBuiltinTaskCatalog()), expected, "the production loader projects the same metadata");
+    const loaded = await loadBuiltinTaskCatalog();
+    assert.deepEqual(metadata(loaded), expected, "the production loader projects the same metadata");
+    assertAppendedLearningCases(loaded);
   });
 
   const withoutOptIn = structuredClone(raw);

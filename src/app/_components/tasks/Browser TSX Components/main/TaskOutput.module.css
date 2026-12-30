@@ -112,6 +112,7 @@
 .runDetails div { display: grid; grid-template-columns: minmax(74px, max-content) minmax(0, 1fr); gap: 12px; }
 .runDetails dt { color: var(--cattasks-muted-ink); }
 .runDetails dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.failureDetails dd { white-space: break-spaces; }
 
 @media (min-width: 601px) {
     .outputPanel {
