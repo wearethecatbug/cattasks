@@ -1,18 +1,27 @@
 'use client';
 import React, {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import type {CatalogTask} from '../catalog/taskCatalog';
-import {getTaskCatalogueRows, type TaskCatalogueRow} from '../catalog/taskCatalogueRows';
-import {appendCustomTasks, getCustomTaskExport, loadCustomTasks} from '../customTasks/customTaskStorage';
+import {getTaskCatalogueRows, type TaskCatalogueRow, type TaskProgressStatus} from '../catalog/taskCatalogueRows';
+import {accessLearningData, appendCustomTasks, getCustomTaskExport, LAST_LEARNING_TASK_KEY, learningTaskKey, loadCustomTasks} from '../customTasks/customTaskStorage';
 import {exportCustomTasks as serializeCustomTasks, preflightCustomTaskImport} from '../customTasks/customTaskTransfer';
 import type {CustomTaskRecord, CustomTaskResult} from '../customTasks/customTaskTypes';
 import {useTasksArr} from '../hooks/UseTasks';
 import {
     beginTaskRun,
+    changeTaskDraftBranch,
     clearTaskSelection,
     completeTaskRun,
     createTaskWorkspaceState,
     hasMeaningfulTaskDraft,
     hydrateTaskDraft,
+    isFullTestPass,
+    matchesCompletion,
+    readTaskLearningRecord,
+    taskCodeDigest,
+    taskTestContract,
+    type CompletionIdentity,
+    type LearningProgress,
+    type TaskLearningRecord,
     type ContentTab,
     type TaskRunRecord,
     type TaskRunToken,
@@ -22,16 +31,21 @@ import {
     setTaskDraft as setTaskDraftState,
 } from './taskWorkspaceState';
 import type {IsolatedTaskResult} from '../lib/IsolatedTaskRunner';
+import {exportLearningBackup, previewLearningRestore, restoreLearningBackup, type LearningBackupExport, type LearningBackupPayload, type LearningRestorePreview} from '../learningData/learningDataTransfer';
 import {
     getTaskDraftOwner,
     getTaskIdFromDraftStorageKey,
+    hasUntouchedStarter,
     isSameDraftVersion,
     readTaskDraft,
+    readTaskDraftFacts,
     rememberTaskDraftVersion,
     writeTaskDraft,
+    withTaskDraftLocks,
     type DraftReplacementPolicy,
     type DraftStorageState,
     type TaskDraftReadResult,
+    type TaskDraftFacts,
     type TaskDraftVersion,
 } from './taskDraftStorage';
 
@@ -44,10 +58,42 @@ type TaskDraftSession = {
     base: TaskDraftVersion | null;
     replacementPolicy: DraftReplacementPolicy;
     versions: readonly TaskDraftVersion[];
+    lastReadRecord?: TaskLearningRecord;
     pending: string | null;
     request: AbortController | null;
     storage: DraftStorageState;
+    write?: Promise<void>;
 };
+
+type ProgressIssue = {readonly taskId: string; readonly blocked?: true; readonly retry?: () => Promise<void>};
+type PreparedTest = {
+    readonly contract: string;
+    readonly suspended?: CompletionIdentity;
+    readonly fenced: boolean;
+    readonly previousTestId?: string;
+    readonly previousPendingId?: string;
+};
+type ActiveTest = {
+    readonly id: string;
+    readonly task: CatalogTask;
+    readonly token: TaskRunToken;
+    readonly code: string;
+    readonly abort: () => void;
+    prepared: Promise<PreparedTest | null>;
+    acceptedAt?: number;
+};
+
+type TaskDraftProjection = {
+    readonly record?: TaskLearningRecord;
+    readonly selected: TaskDraftReadResult;
+};
+
+type DurableTaskView = TaskDraftProjection & {
+    readonly task: CatalogTask;
+    readonly status: TaskProgressStatus;
+};
+type LearningChange = {readonly kind: 'task'; readonly id: string} | {readonly kind: 'pointer' | 'restore'};
+type TaskSelectionCommit = (isCurrent: () => boolean) => void;
 
 type TaskContextValue = {
     tasks: readonly CatalogTask[];
@@ -57,18 +103,33 @@ type TaskContextValue = {
     selectedId: string | null;
     selectedTask: CatalogTask | null;
     selectedWorkspace: TaskWorkspace | null;
-    selectTask: (id: string) => void;
+    selectTask: (id: string, beforeCommit?: TaskSelectionCommit) => void;
     selectPreviousTask: () => void;
     selectNextTask: () => void;
+    previousTaskDisabled: boolean;
+    nextTaskDisabled: boolean;
     activeContentTab: ContentTab;
     selectContentTab: (tab: ContentTab) => void;
     setSelectedDraft: (draft: string, taskId?: string) => boolean;
     selectedDraftStorage: DraftStorageState;
+    selectedDraftBase: TaskDraftVersion | null;
     selectedDraftVersions: readonly TaskDraftVersion[];
     persistSelectedDraft: () => void;
     selectDraftVersion: (version: TaskDraftVersion) => boolean;
-    beginSelectedRun: (mode: TaskRunRecord['mode']) => TaskRunToken | null;
+    beginSelectedRun: (mode: TaskRunRecord['mode'], requestId: string, code: string, abort: () => void) => Promise<TaskRunToken | null>;
+    cancelRun: (token?: TaskRunToken) => void;
     completeRun: (token: TaskRunToken, result: IsolatedTaskResult) => void;
+    continueTask: CatalogTask | null;
+    pointerSessionOnly: boolean;
+    progressIssue: ProgressIssue | null;
+    retryProgress: () => void;
+    learningReadError: boolean;
+    retryLearningRead: () => void;
+    learningRevision: number;
+    hasSessionOnlyLearning: boolean;
+    buildLearningBackup: () => Promise<LearningBackupExport>;
+    previewLearningBackup: (payload: LearningBackupPayload) => Promise<LearningRestorePreview>;
+    applyLearningBackup: (preview: LearningRestorePreview, payload: LearningBackupPayload, signal: AbortSignal) => Promise<'restored' | 'changed'>;
     customTasks: readonly CustomTaskRecord[];
     customStorageError: string | null;
     customStorageReady: boolean;
@@ -80,8 +141,13 @@ type TaskContextValue = {
 };
 
 const TaskContext = createContext<TaskContextValue | undefined>(undefined);
-const modulo = (value: number, divisor: number) => ((value % divisor) + divisor) % divisor;
 const EMPTY_DRAFT_VIEW: TaskDraftView = {storage: {kind: 'ready'}, versions: []};
+
+function adjacentTasks(tasks: readonly CatalogTask[], selectedId: string | null, pendingId: string | null) {
+    const pendingIndex = tasks.findIndex(task => task.id === pendingId);
+    const index = pendingIndex === -1 ? tasks.findIndex(task => task.id === selectedId) : pendingIndex;
+    return {previous: tasks[index - 1], next: tasks[index + 1]};
+}
 
 function hasPendingDrafts(sessions: ReadonlyMap<string, TaskDraftSession>): boolean {
     for (const session of sessions.values()) {
@@ -94,11 +160,78 @@ function hasSavedDraftProgress(task: CatalogTask, restored: TaskDraftReadResult)
     return restored.kind === 'found' && hasMeaningfulTaskDraft(restored.draft, task.starterCode);
 }
 
+const LEARNING_CHANNEL = 'cattasks.learning-data.v1';
+
+function identityFor(task: CatalogTask, code: string, contract: string, digest: string, facts: TaskDraftFacts,
+                     session?: TaskDraftSession): CompletionIdentity | undefined {
+    const {selected} = facts;
+    if (selected.kind === 'found') {
+        if (selected.draft !== code || session && !isSameDraftVersion(session.base, selected.version)) return undefined;
+        return {contract, code: digest, revision: selected.version.revision};
+    }
+    return code === task.starterCode && !session?.base && !session?.pending && hasUntouchedStarter(facts)
+        ? {contract, code: digest} : undefined;
+}
+
+function readLearningTask(id: string) {
+    const key = learningTaskKey(id);
+    return accessLearningData([key], values => readTaskLearningRecord(values.get(key)));
+}
+
+async function projectLearning(task: CatalogTask, record?: TaskLearningRecord): Promise<DurableTaskView> {
+    const facts = readTaskDraftFacts(task.id, record?.recovery);
+    const progress = record?.progress;
+    const {selected} = facts;
+    let status: TaskProgressStatus = hasSavedDraftProgress(task, selected) || progress?.pending ||
+        progress?.attempted || progress?.lastPracticeAt !== undefined ? 'In progress' : 'Not started';
+    if (progress?.completion && !progress.pending) {
+        const code = selected.kind === 'found' ? selected.draft : task.starterCode;
+        const [contract, digest] = await Promise.all([taskTestContract(task), taskCodeDigest(code)]);
+        if (matchesCompletion(progress.completion, identityFor(task, code, contract, digest, facts))) status = 'Completed';
+    }
+    return {task, status, record, selected};
+}
+
+function updateLearningProgress(
+    id: string, update: (progress: LearningProgress, record: TaskLearningRecord) => LearningProgress,
+): Promise<LearningProgress> {
+    const key = learningTaskKey(id);
+    return accessLearningData([key], (values, put) => {
+        const record = readTaskLearningRecord(values.get(key)) ?? {};
+        const previous = record.progress ?? {};
+        const progress = update(previous, record);
+        if (progress !== previous) put(key, {...record, progress});
+        return progress;
+    }, {write: true});
+}
+
 export function TaskProvider({children}: { children: React.ReactNode }) {
     const {tasks, error: catalogError, retry: retryCatalog} = useTasksArr();
     const [workspaceState, setWorkspaceState] = useState<TaskWorkspaceState>(createTaskWorkspaceState);
     const [draftViews, setDraftViews] = useState<ReadonlyMap<string, TaskDraftView>>(new Map());
     const [savedDraftProgress, setSavedDraftProgress] = useState<ReadonlySet<string>>(() => new Set());
+    const [durableViews, setDurableViews] = useState<ReadonlyMap<string, DurableTaskView>>(() => new Map());
+    const [learningReadError, setLearningReadError] = useState(false);
+    const [initialReadError, setInitialReadError] = useState(false);
+    const [learningRevision, setLearningRevision] = useState(0);
+    const [lastTaskId, setLastTaskId] = useState<string | null>(null);
+    const [pointerSessionOnly, setPointerSessionOnly] = useState(false);
+    const [pendingSelectionId, setPendingSelectionId] = useState<string | null>(null);
+    const [progressIssues, setProgressIssues] = useState<ReadonlyMap<string, ProgressIssue>>(() => new Map());
+    const activeTest = useRef<ActiveTest | null>(null);
+    const cancelledTests = useRef(new Map<string, ActiveTest>());
+    const latestTests = useRef(new Map<string, string>());
+    const learningChannel = useRef<BroadcastChannel | null>(null);
+    const readGeneration = useRef(0);
+    const viewGeneration = useRef(0);
+    const viewRequests = useRef(new Map<string, number>());
+    const onLearningChange = useRef<(change: LearningChange) => void>(() => undefined);
+    const selectionRequest = useRef(0);
+    const pendingSelectionIdRef = useRef<string | null>(null);
+    const failedInitialRead = useRef<string | null>(null);
+    const pointerWrite = useRef(0);
+    const pointerRead = useRef(0);
+    const pointerOverride = useRef(false);
     const draftSessions = useRef(new Map<string, TaskDraftSession>());
     const workspaceStateRef = useRef(workspaceState);
     const [customTasks, setCustomTasks] = useState<readonly CustomTaskRecord[]>([]);
@@ -133,9 +266,33 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         ? workspaceState.workspaces.get(selectedTask.id) ?? {draft: selectedTask.starterCode, draftGeneration: 0, runGeneration: 0}
         : null;
     const selectedDraftView = (selectedTask && draftViews.get(selectedTask.id)) || EMPTY_DRAFT_VIEW;
+    const continueTask = lastTaskId && lastTaskId !== workspaceState.selectedId
+        ? allTasks.find(task => task.id === lastTaskId && (builtInIds.has(task.id) || customStorageReady)) ?? null
+        : null;
+    const durableStatus = useMemo(() => {
+        const statuses = new Map<string, TaskProgressStatus>();
+        for (const task of allTasks) {
+            const {id} = task;
+            const view = durableViews.get(id);
+            if (!view || view.task !== task) continue;
+            const workspace = workspaceState.workspaces.get(id);
+            const session = draftSessions.current.get(id);
+            const sameBranch = view.selected.kind === 'found' ? isSameDraftVersion(session?.base, view.selected.version) : !session?.base;
+            // A Run preserves only verified durable completion. Other Run status comes from live practice.
+            if (!workspace) {
+                const editorHasDifferentBranch = id === workspaceState.selectedId && !sameBranch;
+                statuses.set(id, editorHasDifferentBranch && view.status === 'Completed' ? 'In progress' : view.status);
+            } else if (workspace.draftGeneration === 0 && !workspace.hasStartedTest && sameBranch &&
+                workspace.draft === (view.selected.kind === 'found' ? view.selected.draft : task.starterCode) &&
+                (workspace.runGeneration === 0 || view.status === 'Completed')) {
+                statuses.set(id, view.status);
+            }
+        }
+        return statuses;
+    }, [allTasks, durableViews, workspaceState]);
     const catalogueRows = useMemo(
-        () => getTaskCatalogueRows(allTasks, workspaceState, customTopics, savedDraftProgress),
-        [allTasks, customTopics, savedDraftProgress, workspaceState],
+        () => getTaskCatalogueRows(allTasks, workspaceState, customTopics, savedDraftProgress, durableStatus),
+        [allTasks, customTopics, durableStatus, savedDraftProgress, workspaceState],
     );
 
     const enqueueStorageOperation = useCallback(<T,>(operation: () => Promise<T>): Promise<T> => {
@@ -149,6 +306,93 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         setWorkspaceState(nextState);
     }, []);
 
+    const publishLearningChange = useCallback((change: LearningChange) => {
+        onLearningChange.current(change);
+        learningChannel.current?.postMessage(change);
+    }, []);
+
+    const setProgressIssue = useCallback((id: string, issue?: ProgressIssue, blockedOnly = false) => {
+        setProgressIssues(current => {
+            if (!issue && !current.has(id)) return current;
+            if (blockedOnly && !current.get(id)?.blocked) return current;
+            const next = new Map(current);
+            if (issue) next.set(id, issue);
+            else next.delete(id);
+            return next;
+        });
+    }, []);
+
+    const settleTest = useCallback(async (attempt: ActiveTest, outcome: 'pass' | 'failure' | 'cancelled') => {
+        const prepared = await attempt.prepared;
+        if (!prepared || !prepared.fenced && outcome === 'cancelled') {
+            if (cancelledTests.current.get(attempt.task.id) === attempt) cancelledTests.current.delete(attempt.task.id);
+            return;
+        }
+        const {task, token, code, id} = attempt;
+        const session = draftSessions.current.get(task.id);
+        const settle = async () => {
+            if (outcome === 'pass') await session?.write;
+            const latestTask = tasksRef.current.find(item => item.id === task.id) ?? customTasksRef.current.find(item => item.id === task.id);
+            const contract = latestTask ? await taskTestContract({...latestTask, ordinal: 0}) : undefined;
+            const digest = await taskCodeDigest(code);
+            await withTaskDraftLocks([task.id], () => updateLearningProgress(task.id, (progress, record) => {
+                // Cancellation follows the original durable fence, even after a different task opens.
+                if (prepared.fenced ? progress.pending?.id !== id :
+                    progress.pending?.id !== prepared.previousPendingId || progress.testId !== prepared.previousTestId) return progress;
+                const workspace = workspaceStateRef.current.workspaces.get(task.id);
+                const sameGeneration = (workspace?.draftGeneration ?? 0) === token.draftGeneration && contract === prepared.contract;
+                let identity: CompletionIdentity | undefined;
+                if (outcome !== 'failure' && sameGeneration && contract !== undefined) {
+                    const facts = readTaskDraftFacts(task.id, record.recovery);
+                    identity = identityFor(task, code, contract, digest, facts, session);
+                }
+                if (outcome === 'pass' && sameGeneration && !identity) throw new Error('The tested draft has not been saved.');
+                const suspended = progress.pending?.suspended;
+                const completion = outcome === 'pass' ? identity :
+                    outcome === 'cancelled' && matchesCompletion(suspended, identity) ? suspended : undefined;
+                const lastPracticeAt = attempt.acceptedAt === undefined ? progress.lastPracticeAt :
+                    Math.max(progress.lastPracticeAt ?? 0, attempt.acceptedAt);
+                return {...progress, lastPracticeAt, testId: id, pending: undefined, completion};
+            }));
+            if (latestTests.current.get(task.id) === id) setProgressIssue(task.id);
+            if (cancelledTests.current.get(task.id) === attempt) cancelledTests.current.delete(task.id);
+            publishLearningChange({kind: 'task', id: task.id});
+        };
+        const retry = async () => {
+            try {
+                await settle();
+            } catch {
+                if (latestTests.current.get(task.id) === id) setProgressIssue(task.id, {taskId: task.id, retry});
+            }
+        };
+        await retry();
+    }, [publishLearningChange, setProgressIssue]);
+
+    const revokeTest = useCallback((defer = false, token?: TaskRunToken) => {
+        const attempt = activeTest.current;
+        if (!attempt || token && token !== attempt.token) return null;
+        activeTest.current = null;
+        cancelledTests.current.set(attempt.task.id, attempt);
+        attempt.abort();
+        if (!defer) void settleTest(attempt, 'cancelled');
+        return attempt;
+    }, [settleTest]);
+
+    const cancelRun = useCallback((token?: TaskRunToken) => {
+        revokeTest(false, token);
+    }, [revokeTest]);
+
+    const updatePendingSelection = useCallback((id: string | null) => {
+        // Keep activation current before React renders the corresponding button availability.
+        pendingSelectionIdRef.current = id;
+        setPendingSelectionId(id);
+    }, []);
+
+    const cancelSelectionRequest = useCallback(() => {
+        selectionRequest.current += 1;
+        updatePendingSelection(null);
+    }, [updatePendingSelection]);
+
     // Failed storage reads invalidate the projection, but workspace history stays inert until the normal session reset.
     const quarantineCustomTasks = useCallback((message: string, recoveryRaw: string | null) => {
         const removedCustomIds = new Set(customTasksRef.current.map(task => task.id));
@@ -159,11 +403,15 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         setCustomStorageReady(false);
         // Only validated collision reads provide raw recovery bytes; other failures remain non-exportable.
         setRecoveryCustomTaskExport(recoveryRaw);
-        if (selectedId && removedCustomIds.has(selectedId)) {
+        const selectedTaskRemoved = selectedId !== null && removedCustomIds.has(selectedId);
+        const pendingId = pendingSelectionIdRef.current;
+        if (selectedTaskRemoved || (pendingId !== null && removedCustomIds.has(pendingId))) cancelSelectionRequest();
+        if (selectedTaskRemoved) {
+            revokeTest();
             commitState(clearTaskSelection(workspaceStateRef.current));
         }
         setCustomStorageError(message);
-    }, [commitState]);
+    }, [cancelSelectionRequest, commitState, revokeTest]);
 
     const readCustomStorage = useCallback(() => {
         if (tasks.length === 0 || catalogError) return;
@@ -197,21 +445,8 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         setDraftViews(current => new Map(current).set(id, view));
     }, []);
 
-    const refreshDraftView = useCallback(({id, starterCode}: CatalogTask, restored: TaskDraftReadResult) => {
-        const session = draftSessions.current.get(id);
-        if (!session) return;
-        if (restored.storage.kind !== 'session') session.versions = restored.versions;
-        if (!session.request && session.pending === null) {
-            const liveDraft = workspaceStateRef.current.workspaces.get(id)?.draft ?? starterCode;
-            const hasLiveVersion = session.versions.some(version => version.draft === liveDraft);
-            session.storage = restored.storage.kind === 'session' ? restored.storage : {
-                kind: hasLiveVersion ? 'saved' : session.versions.length ? 'available' : 'ready',
-            };
-        }
-        publishDraftView(id, session);
-    }, [publishDraftView]);
-
-    const refreshDraft = useCallback((task: CatalogTask, restored = readTaskDraft(task.id)) => {
+    const refreshDraft = useCallback((task: CatalogTask, projection?: TaskDraftProjection,
+                                      restored = projection?.selected ?? readTaskDraft(task.id)) => {
         const hasProgress = hasSavedDraftProgress(task, restored);
         setSavedDraftProgress(current => {
             if (current.has(task.id) === hasProgress) return current;
@@ -220,8 +455,26 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
             else next.delete(task.id);
             return next;
         });
-        refreshDraftView(task, restored);
-    }, [refreshDraftView]);
+        const session = draftSessions.current.get(task.id);
+        if (!session) return;
+        if (projection) session.lastReadRecord = projection.record;
+        const recovery = session.lastReadRecord?.recovery;
+        // A native-only read after a denial leaves previously verified recovery options available.
+        // These cached options never supply the durable completion projection.
+        if (restored.storage.kind !== 'session') {
+            session.versions = projection || !recovery
+                ? restored.versions : [...restored.versions, ...recovery.versions];
+        }
+        if (!session.request && session.pending === null) {
+            const liveDraft = workspaceStateRef.current.workspaces.get(task.id)?.draft ?? task.starterCode;
+            // Durable text determines the autosave label. Completion still requires the exact branch.
+            const hasSavedText = session.versions.some(version => version.draft === liveDraft);
+            session.storage = restored.storage.kind === 'session' ? restored.storage : {
+                kind: hasSavedText ? 'saved' : session.versions.length ? 'available' : 'ready',
+            };
+        }
+        publishDraftView(task.id, session);
+    }, [publishDraftView]);
 
     const warnBeforeDraftUnload = useCallback((event: BeforeUnloadEvent) => {
         event.preventDefault();
@@ -230,39 +483,117 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
 
     useEffect(() => {
         const sessions = draftSessions.current;
+        const pendingViewReads = viewRequests.current;
         getTaskDraftOwner();
         if (hasPendingDrafts(sessions)) window.addEventListener('beforeunload', warnBeforeDraftUnload);
         return () => {
             window.removeEventListener('beforeunload', warnBeforeDraftUnload);
+            cancelSelectionRequest();
+            pendingViewReads.clear();
+            pointerRead.current += 1;
+            if (!workspaceStateRef.current.selectedId) didInitializeSelection.current = false;
+            revokeTest();
             for (const session of sessions.values()) {
                 session.request?.abort();
                 session.request = null;
             }
         };
-    }, [warnBeforeDraftUnload]);
+    }, [cancelSelectionRequest, revokeTest, warnBeforeDraftUnload]);
+
+    const refreshLearning = useCallback(async () => {
+        const generation = ++readGeneration.current;
+        const pointerVersion = ++pointerRead.current;
+        const stamp = ++viewGeneration.current;
+        // A denied initial read is user-retryable, even if an automatic refresh could now succeed.
+        const readableTasks = allTasks.filter(task => task.id !== failedInitialRead.current);
+        readableTasks.forEach(task => viewRequests.current.set(task.id, stamp));
+        const ids = readableTasks.map(task => learningTaskKey(task.id));
+        try {
+            const values = await accessLearningData([...ids, LAST_LEARNING_TASK_KEY], records => records);
+            let failedRead = false;
+            const entries = await Promise.all(readableTasks.map(async (task): Promise<[string, DurableTaskView] | null> => {
+                try {
+                    const record = readTaskLearningRecord(values.get(learningTaskKey(task.id)));
+                    return [task.id, await projectLearning(task, record)];
+                } catch {
+                    failedRead = true;
+                    return null;
+                }
+            }));
+            if (generation !== readGeneration.current) return;
+            const views = new Map(entries.filter(entry => entry !== null));
+            setDurableViews(current => {
+                const next = new Map<string, DurableTaskView>();
+                allTasks.forEach(({id}) => {
+                    const view = viewRequests.current.get(id) === stamp ? views.get(id) : current.get(id);
+                    if (view) next.set(id, view);
+                });
+                return next;
+            });
+            setLearningReadError(failedRead);
+            allTasks.forEach(task => {
+                if (viewRequests.current.get(task.id) === stamp) refreshDraft(task, views.get(task.id));
+            });
+            const pointer = values.get(LAST_LEARNING_TASK_KEY);
+            if (!pointerOverride.current && pointerRead.current === pointerVersion) {
+                setLastTaskId(typeof pointer === 'string' ? pointer : null);
+            }
+        } catch {
+            if (generation !== readGeneration.current) return;
+            setLearningReadError(true);
+            setDurableViews(current => new Map([...current].filter(([id]) => viewRequests.current.get(id) !== stamp)));
+            allTasks.forEach(task => { if (viewRequests.current.get(task.id) === stamp) refreshDraft(task); });
+        }
+    }, [allTasks, refreshDraft]);
+
+    const refreshLearningTask = useCallback(async (id: string, retryInitial = false) => {
+        const task = allTasks.find(candidate => candidate.id === id);
+        if (!task || id === failedInitialRead.current && !retryInitial) return;
+        const stamp = ++viewGeneration.current;
+        viewRequests.current.set(id, stamp);
+        try {
+            const view = await projectLearning(task, await readLearningTask(id));
+            if (viewRequests.current.get(id) !== stamp) return;
+            setDurableViews(current => new Map(current).set(id, view));
+            refreshDraft(task, view);
+            if (retryInitial && failedInitialRead.current === id) {
+                failedInitialRead.current = null;
+                setInitialReadError(false);
+            }
+        } catch {
+            if (viewRequests.current.get(id) !== stamp) return;
+            if (failedInitialRead.current !== id) setLearningReadError(true);
+            setDurableViews(current => {
+                const next = new Map(current);
+                next.delete(id);
+                return next;
+            });
+            refreshDraft(task);
+        }
+    }, [allTasks, refreshDraft]);
+
+    onLearningChange.current = change => {
+        if (change.kind === 'task') void refreshLearningTask(change.id);
+        if (change.kind === 'restore') {
+            readCustomStorage();
+            setLearningRevision(revision => revision + 1);
+        }
+        if (change.kind === 'pointer') {
+            const expected = ++pointerRead.current;
+            void accessLearningData([LAST_LEARNING_TASK_KEY], values => values.get(LAST_LEARNING_TASK_KEY)).then(pointer => {
+                if (!pointerOverride.current && expected === pointerRead.current) setLastTaskId(typeof pointer === 'string' ? pointer : null);
+            }, () => setLearningReadError(true));
+        }
+    };
 
     useEffect(() => {
-        const catalogueById = new Map(allTasks.map(task => [task.id, task] as const));
-        const refreshAll = () => {
-            const next = new Set<string>();
-            const selectedId = workspaceStateRef.current.selectedId;
-            for (const task of catalogueById.values()) {
-                const restored = readTaskDraft(task.id);
-                if (hasSavedDraftProgress(task, restored)) next.add(task.id);
-                if (task.id === selectedId) refreshDraftView(task, restored);
-            }
-            setSavedDraftProgress(current => (
-                current.size === next.size && [...next].every(id => current.has(id)) ? current : next
-            ));
-        };
+        const refreshAll = () => { void refreshLearning(); };
         const onStorage = (event: StorageEvent) => {
-            if (event.key === null) {
-                refreshAll();
-                return;
+            if (event.key === null) refreshAll();
+            else {
+                const id = getTaskIdFromDraftStorageKey(event.key);
+                if (id !== null) void refreshLearningTask(id);
             }
-            const id = getTaskIdFromDraftStorageKey(event.key);
-            const task = id === null ? undefined : catalogueById.get(id);
-            if (task) refreshDraft(task);
         };
         const onVisibility = () => {
             if (!document.hidden) refreshAll();
@@ -271,21 +602,96 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         window.addEventListener('focus', refreshAll);
         window.addEventListener('pageshow', refreshAll);
         document.addEventListener('visibilitychange', onVisibility);
-        refreshAll();
         return () => {
             window.removeEventListener('storage', onStorage);
             window.removeEventListener('focus', refreshAll);
             window.removeEventListener('pageshow', refreshAll);
             document.removeEventListener('visibilitychange', onVisibility);
         };
-    }, [allTasks, refreshDraft, refreshDraftView]);
+    }, [refreshLearning, refreshLearningTask]);
 
-    const selectTask = useCallback((id: string) => {
+    useEffect(() => {
+        if (typeof BroadcastChannel !== 'function') return;
+        const channel = new BroadcastChannel(LEARNING_CHANNEL);
+        learningChannel.current = channel;
+        channel.onmessage = ({data}: MessageEvent<LearningChange>) => {
+            if (data && (data.kind === 'restore' || data.kind === 'pointer' || data.kind === 'task' && typeof data.id === 'string')) {
+                onLearningChange.current(data);
+            }
+        };
+        return () => {
+            learningChannel.current = null;
+            channel.close();
+        };
+    }, []);
+
+    const hasSelection = workspaceState.selectedId !== null;
+    useEffect(() => {
+        if (hasSelection) void refreshLearning();
+        return () => { readGeneration.current += 1; };
+    }, [hasSelection, learningRevision, refreshLearning]);
+
+    const rememberLastTask = useCallback((id: string) => {
+        const write = ++pointerWrite.current;
+        pointerRead.current += 1;
+        pointerOverride.current = true;
+        setLastTaskId(id);
+        void enqueueStorageOperation(() => accessLearningData([], (_values, put) => put(LAST_LEARNING_TASK_KEY, id), {write: true}))
+            .then(() => {
+                if (write !== pointerWrite.current) return;
+                pointerOverride.current = false;
+                setPointerSessionOnly(false);
+                publishLearningChange({kind: 'pointer'});
+            }, () => {
+                if (write === pointerWrite.current) setPointerSessionOnly(true);
+            });
+    }, [enqueueStorageOperation, publishLearningChange]);
+
+    const openTask = useCallback(async (id: string, explicit: boolean, beforeCommit?: TaskSelectionCommit) => {
         const task = allTasks.find(candidate => candidate.id === id);
         if (!task) return;
+        const request = ++selectionRequest.current;
+        if (workspaceStateRef.current.selectedId === id) {
+            updatePendingSelection(null);
+            if (explicit) rememberLastTask(id);
+            return;
+        }
+        updatePendingSelection(explicit ? id : null);
+        revokeTest();
+        const finishSelectionRead = () => {
+            if (request !== selectionRequest.current) return false;
+            updatePendingSelection(null);
+            return tasksRef.current.some(item => item.id === id) || customTasksRef.current.some(item => item.id === id);
+        };
+        let restored: TaskDraftReadResult;
+        let projection: DurableTaskView | undefined;
+        try {
+            const record = await readLearningTask(task.id);
+            const view = await projectLearning(task, record);
+            if (!finishSelectionRead()) return;
+            projection = view;
+            restored = view.selected;
+            setDurableViews(current => new Map(current).set(task.id, view));
+            if (explicit && failedInitialRead.current === id) {
+                failedInitialRead.current = null;
+                setInitialReadError(false);
+            }
+        } catch {
+            if (!finishSelectionRead()) return;
+            if (explicit) setLearningReadError(true);
+            else {
+                failedInitialRead.current = id;
+                viewRequests.current.delete(id);
+                setInitialReadError(true);
+            }
+            setDurableViews(current => {
+                const next = new Map(current);
+                next.delete(id);
+                return next;
+            });
+            restored = readTaskDraft(task.id);
+        }
         const selection = selectTaskState(workspaceStateRef.current, task.id, task.starterCode);
-        if (selection === workspaceStateRef.current) return;
-        const restored = readTaskDraft(task.id);
         const known = draftSessions.current.has(task.id);
         if (!known) {
             draftSessions.current.set(task.id, {
@@ -298,31 +704,36 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
             });
         }
         // A later foreign save is available through recovery after the first visit.
+        beforeCommit?.(() => request === selectionRequest.current);
         commitState(!known && restored.kind === 'found'
             ? hydrateTaskDraft(selection, task.id, task.starterCode, restored.draft)
             : selection);
-        refreshDraft(task, restored);
-    }, [allTasks, commitState, refreshDraft]);
+        refreshDraft(task, projection, restored);
+        if (explicit) rememberLastTask(id);
+    }, [allTasks, commitState, refreshDraft, rememberLastTask, revokeTest, updatePendingSelection]);
+
+    const selectTask = useCallback((id: string, beforeCommit?: TaskSelectionCommit) => {
+        void openTask(id, true, beforeCommit);
+    }, [openTask]);
 
     useEffect(() => {
         if (didInitializeSelection.current || tasks.length === 0) return;
         didInitializeSelection.current = true;
-        selectTask(tasks[0].id);
-    }, [selectTask, tasks]);
+        void openTask(tasks[0].id, false);
+    }, [openTask, tasks]);
 
-    const selectPreviousTask = useCallback(() => {
-        if (allTasks.length === 0) return;
-        const selectedId = workspaceStateRef.current.selectedId;
-        const currentIndex = selectedId ? allTasks.findIndex(task => task.id === selectedId) : -1;
-        selectTask(allTasks[modulo(currentIndex === -1 ? allTasks.length - 1 : currentIndex - 1, allTasks.length)].id);
-    }, [allTasks, selectTask]);
+    useEffect(() => {
+        const pendingId = pendingSelectionIdRef.current;
+        if (pendingId !== null && !allTasks.some(task => task.id === pendingId)) cancelSelectionRequest();
+    }, [allTasks, cancelSelectionRequest]);
 
-    const selectNextTask = useCallback(() => {
-        if (allTasks.length === 0) return;
-        const selectedId = workspaceStateRef.current.selectedId;
-        const currentIndex = selectedId ? allTasks.findIndex(task => task.id === selectedId) : -1;
-        selectTask(allTasks[modulo(currentIndex + 1, allTasks.length)].id);
+    const selectAdjacentTask = useCallback((direction: 'previous' | 'next') => {
+        const adjacent = adjacentTasks(allTasks, workspaceStateRef.current.selectedId, pendingSelectionIdRef.current)[direction];
+        if (adjacent) selectTask(adjacent.id);
     }, [allTasks, selectTask]);
+    const selectPreviousTask = useCallback(() => selectAdjacentTask('previous'), [selectAdjacentTask]);
+    const selectNextTask = useCallback(() => selectAdjacentTask('next'), [selectAdjacentTask]);
+    const navigation = adjacentTasks(allTasks, workspaceState.selectedId, pendingSelectionId);
 
     const selectContentTab = useCallback((activeContentTab: ContentTab) => {
         const current = workspaceStateRef.current;
@@ -330,8 +741,8 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         commitState({...current, activeContentTab});
     }, [commitState]);
 
-    const persistDraft = useCallback(async (task: CatalogTask, session: TaskDraftSession) => {
-        if (session.request || session.pending === null) return;
+    const persistDraft = useCallback((task: CatalogTask, session: TaskDraftSession): Promise<void> => {
+        if (session.request || session.pending === null) return session.write ?? Promise.resolve();
         // Protect the live text before the save can wait on another tab's lock.
         window.addEventListener('beforeunload', warnBeforeDraftUnload);
         const {id} = task;
@@ -343,27 +754,39 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
 
         // Each task advances its base only after persistence. Edits during a
         // pending write replace the queued text, never its last durable base.
-        while (session.pending !== null) {
-            const draft: string = session.pending;
-            const result = await writeTaskDraft(id, draft, session.base, controller.signal, owner, session.replacementPolicy);
-            if (controller.signal.aborted) return;
-            if (result.kind === 'session') {
-                if (session.pending !== draft) continue;
-                session.request = null;
-                session.storage = result;
-                refreshDraft(task);
-                return;
+        const save = async () => {
+            while (session.pending !== null) {
+                const draft: string = session.pending;
+                let record: TaskLearningRecord | undefined;
+                const result = await writeTaskDraft(id, draft, session.base, controller.signal, owner, session.replacementPolicy,
+                    async () => {
+                        record = await readLearningTask(id);
+                        return record?.recovery;
+                    });
+                if (controller.signal.aborted) return;
+                if (result.kind === 'session') {
+                    if (session.pending !== draft) continue;
+                    session.request = null;
+                    session.storage = result;
+                    publishDraftView(id, session);
+                    return;
+                }
+                session.base = result.version;
+                session.replacementPolicy = 'owner-only';
+                session.versions = result.versions;
+                session.lastReadRecord = record;
+                rememberTaskDraftVersion(id, result.version.id);
+                if (session.pending === draft) session.pending = null;
             }
-            session.base = result.version;
-            session.replacementPolicy = 'owner-only';
-            session.versions = result.versions;
-            rememberTaskDraftVersion(id, result.version.id);
-            if (session.pending === draft) session.pending = null;
-        }
-        session.request = null;
-        if (!hasPendingDrafts(draftSessions.current)) window.removeEventListener('beforeunload', warnBeforeDraftUnload);
-        refreshDraft(task);
-    }, [publishDraftView, refreshDraft, warnBeforeDraftUnload]);
+            session.request = null;
+            session.storage = {kind: 'saved'};
+            if (!hasPendingDrafts(draftSessions.current)) window.removeEventListener('beforeunload', warnBeforeDraftUnload);
+            publishDraftView(id, session);
+            void refreshLearningTask(id);
+        };
+        session.write = save();
+        return session.write;
+    }, [publishDraftView, refreshLearningTask, warnBeforeDraftUnload]);
 
     const setSelectedDraft = useCallback((draft: string, expectedTaskId?: string) => {
         const task = allTasks.find(candidate => candidate.id === workspaceStateRef.current.selectedId);
@@ -371,12 +794,14 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         const session = draftSessions.current.get(task.id);
         if (!session) return false;
         const next = setTaskDraftState(workspaceStateRef.current, task.id, draft, task.starterCode);
-        if (next === workspaceStateRef.current) return true;
+        if (next === workspaceStateRef.current) return false;
+        revokeTest();
+        setProgressIssue(task.id, undefined, true);
         commitState(next);
         session.pending = draft;
         void persistDraft(task, session);
         return true;
-    }, [allTasks, commitState, persistDraft]);
+    }, [allTasks, commitState, persistDraft, revokeTest, setProgressIssue]);
 
     const persistSelectedDraft = useCallback(() => {
         const id = workspaceStateRef.current.selectedId;
@@ -388,9 +813,9 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         if (session.storage.kind === 'available') {
             session.pending = workspaceStateRef.current.workspaces.get(id)?.draft ?? task.starterCode;
         }
-        if (session.pending === null) refreshDraft(task);
+        if (session.pending === null) void refreshLearning();
         else void persistDraft(task, session);
-    }, [allTasks, persistDraft, refreshDraft]);
+    }, [allTasks, persistDraft, refreshLearning]);
 
     const selectDraftVersion = useCallback((version: TaskDraftVersion) => {
         const task = allTasks.find(candidate => candidate.id === workspaceStateRef.current.selectedId);
@@ -398,28 +823,180 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         const session = draftSessions.current.get(task.id);
         if (!session || session.pending !== null) return false;
 
-        const restored = readTaskDraft(task.id);
+        const record = session.lastReadRecord;
+        let restored: TaskDraftReadResult;
+        try {
+            restored = readTaskDraftFacts(task.id, record?.recovery).selected;
+        } catch {
+            void refreshLearning();
+            return false;
+        }
         const durable = restored.versions.find(candidate => candidate.id === version.id);
         if (!durable || !isSameDraftVersion(durable, version)) {
-            refreshDraft(task, restored);
+            refreshDraft(task, {selected: restored, record});
             return false;
+        }
+        if (isSameDraftVersion(session.base, durable)) return false;
+        revokeTest();
+        setProgressIssue(task.id, undefined, true);
+        const prior = record?.progress;
+        const priorPass = prior?.completion;
+        if (priorPass && priorPass.revision === session.base?.revision) {
+            const retry = async () => {
+                try {
+                    await withTaskDraftLocks([task.id], () => updateLearningProgress(task.id, progress =>
+                        progress.testId === prior.testId && matchesCompletion(progress.completion, priorPass)
+                            ? {...progress, completion: undefined} : progress));
+                    setProgressIssues(current => {
+                        if (current.get(task.id)?.retry !== retry) return current;
+                        const next = new Map(current);
+                        next.delete(task.id);
+                        return next;
+                    });
+                    publishLearningChange({kind: 'task', id: task.id});
+                } catch {
+                    setProgressIssues(current => current.has(task.id) ? current :
+                        new Map(current).set(task.id, {taskId: task.id, retry}));
+                }
+            };
+            void retry();
         }
         session.base = durable;
         session.replacementPolicy = 'owner-only';
         rememberTaskDraftVersion(task.id, durable.id);
-        commitState(setTaskDraftState(workspaceStateRef.current, task.id, durable.draft, task.starterCode));
-        refreshDraft(task);
+        commitState(changeTaskDraftBranch(workspaceStateRef.current, task.id, durable.draft, task.starterCode));
+        refreshDraft(task, {selected: restored, record});
         return true;
-    }, [allTasks, commitState, refreshDraft]);
+    }, [allTasks, commitState, publishLearningChange, refreshDraft, refreshLearning, revokeTest, setProgressIssue]);
 
-    const beginSelectedRun = useCallback((mode: TaskRunRecord['mode']) => {
+    const recordPractice = useCallback((id: string, time: number, attemptId?: string) => {
+        const retry = async () => {
+            try {
+                await withTaskDraftLocks([id], () => updateLearningProgress(id, progress => {
+                    if ((progress.lastPracticeAt ?? 0) >= time) return progress;
+                    return {...progress, lastPracticeAt: time};
+                }));
+                publishLearningChange({kind: 'task', id});
+                setProgressIssues(current => {
+                    if (current.get(id)?.retry !== retry) return current;
+                    const next = new Map(current);
+                    next.delete(id);
+                    return next;
+                });
+            } catch {
+                if (!attemptId || activeTest.current?.id === attemptId) {
+                    setProgressIssues(current => current.has(id) ? current : new Map(current).set(id, {taskId: id, retry}));
+                }
+            }
+        };
+        void retry();
+    }, [publishLearningChange]);
+
+    const beginSelectedRun = useCallback(async (mode: TaskRunRecord['mode'], requestId: string, code: string, abort: () => void) => {
         const task = allTasks.find(candidate => candidate.id === workspaceStateRef.current.selectedId);
-        if (!task) return null;
+        if (!task || (workspaceStateRef.current.workspaces.get(task.id)?.draft ?? task.starterCode) !== code) return null;
+        const request = selectionRequest.current;
+        const takeover = mode === 'test' && activeTest.current?.task.id === task.id;
+        const older = revokeTest(takeover);
         const started = beginTaskRun(workspaceStateRef.current, task.id, task.starterCode, mode);
         if (!started) return null;
-        commitState(started.state);
-        return started.token;
-    }, [allTasks, commitState]);
+        const {token} = started;
+        if (mode === 'run') {
+            commitState(started.state);
+            recordPractice(task.id, Date.now());
+            return token;
+        }
+        setProgressIssue(task.id);
+        const attempt: ActiveTest = {id: requestId, task, token, code, abort, prepared: Promise.resolve(null)};
+        activeTest.current = attempt;
+        latestTests.current.set(task.id, attempt.id);
+        attempt.prepared = (async () => {
+            await older?.prepared;
+            try {
+                const [contract, digest] = await Promise.all([taskTestContract(task), taskCodeDigest(code)]);
+                const prepareUnfenced = async (holdingLock: boolean): Promise<PreparedTest | null> => {
+                    if (activeTest.current !== attempt) return null;
+                    const record = await readLearningTask(task.id);
+                    if (activeTest.current !== attempt) return null;
+                    const progress = record?.progress;
+                    const completion = progress?.completion;
+                    const suspended = progress?.pending?.suspended;
+                    if (completion || suspended) {
+                        // Only a fully saved, readable identity can rule out an existing pass.
+                        const session = draftSessions.current.get(task.id);
+                        if (!holdingLock || !session || session.request || session.pending !== null) return null;
+                        const facts = readTaskDraftFacts(task.id, record?.recovery);
+                        const identity = identityFor(task, code, contract, digest, facts, session);
+                        if (facts.incompatible || !identity ||
+                            matchesCompletion(completion, identity) || matchesCompletion(suspended, identity)) return null;
+                    }
+                    return {contract, fenced: false, previousTestId: progress?.testId, previousPendingId: progress?.pending?.id};
+                };
+
+                let acquiredLock = false;
+                try {
+                    return await withTaskDraftLocks([task.id], async () => {
+                        acquiredLock = true;
+                        if (activeTest.current !== attempt) return null;
+                        let placed = false;
+                        let suspended: CompletionIdentity | undefined;
+                        try {
+                            await updateLearningProgress(task.id, (progress, record) => {
+                                if (activeTest.current !== attempt) return progress;
+                                const cancelled = cancelledTests.current.get(task.id);
+                                // A pending attempt from an earlier session or a failed settlement is not a live pass.
+                                const prior = progress.pending ? cancelled?.id === progress.pending.id &&
+                                    cancelled.token.draftGeneration === token.draftGeneration ? progress.pending.suspended : undefined :
+                                    progress.completion;
+                                let identity: CompletionIdentity | undefined;
+                                try {
+                                    const facts = readTaskDraftFacts(task.id, record.recovery);
+                                    identity = identityFor(task, code, contract, digest, facts, draftSessions.current.get(task.id));
+                                } catch {
+                                    // Missing native evidence cannot authorize reattaching a pass.
+                                }
+                                suspended = matchesCompletion(prior, identity) ? prior : undefined;
+                                placed = true;
+                                return {...progress, completion: undefined, testId: requestId, pending: {id: requestId, suspended}};
+                            });
+                        } catch {
+                            // The failed transaction cannot authorize a launch. Recheck under this task lock.
+                            return prepareUnfenced(true);
+                        }
+                        return placed ? {contract, fenced: true, suspended} : null;
+                    });
+                } catch {
+                    return acquiredLock ? null : await prepareUnfenced(false);
+                }
+            } catch {
+                return null;
+            }
+        })();
+        const prepared = await attempt.prepared;
+        if (older && takeover) void settleTest(older, 'cancelled');
+        const state = workspaceStateRef.current;
+        if (activeTest.current !== attempt || selectionRequest.current !== request ||
+            (state.workspaces.get(task.id)?.draftGeneration ?? 0) !== token.draftGeneration) {
+            if (activeTest.current === attempt) revokeTest();
+            return null;
+        }
+        if (!prepared) {
+            activeTest.current = null;
+            setProgressIssue(task.id, {taskId: task.id, blocked: true});
+            return null;
+        }
+        const launch = beginTaskRun(state, task.id, task.starterCode, mode);
+        if (!launch) {
+            revokeTest();
+            return null;
+        }
+        const workspace = launch.state.workspaces.get(task.id)!;
+        commitState(prepared.suspended ? {...launch.state, workspaces: new Map(launch.state.workspaces).set(task.id,
+            {...workspace, completedTestGeneration: workspace.draftGeneration})} : launch.state);
+        attempt.acceptedAt = Date.now();
+        recordPractice(task.id, attempt.acceptedAt, attempt.id);
+        return token;
+    }, [allTasks, commitState, recordPractice, revokeTest, setProgressIssue, settleTest]);
 
     const addCustomTasks = useCallback(async (incoming: readonly CustomTaskRecord[], signal?: AbortSignal) => {
         if (signal?.aborted) return false;
@@ -478,9 +1055,45 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         });
     }, [enqueueStorageOperation, quarantineCustomTasks]);
 
+    const readyBuiltIns = useCallback(() => {
+        if (!tasksRef.current.length || catalogErrorRef.current) throw new Error('Tasks must finish loading before learning data can be transferred.');
+        return tasksRef.current;
+    }, []);
+
+    const buildLearningBackup = useCallback(async () => exportLearningBackup(readyBuiltIns()), [readyBuiltIns]);
+    const previewLearningBackup = useCallback(async (payload: LearningBackupPayload) =>
+        previewLearningRestore(payload, readyBuiltIns()), [readyBuiltIns]);
+    const applyLearningBackup = useCallback(async (preview: LearningRestorePreview, payload: LearningBackupPayload, signal: AbortSignal) => {
+        const outcome = await restoreLearningBackup(preview, payload, readyBuiltIns(), signal);
+        if (outcome === 'restored') publishLearningChange({kind: 'restore'});
+        return outcome;
+    }, [publishLearningChange, readyBuiltIns]);
+
     const completeRun = useCallback((token: TaskRunToken, result: IsolatedTaskResult) => {
-        commitState(completeTaskRun(workspaceStateRef.current, token, result));
-    }, [commitState]);
+        const attempt = activeTest.current;
+        if (token.mode === 'test' && (!attempt || attempt.token !== token || result.requestId !== attempt.id)) return;
+        const current = workspaceStateRef.current;
+        const next = completeTaskRun(current, token, result);
+        if (next === current) return;
+        commitState(next);
+        if (token.mode === 'test' && attempt) {
+            activeTest.current = null;
+            const outcome = result.status === 'cancelled' ? 'cancelled' : isFullTestPass(result) ? 'pass' : 'failure';
+            if (outcome === 'cancelled') cancelledTests.current.set(attempt.task.id, attempt);
+            void settleTest(attempt, outcome);
+        }
+    }, [commitState, settleTest]);
+
+    const progressIssue = (workspaceState.selectedId && progressIssues.get(workspaceState.selectedId)) ||
+        [...progressIssues.values()].find(issue => !issue.blocked) || null;
+
+    const retryProgress = useCallback(() => {
+        if (!progressIssue?.retry) return;
+        const task = allTasks.find(item => item.id === progressIssue.taskId);
+        const session = draftSessions.current.get(progressIssue.taskId);
+        if (task && session && session.pending !== null) void persistDraft(task, session);
+        void progressIssue.retry();
+    }, [allTasks, persistDraft, progressIssue]);
 
     const value: TaskContextValue = {
         tasks: allTasks,
@@ -493,15 +1106,35 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         selectTask,
         selectPreviousTask,
         selectNextTask,
+        previousTaskDisabled: !navigation.previous,
+        nextTaskDisabled: !navigation.next,
         activeContentTab: workspaceState.activeContentTab,
         selectContentTab,
         setSelectedDraft,
         selectedDraftStorage: selectedDraftView.storage,
+        selectedDraftBase: selectedTask ? draftSessions.current.get(selectedTask.id)?.base ?? null : null,
         selectedDraftVersions: selectedDraftView.versions,
         persistSelectedDraft,
         selectDraftVersion,
         beginSelectedRun,
+        cancelRun,
         completeRun,
+        continueTask,
+        pointerSessionOnly,
+        progressIssue,
+        retryProgress,
+        learningReadError: learningReadError || initialReadError,
+        retryLearningRead: () => {
+            const failedId = failedInitialRead.current;
+            if (failedId) void refreshLearningTask(failedId, true);
+            else void refreshLearning();
+        },
+        learningRevision,
+        hasSessionOnlyLearning: hasPendingDrafts(draftSessions.current) || pointerSessionOnly ||
+            [...progressIssues.values()].some(issue => !issue.blocked),
+        buildLearningBackup,
+        previewLearningBackup,
+        applyLearningBackup,
         customTasks,
         customStorageError,
         customStorageReady,

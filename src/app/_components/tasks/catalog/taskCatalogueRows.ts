@@ -44,10 +44,13 @@ function getTaskProgressStatus(
     task: CatalogTask,
     state: TaskWorkspaceState,
     savedDraftProgress: ReadonlySet<string>,
+    durableStatus: ReadonlyMap<string, TaskProgressStatus>,
 ): TaskProgressStatus {
     const workspace = state.workspaces.get(task.id);
-    if (!workspace) return savedDraftProgress.has(task.id) ? 'In progress' : 'Not started';
+    const stored = durableStatus.get(task.id);
+    if (!workspace) return stored ?? (savedDraftProgress.has(task.id) ? 'In progress' : 'Not started');
     if (workspace.completedTestGeneration === workspace.draftGeneration) return 'Completed';
+    if (stored) return stored;
     return workspace.runGeneration > 0 || hasMeaningfulTaskDraft(workspace.draft, task.starterCode)
         ? 'In progress' : 'Not started';
 }
@@ -57,6 +60,7 @@ export function getTaskCatalogueRows(
     state: TaskWorkspaceState,
     customTopics: ReadonlyMap<string, CustomTaskTopic | undefined> = new Map(),
     savedDraftProgress: ReadonlySet<string> = new Set(),
+    durableStatus: ReadonlyMap<string, TaskProgressStatus> = new Map(),
 ): readonly TaskCatalogueRow[] {
     return tasks.map(task => ({
         id: task.id,
@@ -64,7 +68,7 @@ export function getTaskCatalogueRows(
         title: task.title,
         description: task.description,
         topic: customTopics.has(task.id) ? customTopics.get(task.id) ?? 'Uncategorized' : getBuiltInTaskTopic(task.id),
-        status: getTaskProgressStatus(task, state, savedDraftProgress),
+        status: getTaskProgressStatus(task, state, savedDraftProgress, durableStatus),
         isCurrent: task.id === state.selectedId,
         difficulty: task.difficulty ?? 'Unrated',
     }));

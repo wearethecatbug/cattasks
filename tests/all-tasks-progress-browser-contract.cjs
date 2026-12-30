@@ -97,6 +97,15 @@ async function expectSecondStatusFilters(page, expected) {
   await page.getByText("No tasks match these filters.", {exact: true}).waitFor({state: "visible", timeout: assertionTimeout});
   assert.equal(await taskAction(page, secondTask).count(), 0, "task 02 is never Completed just from a draft or visit");
 
+  await page.getByRole("radio", {name: "In progress", exact: true}).check();
+  if (expected === "In progress") {
+    await expectSecondStatus(page, "In progress");
+  } else {
+    await page.getByText("No tasks match these filters.", {exact: true}).waitFor({state: "visible", timeout: assertionTimeout});
+  }
+  assert.equal(await taskAction(page, firstTask).count(), 0, "In progress excludes the untouched first task");
+  assert.equal(await taskAction(page, secondTask).count(), expected === "In progress" ? 1 : 0);
+
   await page.getByRole("radio", {name: "All statuses", exact: true}).check();
   await expectSecondStatus(page, expected);
 }
@@ -212,9 +221,10 @@ test("All tasks reflects successful Test completion through Run and invalidates 
   await page.getByRole("button", {name: "Back to task", exact: true}).click();
   await reloadWorkspace(page, edited);
   await showCatalogue(page);
-  await taskStatus(page, firstTask, "In progress").waitFor({state: "visible"});
+  await taskStatus(page, firstTask, "Completed").waitFor({state: "visible"});
   await page.getByRole("radio", {name: "Completed", exact: true}).check();
-  await page.getByText("No tasks match these filters.", {exact: true}).waitFor({state: "visible"});
+  await taskStatus(page, firstTask, "Completed").waitFor({state: "visible"});
+  assert.equal(await taskAction(page, secondTask).count(), 0, "the cold Completed filter still excludes the untouched task");
 
   const catalogueUrl = new URL("/task-catalog.v1.json", baseUrl).href;
   assert.deepEqual(catalogRequests, [catalogueUrl, catalogueUrl]);
@@ -248,7 +258,8 @@ test("All tasks shows task 02's real autosave after reload before and after its 
   assert.equal(await page.evaluate(key => localStorage.getItem(key), currentKey), stored, "reading and revisiting a draft leaves its durable bytes unchanged");
 });
 
-test("All tasks updates after a pristine visit and keeps both tabs' drafts recoverable", {timeout: browserTimeout}, async t => {
+// Background tabs can spend about two seconds per pointer action on Playwright's stability check.
+test("All tasks updates after a pristine visit and keeps both tabs' drafts recoverable", {timeout: 90_000}, async t => {
   const context = await catalogueContext(t);
   const tabA = await context.newPage();
   await loadWorkspace(tabA);

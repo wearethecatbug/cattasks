@@ -5,6 +5,7 @@ import {TASK_TOPICS, type TaskProgressStatus, type TaskTopic} from '../../catalo
 import type {TaskDifficulty} from '../../catalog/taskCatalog';
 import {useTaskContext} from '../../context/TaskProvider';
 import {CustomTaskControls} from '../../customTasks/CustomTaskControls';
+import {LearningDataControls} from '../../learningData/LearningDataControls';
 import styles from './AllTasks.module.css';
 import {isWarhammerTheme, useCatTasksTheme} from '../taskDashboard/CatTasksTheme';
 import {WarhammerCatalogHeader} from '../header/KhorneHeader';
@@ -17,10 +18,10 @@ type AllTasksProps = {
 };
 
 type TopicFilter = 'All topics' | TaskTopic;
-type StatusFilter = 'All statuses' | Exclude<TaskProgressStatus, 'In progress'>;
+type StatusFilter = 'All statuses' | TaskProgressStatus;
 
 const topicFilters: readonly TopicFilter[] = ['All topics', ...TASK_TOPICS];
-const statusFilters: readonly StatusFilter[] = ['All statuses', 'Not started', 'Completed'];
+const statusFilters: readonly StatusFilter[] = ['All statuses', 'Not started', 'In progress', 'Completed'];
 const difficultyFilters: readonly TaskDifficulty[] = ['Easy', 'Medium', 'Hard'];
 const difficultyOrder = [...difficultyFilters, 'Unrated'] as const;
 const pageSize = 8;
@@ -245,6 +246,7 @@ export default function AllTasks({className, onBack, isOpen = true}: AllTasksPro
                     <p className={styles.taskNumberContext}>Task number, title, topic, description</p>
                     <CustomTaskControls className={styles.catalogueCustomControls} useV3Controls={useV3Controls}/>
                 </div>
+                <div className={styles.catalogueLearningControls}><LearningDataControls isOpen={isOpen}/></div>
             </section>
             <aside
                 id="khorne-task-filters"

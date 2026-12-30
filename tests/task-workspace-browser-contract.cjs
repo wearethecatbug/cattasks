@@ -6,6 +6,7 @@ const playwright = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 const {selectTaskFromCatalogue} = require("./helpers/catalogue-selection.cjs");
 
 const baseUrl = process.env.CATTASKS_BASE_URL || "http://127.0.0.1:43814";
+const appOrigin = new URL(baseUrl).origin;
 const publishedTaskCatalog = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "public", "task-catalog.v1.json"), "utf8"));
 
 function writeBrowserDiagnostics(name, diagnostics) {
@@ -863,10 +864,11 @@ test("CatTasks ignores a malformed initial draft without replacing it before the
   const legacyKey = `cattasks:task-draft:v1:${encodeURIComponent(catalog.tasks[0].id)}`;
   const malformed = "{not valid JSON";
   const savedKey = `cattasks:saved-solution:v1:${encodeURIComponent(catalog.tasks[0].id)}`;
-  await context.addInitScript(({draftKey, legacyKey, malformed}) => {
+  await context.addInitScript(({origin, draftKey, legacyKey, malformed}) => {
+    if (window !== window.top || location.origin !== origin) return;
     localStorage.setItem(draftKey, malformed);
     localStorage.setItem(legacyKey, malformed);
-  }, {draftKey, legacyKey, malformed});
+  }, {origin: appOrigin, draftKey, legacyKey, malformed});
   await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
 
   try {
@@ -1392,12 +1394,13 @@ test("CatTasks preserves both tabs' latest drafts from legacy code and keeps man
   const firstA = "// A first draft\n" + task.starterCode;
   const latestA = "// A newer draft\n" + task.starterCode;
   const onlyB = "// B separate draft\n" + task.starterCode;
-  await context.addInitScript(({id, draft}) => {
+  await context.addInitScript(({origin, id, draft}) => {
+    if (window !== window.top || location.origin !== origin) return;
     const key = `cattasks:task-draft:v1:${encodeURIComponent(id)}`;
     if (localStorage.getItem(key) === null) {
       localStorage.setItem(key, JSON.stringify({version: 1, taskId: id, draft, updatedAt: 1}));
     }
-  }, {id: task.id, draft: legacy});
+  }, {origin: appOrigin, id: task.id, draft: legacy});
   await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
   try {
     const tabA = await openDraftTab(context);
@@ -1717,7 +1720,10 @@ test("CatTasks fits the full three-tab draft warning and recovery controls at 32
     for (const theme of ["light", "dark"]) {
       const context = await browser.newContext({viewport: {width: 320, height: 568}, reducedMotion: "reduce"});
       try {
-        await context.addInitScript(value => localStorage.setItem("cattasks-theme", value), theme);
+        await context.addInitScript(({origin, theme}) => {
+          if (window !== window.top || location.origin !== origin) return;
+          localStorage.setItem("cattasks-theme", theme);
+        }, {origin: appOrigin, theme});
         await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
         const tabA = await openDraftTab(context);
         const tabB = await openDraftTab(context);
@@ -1796,10 +1802,11 @@ test("Start coding waits for a delayed Monaco editor, then respects a deliberate
 
   async function exerciseDeferredFocus({reopenBeforeReady}) {
     const context = await browser.newContext({viewport: {width: 390, height: 844}, reducedMotion: "reduce"});
-    await context.addInitScript(() => {
+    await context.addInitScript(origin => {
+      if (window !== window.top || location.origin !== origin) return;
       localStorage.setItem("cattasks-theme", "tzeentch");
       localStorage.setItem("cattasks-header-construction", "armor");
-    });
+    }, appOrigin);
     const page = await context.newPage();
     const diagnostics = {console: [], page: [], failed: [], responses: [], loaderRequests: 0, http: null};
     let releaseLoader;
