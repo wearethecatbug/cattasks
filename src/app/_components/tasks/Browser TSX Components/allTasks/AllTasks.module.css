@@ -321,6 +321,7 @@
 .catalogueManagement { grid-area: management; min-width: 0; }
 .catalogueManagementMeta { display: grid; min-width: 0; gap: 12px; }
 .catalogueCustomControls { margin-top: 0; }
+.catalogueLearningControls { grid-column: 1 / -1; min-width: 0; }
 .taskNumberContext { margin: 0; color: #52664a; font-size: 13px; font-weight: 700; }
 .searchLabel { position: relative; display: grid; gap: 8px; font-size: 1rem; font-weight: 700; }
 .searchField { position: relative; display: block; overflow: hidden; }

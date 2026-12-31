@@ -2,7 +2,7 @@
 import type {BeforeMount, Monaco, OnMount} from '@monaco-editor/react';
 import type {editor, IDisposable} from 'monaco-editor';
 import {useTaskContext} from '../../context/TaskProvider';
-import type {DraftStorageState} from '../../context/taskDraftStorage';
+import {isSameDraftVersion, type DraftStorageState} from '../../context/taskDraftStorage';
 import styles from './MainCodeEditor.module.css';
 import MainBtnRunCode from "@/app/_components/tasks/Browser TSX Components/main/MainBtnRunCode";
 import MainBtnTest from "@/app/_components/tasks/Browser TSX Components/main/MainBtnTest";
@@ -22,8 +22,10 @@ type MainCodeEditorProps = {
 type PendingAction = {
     readonly taskId: string;
     readonly mode: IsolatedTaskRequest["mode"];
+    readonly running: boolean;
 };
 type PendingFocusRestore = {button: HTMLButtonElement; taskId: string};
+type PendingRunFocusRestore = PendingFocusRestore & {retryRequestId?: string};
 type MountedSolutionEditor = {instance: editor.IStandaloneCodeEditor; monaco: Monaco};
 
 function getDraftStatus(storage: DraftStorageState, conflicts: boolean): string {
@@ -48,13 +50,21 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
         selectedWorkspace,
         setSelectedDraft,
         beginSelectedRun,
+        cancelRun,
         completeRun,
         selectedDraftStorage,
         selectedDraftVersions,
+        selectedDraftBase,
         persistSelectedDraft,
         selectDraftVersion,
+        learningReadError,
+        retryLearningRead,
+        progressIssue,
+        retryProgress,
+        tasks,
     } = useTaskContext();
     const activeAbortController = useRef<AbortController | null>(null);
+    const activeTaskId = useRef<string | null>(null);
     const configuredJavaScriptDefaults = useRef<unknown>(null);
     const codeEditor = useRef<MountedSolutionEditor | null>(null);
     const preparingDraftLineEnding = useRef(false);
@@ -62,11 +72,13 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
     const modelChangeSubscription = useRef<IDisposable | null>(null);
     const cursorPositionSubscription = useRef<IDisposable | null>(null);
     const runActionSubscription = useRef<IDisposable | null>(null);
-    const pendingFocusRestore = useRef<PendingFocusRestore | null>(null);
+    const pendingFocusRestore = useRef<PendingRunFocusRestore | null>(null);
     const pendingDraftFocusRestore = useRef<PendingFocusRestore | null>(null);
     const mounted = useRef(true);
     const argumentsInput = useRef<HTMLInputElement>(null);
     const draftStatusRegion = useRef<HTMLParagraphElement>(null);
+    const retryProgressButton = useRef<HTMLButtonElement>(null);
+    const solutionHeading = useRef<HTMLHeadingElement>(null);
     const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
     const [outputLaunchId, setOutputLaunchId] = useState<string | null>(null);
     const [argumentsText, setArgumentsText] = useState('[]');
@@ -74,20 +86,22 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
     const [cursorPosition, setCursorPosition] = useState<{lineNumber: number; column: number} | null>(null);
     const defaultArgumentsText = JSON.stringify(selectedTask?.tests[0]?.args ?? []);
 
-    const abortActiveRun = useCallback(() => {
+    const abortActiveRun = useCallback((expectedTaskId?: string) => {
+        if (expectedTaskId !== undefined && expectedTaskId !== activeTaskId.current) return;
+        cancelRun();
         activeAbortController.current?.abort();
         activeAbortController.current = null;
+        activeTaskId.current = null;
         pendingFocusRestore.current = null;
         if (mounted.current) setPendingAction(null);
-    }, []);
+    }, [cancelRun]);
 
     useEffect(() => {
         const models = ownedModels.current;
         mounted.current = true;
         return () => {
             mounted.current = false;
-            activeAbortController.current?.abort();
-            activeAbortController.current = null;
+            abortActiveRun();
             modelChangeSubscription.current?.dispose();
             cursorPositionSubscription.current?.dispose();
             runActionSubscription.current?.dispose();
@@ -98,53 +112,100 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
             models.clear();
             codeEditor.current = null;
         };
-    }, []);
+    }, [abortActiveRun]);
     useEffect(() => () => {
-        abortActiveRun();
+        if (selectedTask?.id) abortActiveRun(selectedTask.id);
     }, [abortActiveRun, selectedTask?.id]);
     useEffect(() => {
         setArgumentsText(defaultArgumentsText);
         setArgumentsError(null);
     }, [defaultArgumentsText, selectedTask?.id]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         const focusRestore = pendingFocusRestore.current;
         if (!focusRestore || pendingAction) return;
 
         // Restore only after the latest run settles, without stealing a deliberate focus change.
         pendingFocusRestore.current = null;
-        const {button, taskId} = focusRestore;
-        if (selectedTask?.id !== taskId || !button.isConnected || button.disabled || document.activeElement !== document.body) return;
-        button.focus();
-    }, [pendingAction, selectedTask?.id]);
+        const {button, taskId, retryRequestId} = focusRestore;
+        if (selectedTask?.id !== taskId || document.activeElement !== document.body) return;
+        if (retryRequestId) {
+            // The provider clears the issue while preparing the retry, so a refusal can mount a new button.
+            if (progressIssue?.blocked && progressIssue.taskId === taskId) {
+                retryProgressButton.current?.focus();
+            } else if (outputLaunchId === retryRequestId) {
+                solutionHeading.current?.focus();
+            }
+        } else if (button.isConnected && !button.disabled) {
+            button.focus();
+        }
+    }, [outputLaunchId, pendingAction, progressIssue, selectedTask?.id]);
 
-    const execute = useCallback(async (request: IsolatedTaskRequest, focusOrigin?: HTMLButtonElement): Promise<void> => {
-        const token = beginSelectedRun(request.mode);
-        if (!token) return;
-        abortActiveRun();
+    const execute = useCallback(async (request: IsolatedTaskRequest, focusOrigin?: HTMLButtonElement, fromBlockedRetry = false): Promise<void> => {
+        if (!selectedTask) return;
+        const previous = activeAbortController.current;
         const controller = new AbortController();
         activeAbortController.current = controller;
-        if (focusOrigin && document.activeElement === focusOrigin) {
-            pendingFocusRestore.current = {button: focusOrigin, taskId: token.taskId};
+        activeTaskId.current = selectedTask.id;
+        const focusRestore: PendingRunFocusRestore | null = focusOrigin && document.activeElement === focusOrigin
+            ? {button: focusOrigin, taskId: selectedTask.id, retryRequestId: fromBlockedRetry ? request.requestId : undefined}
+            : null;
+        pendingFocusRestore.current = focusRestore;
+        const releaseRetryFocus = (event: FocusEvent) => {
+            if (pendingFocusRestore.current === focusRestore && event.target !== document.body) pendingFocusRestore.current = null;
+        };
+        if (focusRestore?.retryRequestId) {
+            document.addEventListener('focusin', releaseRetryFocus, {capture: true, signal: controller.signal});
         }
-        setOutputLaunchId(request.requestId);
-        setPendingAction({taskId: token.taskId, mode: request.mode});
+        setPendingAction({taskId: selectedTask.id, mode: request.mode, running: false});
+        const start = beginSelectedRun(request.mode, request.requestId, request.code, () => {
+            controller.abort();
+            if (activeAbortController.current === controller) {
+                activeAbortController.current = null;
+                activeTaskId.current = null;
+                pendingFocusRestore.current = null;
+                if (mounted.current) setPendingAction(null);
+            }
+        });
+        previous?.abort();
         try {
+            const token = await start;
+            if (!token || controller.signal.aborted || !mounted.current) return;
+            setOutputLaunchId(request.requestId);
+            setPendingAction({taskId: token.taskId, mode: request.mode, running: true});
             const result = await runIsolatedTask(request, controller.signal);
             if (mounted.current && !controller.signal.aborted) completeRun(token, result);
         } finally {
+            if (focusRestore?.retryRequestId) document.removeEventListener('focusin', releaseRetryFocus, true);
             // A superseded request must not clear the newer action's pending state.
             if (activeAbortController.current === controller) {
                 activeAbortController.current = null;
+                activeTaskId.current = null;
                 if (mounted.current) setPendingAction(null);
             }
         }
-    }, [abortActiveRun, beginSelectedRun, completeRun]);
+    }, [beginSelectedRun, completeRun, selectedTask]);
+
+    const retryLearningProgress = (focusOrigin: HTMLButtonElement) => {
+        if (!progressIssue?.blocked || !selectedTask || progressIssue.taskId !== selectedTask.id || !selectedWorkspace) {
+            retryProgress();
+            return;
+        }
+        // A blocked Test retry starts a new attempt from the current task contract and draft.
+        void execute({
+            requestId: crypto.randomUUID(),
+            mode: 'test',
+            code: selectedWorkspace.draft,
+            entryPoint: selectedTask.entryPoint,
+            tests: selectedTask.tests,
+            preserveInput: selectedTask.preserveInput,
+        }, focusOrigin, true);
+    };
 
     const handleEditorChange = (editorValue: string | undefined) => {
         if (preparingDraftLineEnding.current) return;
         const safeEditorValue = editorValue ?? '';
-        if (setSelectedDraft(safeEditorValue, selectedTask?.id)) abortActiveRun();
+        if (selectedTask && setSelectedDraft(safeEditorValue, selectedTask.id)) abortActiveRun(selectedTask.id);
     };
     const runWithArguments = useCallback(async (focusOrigin?: HTMLButtonElement): Promise<boolean> => {
         if (!selectedTask || !selectedWorkspace) return false;
@@ -255,7 +316,7 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
             <section className={styles.solutionCard} aria-labelledby="taskSolutionHeading">
                 <header className={styles.solutionHeader}>
                     <div>
-                        <h2 id="taskSolutionHeading" className={styles.solutionHeading}>
+                        <h2 ref={solutionHeading} id="taskSolutionHeading" className={styles.solutionHeading} tabIndex={-1}>
                             <span className={styles.codeMarker} aria-hidden="true" />
                             Your solution
                         </h2>
@@ -271,8 +332,8 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
                     <RecoverableMonaco
                         value={value}
                         label="User JavaScript code"
-                        onFallbackChange={handleEditorChange}
-                        onRunShortcut={() => { void runWithArguments(); }}
+                        onFallbackChange={selectedTask ? handleEditorChange : undefined}
+                        onRunShortcut={selectedTask ? () => { void runWithArguments(); } : undefined}
                         editorProps={{
                             height: '100%',
                             language: 'javascript',
@@ -282,6 +343,7 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
                             onChange: handleEditorChange,
                             theme: getMonacoThemeName(theme),
                             options: {
+                                readOnly: !selectedTask,
                                 automaticLayout: true,
                                 minimap: {enabled: false},
                                 occurrencesHighlight: 'off',
@@ -294,6 +356,17 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
                         }}
                     />
                 </div>
+                {learningReadError && <div className={styles.draftRecovery}>
+                    <p role="status">Learning data could not be read.</p>
+                    <button type="button" onClick={retryLearningRead}>Retry learning data</button>
+                </div>}
+                {progressIssue && <div className={styles.draftRecovery}>
+                    <p role="status" aria-label="Learning progress">
+                        {tasks.find(task => task.id === progressIssue.taskId)?.title}{' '}
+                        {progressIssue.blocked ? 'The previous pass could not be suspended. Retry before testing again.' : 'Progress kept in this tab.'}
+                    </p>
+                    <button ref={retryProgressButton} type="button" onClick={event => retryLearningProgress(event.currentTarget)}>Retry progress</button>
+                </div>}
                 <div className={styles.editorMetadata}>
                     <p ref={draftStatusRegion} className={styles.languageLabel} tabIndex={-1} role="status" aria-live="polite" aria-atomic="true" aria-label="Draft autosave status">
                         {getDraftStatus(selectedDraftStorage, hasDraftConflict)}
@@ -314,7 +387,7 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
                                 <summary>Draft versions</summary>
                                 {selectedDraftVersions.map((version, index) => {
                                     const number = index + 1;
-                                    const inEditor = version.draft === value;
+                                    const inEditor = version.draft === value && isSameDraftVersion(selectedDraftBase, version);
                                     return (
                                         <section key={version.id} aria-label={`Draft ${number}`} className={styles.draftVersion}>
                                             <button type="button" aria-disabled={inEditor || !canUseDraftVersion} onClick={event => {
@@ -346,7 +419,7 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
                     </div>
                 </div>
             </section>
-            <TaskOutput taskId={selectedTask?.id} selectedTestCount={selectedTask?.tests.length} record={selectedWorkspace?.result} isRunning={Boolean(pendingAction && selectedTask && pendingAction.taskId === selectedTask.id)} launchId={outputLaunchId}/>
+            <TaskOutput taskId={selectedTask?.id} selectedTestCount={selectedTask?.tests.length} record={selectedWorkspace?.result} isRunning={Boolean(pendingAction?.running && selectedTask && pendingAction.taskId === selectedTask.id)} launchId={outputLaunchId}/>
         </div>
     );
 }

@@ -14,11 +14,8 @@ const clamp = (value: number, min: number, max: number) => Math.min(max, Math.ma
 type ArtName = 'fox' | 'study' | 'nook' | 'rabbit' | 'catalogCapybara' | 'leaves' | 'samoyed' | 'yarn';
 
 export default function CapybaraHeader({className, isAllTasksOpen, onAllTasks, onBack, allTasksButtonRef, workspaceWidth}: Props) {
-    const {tasks, catalogError, selectedTask, selectPreviousTask, selectNextTask} = useTaskContext();
+    const {tasks, catalogError, selectedTask, previousTaskDisabled, nextTaskDisabled, selectPreviousTask, selectNextTask} = useTaskContext();
     const hasTasks = tasks.length > 0;
-    const index = selectedTask ? tasks.findIndex(task => task.id === selectedTask.id) : -1;
-    const previousDisabled = index <= 0;
-    const nextDisabled = !hasTasks || index >= tasks.length - 1;
     const title = isAllTasksOpen ? 'All tasks' : selectedTask?.title ?? (catalogError ? 'Tasks unavailable.' : hasTasks ? 'No task selected.' : 'Loading tasks…');
     const layout = getCapybaraLayout(workspaceWidth);
     const titleRef = useRef<HTMLHeadingElement>(null);
@@ -110,8 +107,8 @@ export default function CapybaraHeader({className, isAllTasksOpen, onAllTasks, o
         <p className={styles.number} data-v146-task-number style={placed(layout.number)} hidden={isAllTasksOpen}>Task {String(selectedTask?.ordinal ?? 1).padStart(2, '0')}</p>
         <h1 ref={titleRef} className={styles.title} style={placed(layout.title)} title={title}>{title}</h1>
         {!isAllTasksOpen && <>
-            <div className={styles.nav} style={placed(layout.previous)}>{layout.mascot && <span className={`${styles.mascot} ${styles.mascotPrevious}`} aria-hidden="true"><span className={styles.poseNormal}/><span className={styles.poseReveal}/></span>}<button type="button" aria-label="Select previous task" disabled={previousDisabled} onClick={selectPreviousTask}>←</button></div>
-            <div className={styles.nav} style={placed(layout.next)}><span className={styles.mascot} aria-hidden="true"><span className={styles.poseNormal}/><span className={styles.poseReveal}/></span><button type="button" aria-label="Select next task" disabled={nextDisabled} onClick={selectNextTask}>→</button></div>
+            <div className={styles.nav} style={placed(layout.previous)}>{layout.mascot && <span className={`${styles.mascot} ${styles.mascotPrevious}`} aria-hidden="true"><span className={styles.poseNormal}/><span className={styles.poseReveal}/></span>}<button type="button" aria-label="Select previous task" disabled={previousTaskDisabled} onClick={selectPreviousTask}>←</button></div>
+            <div className={styles.nav} style={placed(layout.next)}><span className={styles.mascot} aria-hidden="true"><span className={styles.poseNormal}/><span className={styles.poseReveal}/></span><button type="button" aria-label="Select next task" disabled={nextTaskDisabled} onClick={selectNextTask}>→</button></div>
         </>}
         {!isAllTasksOpen && <>{art('fox',layout.task.fox)}{contact('fox',layout.task.fox)}{art('study',layout.task.study)}{contact('study',layout.task.study)}{art('nook',layout.task.nook)}{contact('nook',layout.task.nook)}{layout.task.study && <><span className={styles.lanternGlow} aria-hidden="true" style={placed([layout.task.study[0] + layout.task.study[2] * .48, layout.task.study[1] - 3, layout.task.study[2] * .72, layout.task.study[3] + 12])}/><span className={styles.warmPool} aria-hidden="true" style={placed([layout.task.study[0] + layout.task.study[2] * .48, layout.task.study[1] + layout.task.study[3] - 5, layout.task.study[2] * .72, 10])}/></>}</>}
         {isAllTasksOpen && <>{art('rabbit',layout.catalog.rabbit)}{contact('rabbit',layout.catalog.rabbit)}{art('catalogCapybara',layout.catalog.capybara)}{contact('capybara',layout.catalog.capybara)}{art('leaves',layout.catalog.leaves)}{art('samoyed',layout.catalog.samoyed)}{contact('samoyed',layout.catalog.samoyed)}{art('yarn',layout.catalog.yarn)}{contact('yarn',layout.catalog.yarn)}</>}

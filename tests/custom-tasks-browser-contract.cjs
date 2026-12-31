@@ -3,6 +3,7 @@ const test = require("node:test");
 const playwright = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 
 const baseUrl = process.env.CATTASKS_BASE_URL || "http://127.0.0.1:3002";
+const appOrigin = new URL(baseUrl).origin;
 const legacyStorageKey = "cattasks.custom-tasks.v1";
 const databaseName = "cattasks.custom-tasks";
 const storeName = "documents";
@@ -39,8 +40,9 @@ function importPayload(name, tasks, bytes) {
 
 async function seedLegacyDocument(target, raw) {
   await target.addInitScript(({origin, key, raw}) => {
-    if (location.origin === origin) localStorage.setItem(key, raw);
-  }, {origin: new URL(baseUrl).origin, key: legacyStorageKey, raw});
+    if (window !== window.top || location.origin !== origin) return;
+    localStorage.setItem(key, raw);
+  }, {origin: appOrigin, key: legacyStorageKey, raw});
 }
 
 async function downloadCustomTasks(page, name = "Export tasks") {
@@ -920,7 +922,7 @@ test("a delayed import uses current readiness and export stays blocked until the
   const page = await context.newPage();
   const existing = customTask("saved-before-ready", {topic: "Logic"});
   const delayed = customTask("delayed-after-ready", {topic: "Arrays"});
-  await page.addInitScript(({key, existing}) => localStorage.setItem(key, JSON.stringify({version: 1, tasks: [existing]})), {key: legacyStorageKey, existing});
+  await seedLegacyDocument(page, JSON.stringify({version: 1, tasks: [existing]}));
   await page.addInitScript(() => {
     const original = File.prototype.text;
     window.__releaseDelayedImport = null;
@@ -1013,7 +1015,8 @@ test("aborted and rejected IndexedDB document writes never publish a task, and R
   const existing = customTask("failure-existing", {topic: "Logic"});
   const incoming = customTask("failure-incoming", {topic: "Numbers"});
   const legacyRaw = JSON.stringify({version: 1, tasks: [existing]});
-  await context.addInitScript(({legacyStorageKey, legacyRaw, storeName, documentKey}) => {
+  await context.addInitScript(({origin, legacyStorageKey, legacyRaw, storeName, documentKey}) => {
+    if (window !== window.top || location.origin !== origin) return;
     localStorage.setItem(legacyStorageKey, legacyRaw);
     const nativePut = IDBObjectStore.prototype.put;
     window.__abortNextCustomTaskWrite = false;
@@ -1033,7 +1036,7 @@ test("aborted and rejected IndexedDB document writes never publish a task, and R
       }
       return nativePut.call(this, value, key);
     };
-  }, {legacyStorageKey, legacyRaw, storeName, documentKey});
+  }, {origin: appOrigin, legacyStorageKey, legacyRaw, storeName, documentKey});
   const page = await context.newPage();
   const seen = await diagnostics(page);
 
@@ -1081,7 +1084,8 @@ test("an unavailable initial IndexedDB open blocks export until Retry migrates t
   const context = await browser.newContext();
   const existing = customTask("open-retry-existing", {topic: "Strings"});
   const legacyRaw = JSON.stringify({version: 1, tasks: [existing]});
-  await context.addInitScript(({legacyStorageKey, legacyRaw}) => {
+  await context.addInitScript(({origin, legacyStorageKey, legacyRaw}) => {
+    if (window !== window.top || location.origin !== origin) return;
     localStorage.setItem(legacyStorageKey, legacyRaw);
     const nativeIndexedDb = window.indexedDB;
     window.__rejectCustomTaskOpen = true;
@@ -1092,7 +1096,7 @@ test("an unavailable initial IndexedDB open blocks export until Retry migrates t
         return nativeIndexedDb;
       },
     });
-  }, {legacyStorageKey, legacyRaw});
+  }, {origin: appOrigin, legacyStorageKey, legacyRaw});
   const page = await context.newPage();
   const seen = await diagnostics(page);
 
@@ -1282,7 +1286,7 @@ test("ordinary malformed and duplicate storage documents remain errors without a
     ]});
     for (const raw of ["{", JSON.stringify({version: 1, tasks: [customTask("duplicate"), customTask("duplicate")]}), JSON.stringify({version: 1, tasks: [duplicateSolutionId]})]) {
       const context = await browser.newContext();
-      await context.addInitScript(({legacyStorageKey, raw}) => localStorage.setItem(legacyStorageKey, raw), {legacyStorageKey, raw});
+      await seedLegacyDocument(context, raw);
       const page = await context.newPage();
       await page.addInitScript(({databaseName, storeName, documentKey}) => {
         const nativePut = IDBObjectStore.prototype.put;
@@ -1318,7 +1322,7 @@ test("an external collision reread quarantines a previously selected custom work
   const collision = customTask("race");
   const companion = customTask("companion-after-collision");
   const collisionRaw = JSON.stringify({version: 1, tasks: [collision, companion]});
-  await context.addInitScript(({legacyStorageKey, existing}) => localStorage.setItem(legacyStorageKey, JSON.stringify({version: 1, tasks: [existing]})), {legacyStorageKey, existing});
+  await seedLegacyDocument(context, JSON.stringify({version: 1, tasks: [existing]}));
   const page = await context.newPage();
   const seen = await diagnostics(page);
   try {
@@ -1395,7 +1399,7 @@ test("a pending valid reread blocks writes while retaining the last validated se
   const context = await browser.newContext();
   const existing = customTask("pending-reread-selected");
   const validRaw = JSON.stringify({version: 1, tasks: [existing]});
-  await context.addInitScript(({legacyStorageKey, validRaw}) => localStorage.setItem(legacyStorageKey, validRaw), {legacyStorageKey, validRaw});
+  await seedLegacyDocument(context, validRaw);
   const page = await context.newPage();
   const seen = await diagnostics(page);
   try {

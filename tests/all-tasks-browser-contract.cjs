@@ -78,6 +78,28 @@ async function prepare(page, routeCatalog) {
   return {consoleErrors, pageErrors, failedRequests, failedResponses};
 }
 
+async function chooseThemeBeforeCatalogue(page, theme, {checkTyranidCapability = false} = {}) {
+  await page.getByRole("button", {name: /Choose theme.*current:/i}).click();
+  const themeOption = page.getByRole("group", {name: "Themes", exact: true}).getByRole("button", {name: theme, exact: true});
+  const motion = page.getByRole("button", {name: "Motion", exact: true});
+  const canRender = (checkTyranidCapability || theme === "Tzeentch") && await motion.getAttribute("aria-pressed") === "true" && await page.evaluate(() => {
+    if (document.hidden || innerWidth < 900 || innerHeight < 740 || matchMedia("(prefers-reduced-motion: reduce)").matches) return false;
+    const canvas = document.createElement("canvas");
+    const webgl = canvas.getContext("webgl2") ?? canvas.getContext("webgl");
+    webgl?.getExtension("WEBGL_lose_context")?.loseContext();
+    return webgl !== null && typeof createImageBitmap === "function";
+  });
+
+  // Opening All tasks tears down the Tzeentch side scene. Observe both idle sheets through transfer completion.
+  const sceneLoads = canRender && theme === "Tzeentch" ? ["familiar", "screamer"].map(actor => {
+    const url = new URL(`/cattasks/ambient/tzeentch/${actor}/idle.png`, baseUrl).href;
+    return page.waitForEvent("requestfinished", {predicate: request => request.url() === url, timeout: 15_000});
+  }) : [];
+  await Promise.all([themeOption.click(), ...sceneLoads]);
+  await page.locator(`[data-cattasks-theme="${theme.toLowerCase()}"]`).waitFor({state: "attached"});
+  return canRender;
+}
+
 async function setDraft(page, previous, next) {
   await revealSolution(page);
   await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
@@ -172,6 +194,52 @@ async function focusWithKeyboard(page, locator, label) {
     }
   }
   assert.fail(`${label} is not reachable by sequential keyboard navigation`);
+}
+
+async function holdAnimationFrames(page) {
+  // Keep native keyboard input and rendering active while page callbacks wait for release.
+  const release = await page.evaluateHandle(() => {
+    const request = window.requestAnimationFrame;
+    const cancel = window.cancelAnimationFrame;
+    const pending = new Map();
+    let released = false;
+
+    window.requestAnimationFrame = callback => {
+      if (released) return request.call(window, callback);
+      const run = timestamp => {
+        if (!released) {
+          pending.set(id, request.call(window, run));
+          return;
+        }
+        pending.delete(id);
+        callback(timestamp);
+      };
+      const id = request.call(window, run);
+      pending.set(id, id);
+      return id;
+    };
+    window.cancelAnimationFrame = id => {
+      cancel.call(window, pending.get(id) ?? id);
+      pending.delete(id);
+    };
+
+    return async () => {
+      released = true;
+      try {
+        await new Promise(resolve => request.call(window, () => request.call(window, resolve)));
+      } finally {
+        window.requestAnimationFrame = request;
+        window.cancelAnimationFrame = cancel;
+      }
+    };
+  });
+  return async () => {
+    try {
+      await release.evaluate(resume => resume());
+    } finally {
+      await release.dispose();
+    }
+  };
 }
 
 function catalogueRows(page) {
@@ -271,8 +339,8 @@ test("All tasks uses real catalogue rows, combined filters, and preserves the Pr
     const topicGroup = page.getByRole("group", {name: "Topics"});
     const statusGroup = page.getByRole("group", {name: "Status"});
     assert.equal(await topicGroup.getByRole("radio").count(), 5, "Topics exposes exactly the supported taxonomy choices");
-    assert.equal(await statusGroup.getByRole("radio").count(), 3, "Status exposes exactly the approved choices");
-    for (const name of ["All topics", "Arrays", "Strings", "Numbers", "Logic", "All statuses", "Not started", "Completed"]) {
+    assert.equal(await statusGroup.getByRole("radio").count(), 4, "Status exposes exactly the approved choices");
+    for (const name of ["All topics", "Arrays", "Strings", "Numbers", "Logic", "All statuses", "Not started", "In progress", "Completed"]) {
       await page.getByRole("radio", {name, exact: true}).waitFor({state: "visible"});
     }
     assert.equal(await page.getByRole("radio", {name: "All topics"}).isChecked(), true);
@@ -284,7 +352,7 @@ test("All tasks uses real catalogue rows, combined filters, and preserves the Pr
     const currentRow = page.locator('li[aria-current="true"]');
     assert.equal(await currentRow.count(), 1, "exactly one selected task is marked current");
     assert.equal(await currentRow.getByText("Numbers", {exact: true}).count(), 1);
-    assert.equal(await page.getByText("In progress", {exact: true}).count(), 1, "the current task status is derived from its edited real workspace");
+    assert.equal(await currentRow.getByText("In progress", {exact: true}).count(), 1, "the current task status is derived from its edited real workspace");
     await catalogueRowAction(currentRow).click();
     await page.getByRole("button", {name: "All tasks"}).waitFor({state: "visible"});
     assert.equal(await page.getByLabel("Hints (0): Показаны подсказки").getAttribute("aria-label"), "Hints (0): Показаны подсказки", "Back preserves the active tab");
@@ -317,7 +385,7 @@ test("All tasks uses real catalogue rows, combined filters, and preserves the Pr
     await page.getByRole("radio", {name: "All topics"}).check();
     await search.fill("TORTOISE");
     await page.getByText("Tortoise race", {exact: true}).waitFor({state: "visible"});
-    assert.equal(await page.getByText("In progress", {exact: true}).count(), 1, "All statuses includes In progress");
+    assert.equal(await catalogueRows(page).getByText("In progress", {exact: true}).count(), 1, "All statuses includes In progress");
     await page.getByRole("radio", {name: "Not started"}).check();
     await page.getByText("No tasks match these filters.", {exact: true}).waitFor({state: "visible"});
 
@@ -418,6 +486,12 @@ test("All tasks difficulty is an accessible multi-select applied before eight-ro
     await page.getByRole("button", {name: "Next page"}).click();
     await page.getByText("9–10 of 10 tasks", {exact: true}).waitFor({state: "visible"});
     assert.deepEqual(await page.locator("[data-task-ordinal]").allTextContents(), ["09", "10"]);
+    const taskList = page.getByRole("region", {name: "Task list", exact: true});
+    await taskList.and(page.locator(":focus")).waitFor();
+    assert.equal(await taskList.evaluate(node => {
+      const {top} = node.getBoundingClientRect();
+      return top >= 0 && top < innerHeight;
+    }), true, "Next page focuses the Task list and brings its start into view when focus stays with pagination");
 
     await medium.click();
     await page.getByText("1–6 of 6 tasks", {exact: true}).waitFor({state: "visible"});
@@ -466,6 +540,78 @@ test("All tasks difficulty is an accessible multi-select applied before eight-ro
   }
 });
 
+test("In progress is keyboard-selectable and intersects real filters before paginating", {timeout: 55_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1440, height: 900}});
+  const page = await context.newPage();
+  try {
+    const seeded = mixedDifficultyCatalog.tasks.filter(task => ["digitize", "medium-second", "no-space", "legacy-unrated"].includes(task.id));
+    const codeFor = task => `${task.starterCode}\n// Draft of ${task.id}`;
+    await page.addInitScript(({origin, drafts}) => {
+      if (location.origin !== origin || window.top !== window) return;
+      for (const {taskId, draft} of drafts) {
+        localStorage.setItem(`cattasks:task-draft:v1:${taskId}`, JSON.stringify({version: 1, taskId, draft, updatedAt: 1}));
+      }
+    }, {origin: new URL(baseUrl).origin, drafts: seeded.map(task => ({taskId: task.id, draft: codeFor(task)}))});
+    const diagnostics = await prepare(page, route => route.fulfill({contentType: "application/json", body: JSON.stringify(mixedDifficultyCatalog)}));
+    assert.equal((await page.goto(baseUrl, {waitUntil: "domcontentloaded"}))?.status(), 200);
+    await page.getByRole("button", {name: "All tasks", exact: true}).press("Enter");
+    const search = page.getByRole("searchbox", {name: "Search tasks"});
+    await search.waitFor();
+    assert.equal(await search.evaluate(node => node === document.activeElement), true);
+    const statusGroup = page.getByRole("group", {name: "Status", exact: true});
+    const inProgress = statusGroup.getByRole("radio", {name: "In progress", exact: true});
+    const statusSnapshot = () => inProgress.evaluate(node => ({focused: node === document.activeElement, x: scrollX, y: scrollY}));
+    const resumeFrames = await holdAnimationFrames(page);
+    let beforeFrame;
+    try {
+      await page.getByRole("button", {name: "Next page", exact: true}).click();
+      await page.getByText("9–10 of 10 tasks", {exact: true}).waitFor();
+      await focusWithKeyboard(page, statusGroup.getByRole("radio", {name: "All statuses", exact: true}), "Status radio group");
+      await page.keyboard.press("ArrowRight");
+      assert.equal(await statusGroup.getByRole("radio", {name: "Not started", exact: true}).isChecked(), true);
+      await page.keyboard.press("ArrowRight");
+      assert.equal(await inProgress.isChecked(), true);
+      await page.getByText("1–4 of 4 tasks", {exact: true}).waitFor();
+      beforeFrame = await statusSnapshot();
+      assert.equal(beforeFrame.focused, true, "the native Status arrows deliberately move focus before the pagination frame");
+    } finally {
+      await resumeFrames();
+    }
+    assert.deepEqual(await statusSnapshot(), beforeFrame, "the pagination frame preserves deliberate Status focus and scroll");
+    assert.deepEqual(await page.locator("[data-task-ordinal]").allTextContents(), ["02", "05", "03", "10"]);
+    assert.equal(await catalogueRows(page).getByText("In progress", {exact: true}).count(), 4);
+
+    await search.fill("array search needle");
+    await page.getByRole("radio", {name: "Arrays", exact: true}).check();
+    const arrayRow = catalogueRows(page).filter({has: page.getByRole("heading", {name: "Medium array sum", exact: true})});
+    await arrayRow.waitFor();
+    assert.equal(await catalogueRows(page).count(), 1);
+    await page.getByRole("group", {name: "Difficulty"}).getByRole("button", {name: "Medium", exact: true}).press("Space");
+    await page.getByText("No tasks match these filters.", {exact: true}).waitFor();
+    await page.getByRole("group", {name: "Difficulty"}).getByRole("button", {name: "All", exact: true}).click();
+    await arrayRow.waitFor();
+    assert.equal(await catalogueRows(page).count(), 1);
+    assert.equal(await inProgress.isChecked(), true);
+
+    await page.setViewportSize({width: 390, height: 844});
+    await revealCompactFilters(page);
+    await assertHorizontallyReachable(page, inProgress.locator("xpath=ancestor::label[1]"), "In progress at 390px");
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0);
+    await catalogueRowAction(arrayRow).press("Enter");
+    await assertActiveEditorDraft(page, codeFor(seeded.find(task => task.id === "digitize")), "opening a filtered row restores its own durable draft");
+    await page.getByRole("button", {name: "All tasks", exact: true}).press("Enter");
+    await page.getByRole("button", {name: "Back to task", exact: true}).press("Enter");
+    const allTasks = page.getByRole("button", {name: "All tasks", exact: true});
+    await allTasks.waitFor();
+    assert.equal(await allTasks.evaluate(node => node === document.activeElement), true, "Back restores focus to the catalogue entry");
+    for (const issues of Object.values(diagnostics)) assert.deepEqual(issues, []);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
 test("Warhammer catalogue v3 controls keep real filtering state and scoped painted surfaces", {timeout: 90_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
 
@@ -482,9 +628,8 @@ test("Warhammer catalogue v3 controls keep real filtering state and scoped paint
         const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
         assert.equal(response.status(), 200, `${scenario.name} starts from the isolated loopback fixture`);
 
-        const themeTrigger = page.getByRole("button", {name: /Choose theme.*current:/i});
-        await themeTrigger.click();
-        await page.getByRole("group", {name: "Themes", exact: true}).getByRole("button", {name: scenario.name, exact: true}).click();
+        const canRenderTyranid = await chooseThemeBeforeCatalogue(page, scenario.name, {checkTyranidCapability: true});
+        const tyranidCanvas = page.getByRole("region", {name: "Pet feeding strip"}).locator('[data-pet-renderer="tyranid"] canvas');
         await page.getByRole("button", {name: "All tasks", exact: true}).click();
 
         const controls = page.locator(`.ct-controls[data-theme='${scenario.controlsTheme}']`);
@@ -537,11 +682,16 @@ test("Warhammer catalogue v3 controls keep real filtering state and scoped paint
         const emptyDifficultyPaints = await Promise.all([easy, medium, hard].map(paint));
         assert.equal(new Set(emptyDifficultyPaints).size, 1, "an empty selection has no surviving amber difficulty member");
 
+        // The empty difficulty state brings the pet strip into view. The canvas attaches after the atlas has loaded and decoded.
+        if (canRenderTyranid) await tyranidCanvas.waitFor({state: "attached", timeout: 15_000});
         await all.click();
         await page.getByText("1–8 of 10 tasks", {exact: true}).waitFor({state: "visible"});
+        // The full list moves the strip offscreen. Wait for teardown so the search observes a fresh canvas.
+        if (canRenderTyranid) await tyranidCanvas.waitFor({state: "detached", timeout: 15_000});
         await search.fill("medium array");
         await page.getByText("Medium array sum", {exact: true}).waitFor({state: "visible"});
         assert.equal(await controls.locator("li").count(), 1, "the styled search field still drives the real catalogue filtering state");
+        if (canRenderTyranid) await tyranidCanvas.waitFor({state: "attached", timeout: 15_000});
         await search.fill("");
 
         const currentRowPresentation = await currentRow.evaluate(row => {
@@ -865,8 +1015,35 @@ test("Tzeentch Industrial catalogue compacts its live management row and vertica
   const diagnostics = await prepare(page, route => route.fulfill({contentType: "application/json", body: JSON.stringify(mixedDifficultyCatalog)}));
 
   try {
-    const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
-    assert.equal(response.status(), 200, "the Industrial scenario starts from the inert catalogue fixture");
+    const lightArt = new Set([
+      "bee-flight-atlas.webp",
+      "butterfly-copper-atlas.webp",
+      "butterfly-violet-atlas.webp",
+      "catbeetle-flight-v2-atlas.webp",
+      "catbeetle-actions-v3.webp",
+    ].map(file => new URL(`/cattasks/ambient/${file}`, baseUrl).href));
+    const recordTransfer = request => lightArt.delete(request.url());
+    page.on("requestfinished", recordTransfer);
+    try {
+      const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
+      assert.equal(response.status(), 200, "the Industrial scenario starts from the inert catalogue fixture");
+
+      const canRenderLightArt = await page.evaluate(() => {
+        const canvas = document.createElement("canvas");
+        const webgl = canvas.getContext("webgl2") ?? canvas.getContext("webgl");
+        webgl?.getExtension("WEBGL_lose_context")?.loseContext();
+        return webgl !== null && typeof createImageBitmap === "function";
+      });
+      // Reduced motion still loads Light art. Let its real transfers finish before switching scenes.
+      if (canRenderLightArt) {
+        await Promise.all(Array.from(lightArt, url => page.waitForEvent("requestfinished", {
+          predicate: request => request.url() === url,
+          timeout: 15_000,
+        })));
+      }
+    } finally {
+      page.off("requestfinished", recordTransfer);
+    }
 
     const themeTrigger = page.getByRole("button", {name: /Choose theme.*current:/i});
     await themeTrigger.click();
@@ -985,9 +1162,9 @@ test("Tzeentch Industrial catalogue compacts its live management row and vertica
     assert.ok(levelBoxes[0].y < levelBoxes[1].y && levelBoxes[1].y < levelBoxes[2].y, "Difficulty choices retain their Easy, Medium, Hard vertical reading order");
 
     const status = page.getByRole("group", {name: "Status", exact: true});
-    const statusChoices = ["All statuses", "Not started", "Completed"];
+    const statusChoices = ["All statuses", "Not started", "In progress", "Completed"];
     const radios = status.getByRole("radio");
-    assert.equal(await radios.count(), statusChoices.length, "the compact catalogue exposes exactly the three approved truthful status choices");
+    assert.equal(await radios.count(), statusChoices.length, "the compact catalogue exposes exactly the four approved status choices");
     for (const name of statusChoices) {
       const radio = status.getByRole("radio", {name, exact: true});
       const label = radio.locator("xpath=ancestor::label[1]");
@@ -1054,8 +1231,7 @@ test("all six theme catalogues reflow only the 841 through 859px workspace band"
       try {
         const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
         assert.equal(response.status(), 200, `${theme} starts from the inert catalogue fixture`);
-        await page.getByRole("button", {name: /Choose theme.*current:/i}).click();
-        await page.getByRole("group", {name: "Themes", exact: true}).getByRole("button", {name: theme, exact: true}).click();
+        await chooseThemeBeforeCatalogue(page, theme);
         await page.getByRole("button", {name: "All tasks", exact: true}).click();
         await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
 

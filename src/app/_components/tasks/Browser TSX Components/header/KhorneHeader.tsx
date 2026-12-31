@@ -44,11 +44,8 @@ export function WarhammerCatalogHeader({className, onBack, theme = 'khorne'}: Wa
 }
 
 export function KhorneDashboardHeader({className, isAllTasksOpen, onAllTasks, onBack, allTasksButtonRef, theme = 'khorne', construction = 'industrial', workspaceWidth = 320, appearanceHostRef}: KhorneDashboardHeaderProps) {
-    const {tasks, catalogError, selectedTask, selectPreviousTask, selectNextTask} = useTaskContext();
+    const {tasks, catalogError, selectedTask, previousTaskDisabled, nextTaskDisabled, selectPreviousTask, selectNextTask} = useTaskContext();
     const hasTasks = tasks.length > 0;
-    const selectedIndex = selectedTask ? tasks.findIndex(task => task.id === selectedTask.id) : -1;
-    const previousDisabled = selectedIndex <= 0;
-    const nextDisabled = !hasTasks || selectedIndex >= tasks.length - 1;
     const title = selectedTask
         ? selectedTask.title
         : catalogError
@@ -58,7 +55,7 @@ export function KhorneDashboardHeader({className, isAllTasksOpen, onAllTasks, on
                 : 'Loading tasks…';
 
     return <div className={`${styles.dashboardShell} ${isAllTasksOpen ? styles.catalogueDashboardShell : ''} ${className ?? ''}`} data-cattasks-v146-shell="" data-warhammer-variant={theme}>
-        <V146Header width={workspaceWidth} construction={construction} theme={theme} mode={isAllTasksOpen ? 'catalogue' : 'task'} title={title} taskNumber={selectedTask?.ordinal} onBack={isAllTasksOpen ? onBack : onAllTasks} onPrevious={() => { if (!previousDisabled) selectPreviousTask(); }} onNext={() => { if (!nextDisabled) selectNextTask(); }} previousDisabled={previousDisabled} nextDisabled={nextDisabled} backButtonRef={allTasksButtonRef} appearanceHostRef={appearanceHostRef}/>
+        <V146Header width={workspaceWidth} construction={construction} theme={theme} mode={isAllTasksOpen ? 'catalogue' : 'task'} title={title} taskNumber={selectedTask?.ordinal} onBack={isAllTasksOpen ? onBack : onAllTasks} onPrevious={selectPreviousTask} onNext={selectNextTask} previousDisabled={previousTaskDisabled} nextDisabled={nextTaskDisabled} backButtonRef={allTasksButtonRef} appearanceHostRef={appearanceHostRef}/>
     </div>;
 }
 

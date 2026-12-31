@@ -1,0 +1,131 @@
+.controls {
+    --learning-accent: var(--cattasks-accent, #356b48);
+    --learning-border: var(--cattasks-border, #cedacf);
+    --learning-face: var(--cattasks-panel, #fffdf8);
+    --learning-hover: var(--cattasks-panel-subtle, #f3eedf);
+    --learning-focus: var(--khorne-focus, var(--cattasks-ink-strong, #12442c));
+    display: grid;
+    gap: .55rem;
+    min-width: 0;
+    margin-block-start: .75rem;
+    padding-block-start: .65rem;
+    border-block-start: 1px solid var(--learning-border);
+    color: var(--cattasks-ink, #12442c);
+    overflow-wrap: anywhere;
+}
+
+.actions {
+    display: flex;
+    align-items: stretch;
+    flex-wrap: wrap;
+    gap: .5rem;
+}
+
+.action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 42px;
+    padding: .4rem .75rem;
+    border: 1px solid var(--learning-accent);
+    border-radius: 10px;
+    background: var(--learning-face);
+    color: inherit;
+    font: inherit;
+    font-weight: 700;
+    line-height: 1.25;
+    text-align: center;
+    cursor: pointer;
+}
+
+.action:hover,
+.confirm {
+    background: var(--learning-hover);
+}
+
+.action:focus-visible,
+.fileInput:focus-within {
+    outline: 3px solid var(--learning-focus);
+    outline-offset: 2px;
+}
+
+.fileInput {
+    position: relative;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    gap: .4rem;
+    text-align: start;
+}
+
+/* Keep the native chooser focusable without exposing browser-localized chrome. */
+.fileInput input {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    clip-path: inset(50%);
+}
+
+.fileButton {
+    padding: .3rem .55rem;
+    border: 1px solid var(--learning-border);
+    border-radius: 8px;
+    background: var(--learning-hover);
+    font-size: .875em;
+}
+
+.action:disabled,
+.action[aria-disabled='true'] {
+    background: var(--learning-face);
+    opacity: .65;
+    cursor: not-allowed;
+}
+
+.error {
+    border-inline-start: 3px solid var(--learning-accent);
+    padding-inline-start: .5rem;
+}
+
+.preview {
+    display: grid;
+    gap: .55rem;
+    border: 1px solid var(--learning-border);
+    border-radius: 12px;
+    background: var(--learning-face);
+    padding: .75rem;
+    max-width: 100%;
+}
+
+.preview:focus-within {
+    border-color: var(--learning-accent);
+}
+
+.preview h2 {
+    font-weight: 700;
+}
+
+.comparison {
+    display: grid;
+    grid-template-columns: minmax(0, min(42%, 12rem)) minmax(0, 1fr);
+    gap: .25rem .75rem;
+}
+
+.comparison dt {
+    font-weight: 600;
+}
+
+@media (max-width: 480px) {
+    .toolbar > .action {
+        flex: 1 1 10rem;
+    }
+}
+
+@media (forced-colors: active) {
+    .action:focus-visible,
+    .fileInput:focus-within {
+        outline-color: Highlight;
+    }
+}

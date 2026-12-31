@@ -169,7 +169,7 @@ test("stale, switched, and repeated Test completions cannot complete another gen
   assert.equal(status(state, "digitize"), "Not started", "selection alone remains non-progress");
 });
 
-test("workspaces are session-local and status is keyed independently by stable task ID", () => {
+test("workspaces project status independently by stable task ID and require evidence for completion", () => {
   let state = workspace.createTaskWorkspaceState();
   state = workspace.selectTask(state, "race", "race");
   const race = start(state, "race", "test");
@@ -179,5 +179,5 @@ test("workspaces are session-local and status is keyed independently by stable t
 
   assert.equal(status(state, "race"), "Completed");
   assert.equal(status(state, "digitize"), "In progress");
-  assert.equal(status(workspace.createTaskWorkspaceState(), "race"), "Not started", "a new state has no persisted completion");
+  assert.equal(status(workspace.createTaskWorkspaceState(), "race"), "Not started", "a projection with no live or hydrated evidence cannot claim completion");
 });

@@ -5,11 +5,14 @@ const DRAFT_AUTHOR_KEY = 'cattasks:task-draft-author:v1';
 const DRAFT_WORKSPACE_GATE = 'cattasks:task-draft-workspace:v1';
 const DRAFT_PRESENCE_PREFIX = `${DRAFT_WORKSPACE_GATE}:presence:`;
 const DRAFT_SOLO_PREFIX = `${DRAFT_WORKSPACE_GATE}:solo:`;
-const MAX_DRAFT_LENGTH = 200_000;
+import type {RecoveredTask} from './taskWorkspaceState';
+
+export const MAX_DRAFT_LENGTH = 200_000;
 // One draft character can grow to six characters in JSON.
 const MAX_STORED_RECORD_LENGTH = MAX_DRAFT_LENGTH * 6 + 1_000;
-const MAX_DRAFT_VERSIONS = 16;
+export const MAX_DRAFT_VERSIONS = 16;
 const LEGACY_DRAFT_ID = MAX_DRAFT_VERSIONS;
+export const FIRST_RECOVERED_DRAFT_ID = LEGACY_DRAFT_ID + 1;
 
 const SESSION_ONLY = {kind: 'session', message: 'Draft kept in this tab.'} as const;
 
@@ -23,6 +26,7 @@ export type TaskDraftVersion = {
     readonly draft: string;
     readonly authorId?: string;
     readonly requiresAuthor?: true;
+    readonly legacy?: true;
 };
 
 type ProtectedDraftAuthor = {
@@ -76,7 +80,7 @@ export type TaskDraftReadResult =
     | { readonly kind: 'found'; readonly draft: string; readonly storage: {readonly kind: 'saved'}; readonly version: TaskDraftVersion; readonly versions: readonly TaskDraftVersion[]; readonly replacementPolicy: DraftReplacementPolicy };
 
 type TaskDraftWriteResult =
-    | { readonly kind: 'saved'; readonly version: TaskDraftVersion; readonly versions: readonly TaskDraftVersion[] }
+    | { readonly kind: 'saved'; readonly version: TaskDraftVersion; readonly versions: readonly TaskDraftVersion[]; readonly recoveryKnown: boolean }
     | typeof SESSION_ONLY;
 
 export function taskDraftStorageKey(taskId: string): string {
@@ -87,8 +91,23 @@ export function legacyTaskDraftStorageKey(taskId: string): string {
     return `${LEGACY_DRAFT_STORAGE_PREFIX}${encodeURIComponent(taskId)}`;
 }
 
-export function getTaskIdFromDraftStorageKey(key: string): string | null {
-    const prefix = [DRAFT_STORAGE_PREFIX, LEGACY_DRAFT_STORAGE_PREFIX].find(candidate => key.startsWith(candidate));
+const SAVED_SOLUTION_PREFIX = 'cattasks:saved-solution:v1:';
+export const savedSolutionStorageKey = (taskId: string) => `${SAVED_SOLUTION_PREFIX}${encodeURIComponent(taskId)}`;
+
+/** Draft, solution and restore writers take the same task locks in key order. */
+export function withTaskDraftLocks<T>(taskIds: readonly string[], work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const locks = window.navigator?.locks;
+    const keys = [...new Set(taskIds.map(taskDraftStorageKey))].sort();
+    if (keys.length && !locks) return Promise.reject(new Error('Task storage locks are unavailable.'));
+    const acquire = (index: number): Promise<T> => {
+        signal?.throwIfAborted();
+        return index === keys.length ? work() : locks.request(keys[index], {signal}, () => acquire(index + 1));
+    };
+    return acquire(0);
+}
+
+function getTaskIdFromStorageKey(key: string, prefixes: readonly string[]): string | null {
+    const prefix = prefixes.find(candidate => key.startsWith(candidate));
     if (!prefix) return null;
     try {
         return decodeURIComponent(key.slice(prefix.length));
@@ -96,6 +115,11 @@ export function getTaskIdFromDraftStorageKey(key: string): string | null {
         return null;
     }
 }
+
+export const getTaskIdFromDraftStorageKey = (key: string) =>
+    getTaskIdFromStorageKey(key, [DRAFT_STORAGE_PREFIX, LEGACY_DRAFT_STORAGE_PREFIX]);
+
+export const getTaskIdFromSavedSolutionKey = (key: string) => getTaskIdFromStorageKey(key, [SAVED_SOLUTION_PREFIX]);
 
 function isDraft(value: unknown): value is string {
     return typeof value === 'string' && value.length <= MAX_DRAFT_LENGTH;
@@ -138,7 +162,7 @@ function parseDraftRecord(raw: string): Record<string, unknown> | null {
     }
 }
 
-function readLegacyDraft(storage: Storage, taskId: string): DraftSnapshot | null {
+function readLegacyDraft(storage: Pick<Storage, 'getItem'>, taskId: string): DraftSnapshot | null {
     const raw = storage.getItem(legacyTaskDraftStorageKey(taskId));
     if (raw === null || raw.length > MAX_STORED_RECORD_LENGTH) return null;
     const candidate = parseDraftRecord(raw);
@@ -161,7 +185,7 @@ function includeLegacyDraft(
     return [...versions, legacyDraftVersion(legacy)];
 }
 
-function readStoredDrafts(storage: Storage, key: string, taskId: string): StoredDraftVersions | null {
+function readStoredDrafts(storage: Pick<Storage, 'getItem'>, key: string, taskId: string): StoredDraftVersions | null {
     const raw = storage.getItem(key);
     if (raw === null || raw.length > MAX_STORED_RECORD_LENGTH * (MAX_DRAFT_VERSIONS + 1)) return null;
     const candidate = parseDraftRecord(raw);
@@ -248,6 +272,47 @@ export function readTaskDraft(taskId: string): TaskDraftReadResult {
     } catch {
         return {kind: 'missing', storage: SESSION_ONLY, versions: []};
     }
+}
+
+export type TaskDraftFacts = {
+    readonly selected: TaskDraftReadResult;
+    readonly nativeV1: string | null;
+    readonly nativeV2: string | null;
+    readonly incompatible: boolean;
+};
+
+/** Keep native occupancy separate from the selected branch so unreadable or malformed data cannot prove a clean starter. */
+export function readTaskDraftFacts(taskId: string, recovery?: RecoveredTask): TaskDraftFacts {
+    const key = taskDraftStorageKey(taskId);
+    const legacyKey = legacyTaskDraftStorageKey(taskId);
+    const nativeV2 = window.localStorage.getItem(key);
+    const nativeV1 = window.localStorage.getItem(legacyKey);
+    const native = {getItem: (name: string) => name === key ? nativeV2 : nativeV1};
+    const legacy = readLegacyDraft(native, taskId);
+    let stored: StoredDraftVersions | null = null;
+    try {
+        stored = readStoredDrafts(native, key, taskId);
+    } catch {
+        // Preserve the raw envelope for archive export and avoid claiming an untouched starter.
+    }
+    const nativeVersions = includeLegacyDraft(stored?.versions ?? [], legacy, stored?.migratedLegacy);
+    const versions = [...nativeVersions, ...(recovery?.versions ?? [])];
+    const preference = readPreference(key);
+    const version = versions.find(item => item.id === preference?.versionId) ?? nativeVersions[0] ??
+        recovery?.versions.find(item => item.id === recovery.effectiveId);
+    const selected: TaskDraftReadResult = version
+        ? {kind: 'found', draft: version.draft, storage: {kind: 'saved'}, version, versions,
+            replacementPolicy: preference || version.id > LEGACY_DRAFT_ID ? 'owner-only' : 'observed'}
+        : {kind: 'missing', storage: {kind: 'ready'}, versions};
+    return {selected, nativeV1, nativeV2, incompatible: nativeV2 !== null && !stored || nativeV1 !== null && !legacy};
+}
+
+export function hasUntouchedStarter(facts: TaskDraftFacts): boolean {
+    return facts.nativeV1 === null && facts.nativeV2 === null && facts.selected.kind === 'missing';
+}
+
+export function isLegacyDraftVersion(version: TaskDraftVersion): boolean {
+    return version.id === LEGACY_DRAFT_ID || version.legacy === true;
 }
 
 function readDraftAuthorPreference(): DraftAuthorPreference | null | undefined {
@@ -399,6 +464,7 @@ export async function writeTaskDraft(
     signal?: AbortSignal,
     owner?: TaskDraftOwner,
     replacementPolicy: DraftReplacementPolicy = 'observed',
+    readRecovery?: () => Promise<RecoveredTask | undefined>,
 ): Promise<TaskDraftWriteResult> {
     if (!isDraft(draft)) return SESSION_ONLY;
     try {
@@ -410,11 +476,24 @@ export async function writeTaskDraft(
         // The read, comparison, and replacement must use one origin-wide lock.
         return await locks.request(key, {signal}, async (): Promise<TaskDraftWriteResult> => {
             if (signal?.aborted) return SESSION_ONLY;
+            let recovered: RecoveredTask | undefined;
+            let recoveryKnown = true;
+            try {
+                recovered = await readRecovery?.();
+            } catch {
+                recoveryKnown = false;
+            }
+            if (signal?.aborted) return SESSION_ONLY;
             const storage = window.localStorage;
             const stored = readStoredDrafts(storage, key, taskId);
             const versions = stored?.versions ?? [];
+            const protectedVersions = recovered?.versions ?? [];
             const save = (id: number): TaskDraftWriteResult => {
                 if (id >= MAX_DRAFT_VERSIONS || signal?.aborted) return SESSION_ONLY;
+                // An append at capacity must keep the live edit in the tab and preserve every protected branch.
+                if (id === versions.length && versions.length + protectedVersions.filter(branch => !isLegacyDraftVersion(branch)).length >= MAX_DRAFT_VERSIONS) {
+                    return SESSION_ONLY;
+                }
                 const legacy = readLegacyDraft(storage, taskId);
                 let migratedLegacy = stored?.migratedLegacy;
                 // Consume the observed baseline on the first successful v2 edit only.
@@ -449,7 +528,7 @@ export async function writeTaskDraft(
                 const maxLength = MAX_STORED_RECORD_LENGTH * (next.length + (migratedLegacy ? 1 : 0));
                 if (raw.length > maxLength) return SESSION_ONLY;
                 storage.setItem(key, raw);
-                return {kind: 'saved', version, versions: includeLegacyDraft(next, legacy, migratedLegacy)};
+                return {kind: 'saved', version, versions: [...includeLegacyDraft(next, legacy, migratedLegacy), ...protectedVersions], recoveryKnown};
             };
 
             const current = base && versions[base.id];
@@ -460,7 +539,9 @@ export async function writeTaskDraft(
                     if (replaced) return replaced;
                 }
             }
-            return save(versions.length);
+            // An authorized native replacement keeps occupancy and native precedence intact.
+            // An append needs a current recovery read to prove capacity and preserve every branch.
+            return recoveryKnown ? save(versions.length) : SESSION_ONLY;
         });
     } catch {
         return SESSION_ONLY;

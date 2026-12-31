@@ -10,6 +10,22 @@
     background: transparent;
 }
 
+.learningEntry {
+    grid-column: 1 / -1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.learningEntry button {
+    max-width: 100%;
+    border: 1px solid var(--workspace-panel-border, #877563);
+    border-radius: var(--workspace-panel-radius, 6px);
+    background: var(--workspace-action-surface, #f8eddf);
+    color: var(--workspace-panel-ink, #30231c);
+    padding: .45rem .75rem;
+    text-align: start;
+}
+
 @media (min-width: 1151px) {
     :global([data-cattasks-theme='nurgle']) .mainContainer,
     :global([data-cattasks-theme='slaanesh']) .mainContainer,

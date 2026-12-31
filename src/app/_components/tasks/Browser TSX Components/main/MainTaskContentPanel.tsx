@@ -12,7 +12,16 @@ import MainTaskSavedSolution from './MainTaskSavedSolution';
 import {isWarhammerTheme, useCatTasksTheme} from '../taskDashboard/CatTasksTheme';
 import {declaredBuiltInExamples, type DeclaredBuiltInExample} from '../../catalog/declaredBuiltInExamples';
 
-type Props = React.HTMLAttributes<HTMLDivElement>;
+export type ContinueSelectionFocus = {
+    readonly taskId: string;
+    readonly origin: HTMLButtonElement;
+    readonly isCurrent: () => boolean;
+    readonly mayMoveFocus: boolean;
+};
+
+type Props = React.HTMLAttributes<HTMLDivElement> & {
+    readonly continueSelectionFocus: React.RefObject<ContinueSelectionFocus | null>;
+};
 
 function getDeclaredBuiltInExamples(
     taskId: string,
@@ -36,7 +45,7 @@ function getStarterSignature(starterCode: string | undefined): string | undefine
         : undefined;
 }
 
-export default function MainTaskContentPanel({className, ...rest}: Props) {
+export default function MainTaskContentPanel({className, continueSelectionFocus, ...rest}: Props) {
     const [isMinimized, setIsMinimized] = useState(false);
     const [revealedHints, setRevealedHints] = useState<{taskId: string | undefined; count: number}>({taskId: undefined, count: 0});
     const [hiddenHints, setHiddenHints] = useState<{taskId: string | undefined; indexes: readonly number[]}>({taskId: undefined, indexes: []});
@@ -98,19 +107,41 @@ export default function MainTaskContentPanel({className, ...rest}: Props) {
         return input.replace(/[\u00A0\u2007\u202F]/g, ' ').replace(/\r\n?/g, '\n');
     }
 
-    useEffect(() => {
-        if (!selectedTask?.id) {
-            return;
-        }
+    useLayoutEffect(() => {
+        const continueFocus = continueSelectionFocus.current;
+        continueSelectionFocus.current = null;
+        if (!selectedTask?.id) return;
 
-        // Move focus after the selected task has rendered so screen readers announce its description.
-        requestAnimationFrame(() => {
-            const taskDescriptionElement = taskDescriptionPreElementRef.current;
-            if (taskDescriptionElement) {
-                taskDescriptionElement.focus();
+        const fromContinue = continueFocus?.taskId === selectedTask.id ? continueFocus : null;
+        const activeElement = document.activeElement;
+        if (fromContinue && (!fromContinue.mayMoveFocus || !fromContinue.isCurrent() ||
+            (activeElement !== document.body && activeElement !== fromContinue.origin))) return;
+
+        // Announce the new reader after it renders. A Continue handoff expires on a focus move.
+        const frame = requestAnimationFrame(() => {
+            document.removeEventListener('focusin', cancelHandoff);
+            if (fromContinue && (!document.hasFocus() || document.activeElement !== activeElement ||
+                !fromContinue.isCurrent())) return;
+
+            const description = taskDescriptionPreElementRef.current;
+            if (description && !description.closest('[inert]') && description.getClientRects().length) {
+                description.focus();
+            } else if (fromContinue) {
+                const toggle = minimizeButtonRef.current;
+                if (toggle?.getAttribute('aria-expanded') === 'false' && toggle.getClientRects().length) {
+                    toggle.focus({preventScroll: true});
+                }
             }
         });
-    }, [selectedTask?.id]);
+
+        function cancelHandoff() {
+            cancelAnimationFrame(frame);
+            document.removeEventListener('focusin', cancelHandoff);
+        }
+
+        if (fromContinue) document.addEventListener('focusin', cancelHandoff);
+        return cancelHandoff;
+    }, [continueSelectionFocus, selectedTask?.id]);
 
     useEffect(() => {
         setRevealedHints({taskId: selectedTask?.id, count: 0});

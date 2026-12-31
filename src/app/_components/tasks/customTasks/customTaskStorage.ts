@@ -4,7 +4,10 @@ import type {CustomTaskRecord, CustomTaskResult} from './customTaskTypes';
 export const CUSTOM_TASK_STORAGE_KEY = 'cattasks.custom-tasks.v1';
 const CUSTOM_TASK_DATABASE = 'cattasks.custom-tasks';
 const CUSTOM_TASK_STORE = 'documents';
-const CUSTOM_TASK_DOCUMENT_KEY = 'v1';
+export const CUSTOM_TASK_DOCUMENT_KEY = 'v1';
+export const LAST_LEARNING_TASK_KEY = 'learning:last-task';
+export const LEARNING_TASK_PREFIX = 'learning:task:';
+export const learningTaskKey = (taskId: string) => `${LEARNING_TASK_PREFIX}${taskId}`;
 
 type LegacyCustomTaskStorage = Pick<Storage, 'getItem'>;
 type StoredDocument = { readonly exists: boolean; readonly result?: CustomTaskResult };
@@ -17,7 +20,7 @@ function cancelled(): CustomTaskResult {
     return {ok: false, message: 'Custom task save was cancelled'};
 }
 
-function readDocument(raw: unknown, builtInIds: ReadonlySet<string>): CustomTaskResult {
+export function readLearningCustomTasks(raw: unknown, builtInIds: ReadonlySet<string>): CustomTaskResult {
     if (typeof raw !== 'string') return {ok: false, message: 'Custom task storage document is invalid'};
     const parsed = readStoredCustomTasks(raw);
     if (!parsed.ok) return parsed;
@@ -25,16 +28,33 @@ function readDocument(raw: unknown, builtInIds: ReadonlySet<string>): CustomTask
     return collision ? {ok: false, message: `custom tasks: id '${collision.id}' collides with a built-in task`, recoveryRaw: raw} : parsed;
 }
 
-function openDatabase(): Promise<IDBDatabase> {
+const readDocument = readLearningCustomTasks;
+
+function openDatabase(signal?: AbortSignal): Promise<IDBDatabase> {
     if (typeof indexedDB === 'undefined') return Promise.reject(new Error('Custom task storage is unavailable'));
     return new Promise((resolve, reject) => {
+        signal?.throwIfAborted();
+        const request = indexedDB.open(CUSTOM_TASK_DATABASE, 1);
         let settled = false;
-        const fail = (error: Error) => {
-            if (settled) return;
+        const finish = () => {
             settled = true;
+            signal?.removeEventListener('abort', abort);
+        };
+        const fail = (error: unknown) => {
+            if (settled) return;
+            finish();
             reject(error);
         };
-        const request = indexedDB.open(CUSTOM_TASK_DATABASE, 1);
+        const abort = () => {
+            fail(signal?.reason);
+            // The open request can still finish later. Its handlers reject a late upgrade or close the connection.
+            try {
+                request.transaction?.abort();
+            } catch {
+                // The upgrade transaction may already be finishing.
+            }
+        };
+        signal?.addEventListener('abort', abort, {once: true});
         request.onupgradeneeded = () => {
             if (settled) {
                 try {
@@ -66,10 +86,82 @@ function openDatabase(): Promise<IDBDatabase> {
                 database.close();
                 return;
             }
-            settled = true;
+            finish();
             resolve(database);
         };
     });
+}
+
+type LearningWrite = (key: string, value: unknown) => void;
+
+/** Read and optionally update learning and custom records in one transaction. The callback runs synchronously before commit. */
+export async function accessLearningData<T>(
+    keys: readonly string[],
+    read: (values: ReadonlyMap<string, unknown>, put: LearningWrite) => T,
+    options: {readonly write?: boolean; readonly signal?: AbortSignal; readonly includeLearningTasks?: boolean} = {},
+): Promise<T> {
+    const {signal, write} = options;
+    signal?.throwIfAborted();
+    const database = await openDatabase(signal);
+    try {
+        signal?.throwIfAborted();
+        return await new Promise<T>((resolve, reject) => {
+            const transaction = database.transaction(CUSTOM_TASK_STORE, write ? 'readwrite' : 'readonly');
+            const store = transaction.objectStore(CUSTOM_TASK_STORE);
+            const values = new Map<string, unknown>();
+            let remaining = 0;
+            let result: T;
+            let failure: unknown;
+            const abort = () => {
+                try {
+                    transaction.abort();
+                } catch {
+                    // The result belongs to the transaction once it commits.
+                }
+            };
+            signal?.addEventListener('abort', abort, {once: true});
+            transaction.oncomplete = () => {
+                signal?.removeEventListener('abort', abort);
+                resolve(result);
+            };
+            transaction.onabort = () => {
+                signal?.removeEventListener('abort', abort);
+                reject(failure ?? transaction.error ?? signal?.reason ?? new Error('Learning data was not saved.'));
+            };
+            const finishReads = () => {
+                try {
+                    signal?.throwIfAborted();
+                    // The final request callback is still inside the active transaction.
+                    result = read(values, (key, value) => { store.put(value, key); });
+                } catch (error) {
+                    failure = error;
+                    abort();
+                }
+            };
+            const collect = (allKeys: readonly string[]) => {
+                const selected = new Set(allKeys);
+                remaining = selected.size;
+                if (!remaining) finishReads();
+                for (const key of selected) {
+                    const request = store.get(key);
+                    request.onsuccess = () => {
+                        values.set(key, request.result);
+                        remaining -= 1;
+                        if (!remaining) finishReads();
+                    };
+                }
+            };
+            if (options.includeLearningTasks) {
+                const request = store.getAllKeys();
+                request.onsuccess = () => collect([...keys, ...request.result.filter((key): key is string =>
+                    typeof key === 'string' && key.startsWith(LEARNING_TASK_PREFIX))]);
+            } else {
+                collect(keys);
+            }
+        });
+    } finally {
+        database.close();
+    }
 }
 
 function readCurrentDocument(database: IDBDatabase, builtInIds: ReadonlySet<string>): Promise<StoredDocument> {

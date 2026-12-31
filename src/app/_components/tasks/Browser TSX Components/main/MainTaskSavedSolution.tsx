@@ -1,7 +1,10 @@
 'use client';
 
-import React, {createContext, useContext, useEffect, useRef, useState} from 'react';
+import React, {createContext, useContext, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {useTaskContext} from '../../context/TaskProvider';
+import {savedSolutionStorageKey, withTaskDraftLocks} from '../../context/taskDraftStorage';
+import {readTaskLearningRecord} from '../../context/taskWorkspaceState';
+import {accessLearningData, learningTaskKey} from '../../customTasks/customTaskStorage';
 import actionStyles from './TextureActionButton.module.css';
 import styles from './MainTaskSavedSolution.module.css';
 
@@ -12,7 +15,8 @@ type ProviderProps = {
 type SavedSolutionState = {
     readonly isAvailable: boolean;
     readonly savedCode: string | null;
-    readonly storageError: string | null;
+    readonly readFailed: boolean;
+    readonly saveFailed: boolean;
     readonly saveStatusVersion: number | null;
     readonly outcomeSource: SavedSolutionActionSource | null;
     readonly saveCurrentCode: (source: SavedSolutionActionSource) => void;
@@ -28,61 +32,114 @@ type SavedSolutionFeedbackProps = {
 
 const SavedSolutionContext = createContext<SavedSolutionState | null>(null);
 
-// One browser-local snapshot belongs to each stable task identity.
-const storageKey = (taskId: string) => `cattasks:saved-solution:v1:${encodeURIComponent(taskId)}`;
+async function readSavedSolution(taskId: string): Promise<string | null> {
+    const native = window.localStorage.getItem(savedSolutionStorageKey(taskId));
+    // An empty native copy still takes precedence over the imported seed.
+    if (native !== null) return native;
+    const key = learningTaskKey(taskId);
+    return accessLearningData([key], values => readTaskLearningRecord(values.get(key))?.recovery?.savedSolution ?? null);
+}
 
 export function SavedSolutionProvider({children}: ProviderProps) {
-    const {activeContentTab, selectedTask, selectedWorkspace, setSelectedDraft} = useTaskContext();
+    const {activeContentTab, learningRevision, selectedTask, selectedWorkspace, setSelectedDraft} = useTaskContext();
     const taskId = selectedTask?.id;
     const draft = selectedWorkspace?.draft ?? '';
     const [savedCode, setSavedCode] = useState<string | null>(null);
     const [loadedTaskId, setLoadedTaskId] = useState<string | null>(null);
-    const [storageError, setStorageError] = useState<string | null>(null);
+    // A background re-read can recover independently of the last explicit Save.
+    const [readFailed, setReadFailed] = useState(false);
+    const [saveFailed, setSaveFailed] = useState(false);
     const [saveStatusVersion, setSaveStatusVersion] = useState<number | null>(null);
     const [outcomeSource, setOutcomeSource] = useState<SavedSolutionActionSource | null>(null);
     const lastLoadedTaskId = useRef<string | undefined>(undefined);
+    const readVersion = useRef(0);
+    const saveVersion = useRef(0);
+    const liveTaskId = useRef(taskId);
+    const workspaceVersion = selectedWorkspace?.draftGeneration;
+
+    useLayoutEffect(() => {
+        liveTaskId.current = taskId;
+        return () => {
+            liveTaskId.current = undefined;
+            saveVersion.current += 1;
+        };
+    }, [taskId, workspaceVersion, draft]);
 
     useEffect(() => {
         const taskChanged = lastLoadedTaskId.current !== taskId;
-        // A task change always reloads its key; reopening My solution refreshes its visible snapshot.
-        if (!taskChanged && activeContentTab !== 'mySolution') return;
-
         lastLoadedTaskId.current = taskId;
-        setSavedCode(null);
-        setLoadedTaskId(null);
-        setStorageError(null);
-        setSaveStatusVersion(null);
-        setOutcomeSource(null);
-        if (!taskId) return;
-        try {
-            setSavedCode(window.localStorage.getItem(storageKey(taskId)));
-            setLoadedTaskId(taskId);
-        } catch {
-            setStorageError('Saved solutions are unavailable in this browser.');
+        if (taskChanged || activeContentTab === 'mySolution') {
+            setSavedCode(null);
+            setLoadedTaskId(null);
+            setReadFailed(false);
+            setSaveFailed(false);
+            setSaveStatusVersion(null);
+            setOutcomeSource(null);
         }
-    }, [activeContentTab, taskId]);
+        if (!taskId) return;
+        const read = () => {
+            const version = ++readVersion.current;
+            void readSavedSolution(taskId).then(code => {
+                if (version !== readVersion.current || liveTaskId.current !== taskId) return;
+                setSavedCode(code);
+                setLoadedTaskId(taskId);
+                setReadFailed(false);
+            }, () => {
+                if (version !== readVersion.current || liveTaskId.current !== taskId) return;
+                setLoadedTaskId(null);
+                setReadFailed(true);
+            });
+        };
+        const onStorage = (event: StorageEvent) => {
+            if (event.key === null || event.key === savedSolutionStorageKey(taskId)) read();
+        };
+        read();
+        window.addEventListener('storage', onStorage);
+        window.addEventListener('focus', read);
+        return () => {
+            readVersion.current += 1;
+            window.removeEventListener('storage', onStorage);
+            window.removeEventListener('focus', read);
+        };
+    }, [activeContentTab, learningRevision, taskId]);
 
     const saveCurrentCode = (source: SavedSolutionActionSource) => {
-        if (!taskId) return;
-        try {
-            const currentSavedCode = window.localStorage.getItem(storageKey(taskId));
-            if (currentSavedCode !== null && currentSavedCode !== draft && !window.confirm('Replace the saved copy for this task?')) {
-                setSavedCode(currentSavedCode);
-                setStorageError(null);
-                setSaveStatusVersion(null);
-                setOutcomeSource(source);
-                return;
-            }
-            window.localStorage.setItem(storageKey(taskId), draft);
-            setSavedCode(draft);
-            setStorageError(null);
-            setSaveStatusVersion(version => (version ?? 0) + 1);
+        if (!taskId || loadedTaskId !== taskId) return;
+        const request = ++saveVersion.current;
+        const stillCurrent = () => request === saveVersion.current;
+        const confirmReplacement = () => window.confirm('Replace the saved copy for this task?');
+        const reportOutcome = (didSave: boolean) => {
+            setSaveFailed(false);
+            setSaveStatusVersion(version => didSave ? (version ?? 0) + 1 : null);
             setOutcomeSource(source);
-        } catch {
-            setStorageError('This solution could not be saved.');
+        };
+
+        // Ask about the loaded copy during the click. Consent applies to that exact text.
+        if (savedCode !== null && savedCode !== draft && !confirmReplacement()) {
+            if (stillCurrent()) reportOutcome(false);
+            return;
+        }
+
+        // Restore and peer saves use the same lock. Recheck the effective copy before writing.
+        void withTaskDraftLocks([taskId], async () => {
+            if (!stillCurrent()) return;
+            const currentSavedCode = await readSavedSolution(taskId);
+            if (!stillCurrent()) return;
+            const keepCopy = currentSavedCode !== null && currentSavedCode !== draft &&
+                currentSavedCode !== savedCode && !confirmReplacement();
+            if (!stillCurrent()) return;
+            readVersion.current += 1;
+            if (!keepCopy) window.localStorage.setItem(savedSolutionStorageKey(taskId), draft);
+            setSavedCode(keepCopy ? currentSavedCode : draft);
+            setLoadedTaskId(taskId);
+            setReadFailed(false);
+            reportOutcome(!keepCopy);
+        }).catch(() => {
+            if (!stillCurrent()) return;
+            setSaveFailed(true);
             setSaveStatusVersion(null);
             setOutcomeSource(source);
-        }
+        });
     };
 
     const restoreCode = () => {
@@ -95,7 +152,8 @@ export function SavedSolutionProvider({children}: ProviderProps) {
     const value: SavedSolutionState = {
         isAvailable: Boolean(taskId && loadedTaskId === taskId),
         savedCode: loadedTaskId === taskId ? savedCode : null,
-        storageError,
+        readFailed,
+        saveFailed,
         saveStatusVersion,
         outcomeSource,
         saveCurrentCode,
@@ -133,17 +191,19 @@ export function SavedSolutionToolbar() {
 }
 
 function SavedSolutionFeedback({source, className}: SavedSolutionFeedbackProps) {
-    const {storageError, saveStatusVersion, outcomeSource} = useSavedSolution();
+    const {readFailed, saveFailed, saveStatusVersion, outcomeSource} = useSavedSolution();
     const {activeContentTab} = useTaskContext();
     const ownsOutcome = outcomeSource === source;
     const readErrorSource = activeContentTab === 'mySolution' ? 'panel' : 'toolbar';
-    const showsReadError = outcomeSource === null && source === readErrorSource;
+    const showsReadError = readFailed && source === readErrorSource;
+    const showsSaveError = saveFailed && ownsOutcome;
 
     return <>
         <p className={`${styles.status} ${className ?? ''}`} role="status" aria-live="polite" aria-atomic="true">
             {ownsOutcome && saveStatusVersion !== null && <span key={saveStatusVersion}>Solution saved.</span>}
         </p>
-        {(ownsOutcome || showsReadError) && storageError && <p className={`${styles.error} ${className ?? ''}`} role="alert">{storageError}</p>}
+        {showsReadError && <p className={`${styles.error} ${className ?? ''}`} role="alert">Saved solutions are unavailable in this browser.</p>}
+        {showsSaveError && <p className={`${styles.error} ${className ?? ''}`} role="alert">This solution could not be saved.</p>}
     </>;
 }
 
