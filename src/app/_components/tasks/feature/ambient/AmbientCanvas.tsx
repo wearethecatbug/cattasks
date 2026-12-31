@@ -3,12 +3,13 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {AccessibilitySystemOptions, Application, CanvasSource, Container, Graphics, ImageSource, Matrix, Sprite, Texture} from 'pixi.js';
 import type {CatTasksTheme} from '../../Browser TSX Components/taskDashboard/CatTasksTheme';
-import {measureAmbientGeometry, protectedAmbientElements, type AmbientGeometry, type AmbientPoint, type AmbientRect} from './ambient-anchors';
+import {deriveAmbientGeometry, fitButterflyBay, measureAmbientLayout, protectedAmbientElements, sameAmbientLayout, type AmbientGeometry, type AmbientLayout, type AmbientPoint, type AmbientRect} from './ambient-anchors';
 import {createBroadButterflyRoute, createFallbackButterflyRoute, type ButterflyRoute} from './butterfly-route';
 import {CreatureMotion, type ChaosRenderPolicy} from './creature-motion';
 
 type Props = {theme: CatTasksTheme; motionEnabled: boolean};
 type Pixi = typeof import('pixi.js');
+type AmbientSceneFrame = {flushLayout: () => void; requestPaint: () => void};
 type LightSpecies = 'butterfly' | 'bee';
 type BeeArt = {bitmap: ImageBitmap; source: ImageSource; frames: {side: Texture; threeQuarter: Texture; front: Texture; wing: Texture; antenna: Texture; leg: Texture}};
 type BeeView = {body: Sprite; bodyNext: Sprite; frontWing: Sprite; rearWing: Sprite; antenna: Sprite; farAntenna: Sprite; leg: Sprite; frames: BeeArt['frames']};
@@ -18,6 +19,7 @@ type ButterflyWing = {node: Container; dorsal: Sprite; ventral: Sprite; matrix: 
 type ButterflyView = {body: Sprite; bodyNext: Sprite; frontWing: ButterflyWing; rearWing: ButterflyWing; kind: ButterflyArt['kind']};
 type CatbeetleArt = {bitmap: ImageBitmap; source: ImageSource; wing: Texture};
 type CatbeetleActionArt = {bitmap: ImageBitmap; source: ImageSource; frames: readonly Texture[]};
+type CatbeetleAtlases = {flight: CatbeetleArt; actions: CatbeetleActionArt};
 type CatbeetleView = {body: Sprite; frames: readonly Texture[]; nearWing: Sprite; farWing: Sprite; nearWingMatrix: Matrix; farWingMatrix: Matrix; scale: number};
 type CatbeetleRoute = Readonly<{support: AmbientPoint; flightStart: AmbientPoint; tiredStart: AmbientPoint; approach: AmbientPoint; sleep: AmbientPoint}>;
 type FireflyArt = {source: CanvasSource; texture: Texture};
@@ -25,9 +27,11 @@ type FireflyView = {halo: Sprite; core: Graphics};
 type DeityEffect = {accent: Container; secondary?: Container};
 type BeeStop = Readonly<{point: AmbientPoint; landed: boolean; routeCeiling?: number}>;
 type BeeTiming = Readonly<{hold: number; travel: number}>;
+type BeeFrame = Readonly<{elapsed: number; workspaceLayoutPending: boolean}>;
 type BeeTransition = Readonly<{from: AmbientPoint; controlA: AmbientPoint; controlB: AmbientPoint; to: AmbientPoint; startedAt: number; duration: number; targetOffset: number; hidden: boolean; startDirection: number; endDirection: number; bodyTexture: Texture; bodyNextTexture: Texture; bodyAlpha: number; bodyNextAlpha: number; frontWing: readonly [number, number, number]; rearWing: readonly [number, number, number]}>;
-type Motif = {node: Container; wings?: readonly [Graphics, Graphics]; bee?: BeeView; butterfly?: ButterflyView; butterflyRoute?: ButterflyRoute; butterflyBroadRoute?: boolean; butterflyVisibleSamples?: readonly AmbientPoint[]; catbeetle?: CatbeetleView; catbeetleRoute?: CatbeetleRoute; firefly?: FireflyView; deity?: DeityEffect; species?: LightSpecies; zone: AmbientRect; phase: number; halfWidth: number; halfHeight: number; originX: number; originY: number; pulsePeriod: number; beeStops?: readonly BeeStop[]; beeControls?: readonly (readonly [AmbientPoint, AmbientPoint])[]; beeTimings?: readonly BeeTiming[]; beeCycleDuration?: number; beeSway?: number; beePage?: AmbientGeometry['page']; beeVelocity?: AmbientPoint; beeEpoch?: number; beeTransition?: BeeTransition};
-type DrawnMotif = Pick<Motif, 'node' | 'wings' | 'bee' | 'butterfly' | 'catbeetle' | 'firefly' | 'deity' | 'species' | 'halfWidth' | 'halfHeight'> & {preferredScale?: number};
+type Motif = {node: Container; wings?: readonly [Graphics, Graphics]; bee?: BeeView; butterfly?: ButterflyView; butterflyRoute?: ButterflyRoute; butterflyBroadRoute?: boolean; butterflyVisibleSamples?: readonly AmbientPoint[]; catbeetle?: CatbeetleView; catbeetleRoute?: CatbeetleRoute; firefly?: FireflyView; deity?: DeityEffect; species?: LightSpecies; zone: AmbientRect; phase: number; halfWidth: number; halfHeight: number; originX: number; originY: number; pulsePeriod: number; beeStops?: readonly BeeStop[]; beeControls?: readonly (readonly [AmbientPoint, AmbientPoint])[]; beeTimings?: readonly BeeTiming[]; beeCycleDuration?: number; beeSway?: number; beePage?: AmbientGeometry['page']; beeRouteWidth?: number; beeVelocity?: AmbientPoint; beeEpoch?: number; beeTransition?: BeeTransition};
+type DrawnMotif = Pick<Motif, 'node' | 'wings' | 'bee' | 'butterfly' | 'firefly' | 'deity' | 'species' | 'halfWidth' | 'halfHeight'> & {preferredScale?: number};
+type AmbientPopulation = {motifs: Motif[]; catbeetleEligible: boolean};
 const palette: Record<CatTasksTheme, readonly [number, number]> = {
     light: [0xffc35b, 0x8db7a2], dark: [0xf1d96f, 0x98ce72], khorne: [0xe66538, 0x922c24],
     nurgle: [0xb4d85e, 0x467a52], slaanesh: [0xeaa1dd, 0xc6c0ed], tzeentch: [0x76d8ff, 0xcd9bff],
@@ -104,6 +108,8 @@ const BEE_PREFERRED_SCALE = .15;
 const BEE_WING_ROOT_Y = -15;
 const BEE_ANTENNA_ART_ANGLE = Math.atan2(-108, 94);
 const CATBEETLE_SCALE = .20;
+const CATBEETLE_HALF_SIZE = {halfWidth: 160 * CATBEETLE_SCALE, halfHeight: 135 * CATBEETLE_SCALE};
+const CATBEETLE_BANKED_EXTENT = bankedExtents(CATBEETLE_HALF_SIZE.halfWidth, CATBEETLE_HALF_SIZE.halfHeight);
 const CATBEETLE_SLEEP_HEIGHT = 151;
 const CATBEETLE_FLIGHT_RIGHT = [16, 17, 18, 19] as const;
 const CATBEETLE_TURN_RIGHT_TO_LEFT = [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43] as const;
@@ -261,14 +267,24 @@ function disposeFireflyArt(art: FireflyArt | null) {
     art.texture.destroy(false); art.source.destroy();
 }
 
+async function decodeCatbeetleAtlas(url: string, signal: AbortSignal) {
+    const response = await fetch(url, {signal});
+    if (!response.ok || signal.aborted) return null;
+    const blob = await response.blob();
+    if (signal.aborted) return null;
+    const bitmap = await createImageBitmap(blob);
+    if (!signal.aborted) return bitmap;
+    bitmap.close();
+    return null;
+}
+
 async function loadCatbeetleArt(pixi: Pixi, signal: AbortSignal): Promise<CatbeetleArt | null> {
     let bitmap: ImageBitmap | null = null, source: ImageSource | null = null;
     const textures: Texture[] = [];
     try {
-        const response = await fetch(CATBEETLE_WING_ATLAS, {signal});
-        if (!response.ok) return null;
-        bitmap = await createImageBitmap(await response.blob());
-        if (bitmap.width !== 768 || bitmap.height !== 976) { bitmap.close(); return null; }
+        bitmap = await decodeCatbeetleAtlas(CATBEETLE_WING_ATLAS, signal);
+        if (!bitmap) return null;
+        if (signal.aborted || bitmap.width !== 768 || bitmap.height !== 976) { bitmap.close(); return null; }
         source = new pixi.ImageSource({resource: bitmap});
         const frame = (x: number, y: number, width: number, height: number) => {
             const texture = new pixi.Texture({source: source!, frame: new pixi.Rectangle(x, y, width, height)});
@@ -286,10 +302,9 @@ async function loadCatbeetleActionArt(pixi: Pixi, signal: AbortSignal): Promise<
     let bitmap: ImageBitmap | null = null, source: ImageSource | null = null;
     const textures: Texture[] = [];
     try {
-        const response = await fetch(CATBEETLE_ACTION_ATLAS, {signal});
-        if (!response.ok) return null;
-        bitmap = await createImageBitmap(await response.blob());
-        if (bitmap.width !== 2048 || bitmap.height !== 1392) { bitmap.close(); return null; }
+        bitmap = await decodeCatbeetleAtlas(CATBEETLE_ACTION_ATLAS, signal);
+        if (!bitmap) return null;
+        if (signal.aborted || bitmap.width !== 2048 || bitmap.height !== 1392) { bitmap.close(); return null; }
         source = new pixi.ImageSource({resource: bitmap});
         for (let index = 0; index < 44; index += 1) {
             const x = index % 8 * 256, y = Math.floor(index / 8) * 232;
@@ -378,22 +393,26 @@ function butterfly(pixi: Pixi, art: ButterflyArt): DrawnMotif {
     return {node, butterfly: {body, bodyNext, frontWing, rearWing, kind: art.kind}, species: 'butterfly', halfWidth: radius, halfHeight: radius, preferredScale: art.kind === 'copper' ? .16 : .13};
 }
 
-function catbeetle(pixi: Pixi, art: CatbeetleArt, actionArt: CatbeetleActionArt): DrawnMotif {
+function catbeetle(pixi: Pixi, {flight, actions}: CatbeetleAtlases, route: CatbeetleRoute, geometry: AmbientGeometry): Motif {
     const node = new pixi.Container();
     // One visible authored torso only: cels use a short held dwell rather than
     // a second overlaid body, so no double animal appears during action swaps.
-    const body = new pixi.Sprite({texture: actionArt.frames[16], anchor: .5});
+    const body = new pixi.Sprite({texture: actions.frames[16], anchor: .5});
     // The detached wing crop is rooted at its painted base (4, 71), so both
     // hinged wings remain behind the shell instead of sweeping through its face.
-    const farWing = new pixi.Sprite({texture: art.wing, anchor: {x: 4 / 223, y: 71 / 118}});
-    const nearWing = new pixi.Sprite({texture: art.wing, anchor: {x: 4 / 223, y: 71 / 118}});
+    const farWing = new pixi.Sprite({texture: flight.wing, anchor: {x: 4 / 223, y: 71 / 118}});
+    const nearWing = new pixi.Sprite({texture: flight.wing, anchor: {x: 4 / 223, y: 71 / 118}});
     farWing.alpha = .42;
     // The membranes originate behind the shell. Keeping both below every
     // torso cell lets the body conceal their common hinge during a turn;
     // translucency can then read as a wing rather than as a veil over the eye.
     node.addChild(farWing, nearWing, body);
     node.scale.set(CATBEETLE_SCALE);
-    return {node, catbeetle: {body, frames: actionArt.frames, nearWing, farWing, nearWingMatrix: new pixi.Matrix(), farWingMatrix: new pixi.Matrix(), scale: CATBEETLE_SCALE}, halfWidth: 160, halfHeight: 135, preferredScale: CATBEETLE_SCALE};
+    return {
+        node, catbeetle: {body, frames: actions.frames, nearWing, farWing, nearWingMatrix: new pixi.Matrix(), farWingMatrix: new pixi.Matrix(), scale: CATBEETLE_SCALE},
+        catbeetleRoute: route, zone: {x: 8, y: 8, width: geometry.width - 16, height: geometry.height - 16},
+        ...CATBEETLE_HALF_SIZE, phase: 0, originX: 0, originY: 0, pulsePeriod: 0,
+    };
 }
 
 function haze(pixi: Pixi, primary: number, secondary: number): Graphics {
@@ -590,7 +609,7 @@ function sameBeeRoute(left: Motif, right: Motif) {
         return stop.landed === other.landed && stop.routeCeiling === other.routeCeiling && Math.hypot(stop.point.x - other.point.x, stop.point.y - other.point.y) <= 1;
     });
 }
-function bridgeBeeRoute(entry: Motif, elapsed: number, geometry: AmbientGeometry, cat?: Motif, catRoute?: CatbeetleRoute | null) {
+function bridgeBeeRoute(entry: Motif, elapsed: number, geometry: AmbientGeometry, previousWidth?: number, catRoute?: CatbeetleRoute) {
     const stops = entry.beeStops;
     if (!stops?.length) return false;
     const from = {x: entry.node.x, y: entry.node.y};
@@ -619,25 +638,30 @@ function bridgeBeeRoute(entry: Motif, elapsed: number, geometry: AmbientGeometry
         const transition: BeeTransition = {from, controlA, controlB, to: target, startedAt: elapsed, duration, targetOffset, hidden, startDirection, endDirection,
             bodyTexture: bee.body.texture, bodyNextTexture: bee.bodyNext.texture, bodyAlpha: bee.body.alpha, bodyNextAlpha: bee.bodyNext.alpha,
             frontWing: [bee.frontWing.scale.x, bee.frontWing.scale.y, bee.frontWing.rotation], rearWing: [bee.rearWing.scale.x, bee.rearWing.scale.y, bee.rearWing.rotation]};
-        const catClear = !cat || !catRoute || beeTransitionClearOfCatbeetle(catRoute, cat, entry, transition);
+        const catClear = !catRoute || beeTransitionClearOfCatbeetle(catRoute, entry, transition);
         if ((!hidden && !safeCurve([from, controlA, controlB, target], extent, geometry)) || !catClear) return false;
         entry.beeTransition = transition;
         return true;
     };
     for (const index of indices) if (apply(index, false)) return true;
     const midpoint = geometry.width / 2;
-    for (const index of indices) {
-        const target = stops[index].point;
-        const sameSide = (from.x - midpoint) * (target.x - midpoint) >= 0;
-        if (sameSide && Math.abs(target.x - from.x) <= geometry.width * .26 && apply(index, true)) return true;
-    }
-    return false;
+    const tryHiddenReturn = (sourceX: number) => indices.some(index => {
+        const targetX = stops[index].point.x;
+        const sameSide = (sourceX - midpoint) * (targetX - midpoint) >= 0;
+        return sameSide && Math.abs(targetX - sourceX) <= geometry.width * .26 && apply(index, true);
+    });
+    if (tryHiddenReturn(from.x)) return true;
+    if (previousWidth === undefined) return false;
+    // Compare sides and distance in the resized viewport. The projection
+    // only selects a safe re-entry stop; the intervening curve stays hidden.
+    const sourceX = entry.beeTransition?.hidden ? entry.beeTransition.to.x : from.x;
+    return tryHiddenReturn(sourceX * geometry.width / previousWidth);
 }
 
-function catbeetleRoute(entry: Motif, geometry: AmbientGeometry): CatbeetleRoute | null {
+function catbeetleRoute(geometry: AmbientGeometry): CatbeetleRoute | null {
     const support = geometry.landings.find(landing => landing.name === 'shelf')?.point;
-    if (!support || !entry.catbeetle) return null;
-    const sleep = {x: support.x, y: support.y - CATBEETLE_SLEEP_HEIGHT * entry.catbeetle.scale / 2};
+    if (!support) return null;
+    const sleep = {x: support.x, y: support.y - CATBEETLE_SLEEP_HEIGHT * CATBEETLE_SCALE / 2};
     // Keep the catbeetle's dedicated right-bay route clear of the bee's
     // measured upper-right sweep; the conservative hull starts to its right.
     const flightStart = {x: support.x - 2, y: support.y - 38};
@@ -646,7 +670,7 @@ function catbeetleRoute(entry: Motif, geometry: AmbientGeometry): CatbeetleRoute
     // The body and hinged wing pair are bounded before a parent bank; use the
     // same .12-radian envelope already accepted for light actors, which is
     // wider than this route's actual ±.08 bank.
-    const extent = bankedExtents(entry.halfWidth, entry.halfHeight);
+    const extent = CATBEETLE_BANKED_EXTENT;
     const flightHull = [{x: flightStart.x - 14, y: flightStart.y - 4}, {x: flightStart.x + 14, y: flightStart.y + 18}];
     const tired = [tiredStart, {x: support.x + 12, y: tiredStart.y + 15}, {x: support.x + 7, y: approach.y - 12}, approach] as const;
     const descent = [approach, {x: support.x - 4, y: approach.y + 16}, {x: sleep.x, y: sleep.y - 10}, sleep] as const;
@@ -683,8 +707,8 @@ function actorRouteSamples(entry: Motif): readonly AmbientPoint[] {
     return [];
 }
 
-function catbeetleClearOfActors(route: CatbeetleRoute, entry: Motif, actors: readonly Motif[]) {
-    const catExtent = bankedExtents(entry.halfWidth, entry.halfHeight);
+function catbeetleClearOfActors(route: CatbeetleRoute, actors: readonly Motif[]) {
+    const catExtent = CATBEETLE_BANKED_EXTENT;
     const catSamples = Array.from({length: 96}, (_, sample) => catbeetleState(route, sample / 96 * 26).point);
     return actors.every(actor => {
         const samples = actorRouteSamples(actor);
@@ -694,9 +718,9 @@ function catbeetleClearOfActors(route: CatbeetleRoute, entry: Motif, actors: rea
         return catSamples.every(cat => samples.every(other => Math.abs(cat.x - other.x) > catExtent.x + actorExtent.x + 8 || Math.abs(cat.y - other.y) > catExtent.y + actorExtent.y + 8));
     });
 }
-function beeTransitionClearOfCatbeetle(route: CatbeetleRoute, cat: Motif, bee: Motif, transition = bee.beeTransition) {
+function beeTransitionClearOfCatbeetle(route: CatbeetleRoute, bee: Motif, transition = bee.beeTransition) {
     if (!transition) return true;
-    const catExtent = bankedExtents(cat.halfWidth, cat.halfHeight);
+    const catExtent = CATBEETLE_BANKED_EXTENT;
     const beeExtent = bankedExtents(bee.halfWidth, bee.halfHeight);
     // A same-side blocked re-entry paints no interpolant. Only its eventual
     // visible perch must clear the Catbeetle; the normal route is checked by
@@ -705,7 +729,7 @@ function beeTransitionClearOfCatbeetle(route: CatbeetleRoute, cat: Motif, bee: M
     const catSamples = Array.from({length: 96}, (_, index) => catbeetleState(route, index / 96 * 26).point);
     return bridge.every(point => catSamples.every(other => Math.abs(point.x - other.x) > beeExtent.x + catExtent.x + 8 || Math.abs(point.y - other.y) > beeExtent.y + catExtent.y + 8));
 }
-function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme: CatTasksTheme, beeArt: BeeArt | null, butterflyArt: readonly ButterflyArt[], catbeetleArt: CatbeetleArt | null, catbeetleActionArt: CatbeetleActionArt | null, fireflyArt: FireflyArt | null, capybaraCompact: boolean, previous: readonly Motif[], elapsed: number): Motif[] {
+function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme: CatTasksTheme, beeArt: BeeArt | null, butterflyArt: readonly ButterflyArt[], catbeetleAtlases: CatbeetleAtlases | null, fireflyArt: FireflyArt | null, capybaraCompact: boolean, previous: readonly Motif[], beeFrame: BeeFrame): AmbientPopulation {
     // Dirty rebuilds own every motif and its GraphicsContext.
     const retainedBee = theme === 'light' ? previous.find(entry => entry.bee && entry.node.parent === scene) : undefined;
     if (retainedBee) scene.removeChild(retainedBee.node);
@@ -718,7 +742,7 @@ function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme
     scene.removeChildren().forEach(child => child.destroy({children: true, context: true}));
     // Chaos figures are the separately bounded CreatureMotion layer. Do not
     // add legacy ambient effects beside an approved side pair.
-    if (isChaosTheme(theme)) { disposeRetainedBee(); return []; }
+    if (isChaosTheme(theme)) { disposeRetainedBee(); return {motifs: [], catbeetleEligible: false}; }
     // A single measured, disjoint mask belongs only to butterfly paint. The
     // other ambient actors retain their established safe-zone routes. This
     // lets a broad butterfly stay on one continuous clock while it passes
@@ -728,7 +752,7 @@ function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme
         if (butterflyLayer) return butterflyLayer;
         butterflyLayer = new pixi.Container();
         const mask = new pixi.Graphics();
-        for (const zone of geometry.visibleRects) mask.rect(zone.x, zone.y, zone.width, zone.height).fill({color: 0xffffff});
+        for (const zone of geometry.butterfly.visibleRects) mask.rect(zone.x, zone.y, zone.width, zone.height).fill({color: 0xffffff});
         butterflyLayer.mask = mask;
         scene.addChild(butterflyLayer, mask);
         return butterflyLayer;
@@ -736,7 +760,7 @@ function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme
     const narrow = geometry.width < 600;
     const count = theme === 'dark' ? (narrow ? 5 : 9) : narrow ? 2 : 4;
     const zones = geometry.safeZones.filter(zone => zone.width >= 12 && zone.height >= 12);
-    if (!zones.length) { disposeRetainedBee(); return []; }
+    if (!zones.length) { disposeRetainedBee(); return {motifs: [], catbeetleEligible: false}; }
     const fittingBeeZones = theme === 'light' && beeArt
         ? zones.filter(zone => zone.width >= 32 && zone.height >= 26)
         : [];
@@ -768,11 +792,21 @@ function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme
         const drawn = reuseRetainedBee
             ? {...retainedBee!, halfWidth: 167, halfHeight: 160, preferredScale: BEE_PREFERRED_SCALE}
             : motif(pixi, theme, index, isSpriteBee ? beeArt : null, butterflyArt, fireflyArt, !narrow);
-        const broadButterflyZone = {x: 8, y: 8, width: geometry.width - 16, height: geometry.height - 16};
         const broadRoute = isButterflySlot && !capybaraCompact
             ? createBroadButterflyRoute(geometry, {x: drawn.halfWidth * (drawn.preferredScale ?? 1), y: drawn.halfHeight * (drawn.preferredScale ?? 1)}, Math.floor(index / 3))
             : null;
-        const zone = isSpriteBee ? beeZone! : broadRoute ? broadButterflyZone : isButterflySlot && fallbackButterflyZone ? fallbackButterflyZone : zones[index % zones.length];
+        let zone = isSpriteBee ? beeZone! : zones[index % zones.length];
+        if (broadRoute) zone = geometry.butterfly.viewport;
+        else if (isButterflySlot) {
+            const safeBay = fitButterflyBay(fallbackButterflyZone ?? zone, geometry.butterfly);
+            if (!safeBay) { drawn.node.destroy({children: true}); return []; }
+            zone = safeBay;
+        }
+        if (drawn.bee) {
+            // Leave room for rounding when the scaled, banked envelope exactly fits a bay.
+            const inset = 1e-6;
+            zone = {x: zone.x + inset, y: zone.y + inset, width: zone.width - 2 * inset, height: zone.height - 2 * inset};
+        }
         // Light insects gently rotate while flying. Reserve their largest
         // rotated footprint before scaling so a narrow safe zone never
         // centers an otherwise exactly-fitted motif over its protected edge.
@@ -791,8 +825,8 @@ function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme
             entry.butterflyBroadRoute = Boolean(broadRoute);
             // Catbeetle clearance is meaningful only where both actors can be
             // seen. A route's masked under-panel passage is not a collision.
-            if (broadRoute) entry.butterflyVisibleSamples = Array.from({length: 96}, (_, sample) => entry.butterflyRoute!.pointAt(sample / 96 * entry.butterflyRoute!.cycleDuration))
-                .filter(point => geometry.visibleRects.some(zone => point.x + entry.halfWidth > zone.x && point.x - entry.halfWidth < zone.x + zone.width && point.y + entry.halfHeight > zone.y && point.y - entry.halfHeight < zone.y + zone.height));
+            if (broadRoute) entry.butterflyVisibleSamples = Array.from({length: 96}, (_, sample) => broadRoute.pointAt(sample / 96 * broadRoute.cycleDuration))
+                .filter(point => geometry.butterfly.visibleRects.some(zone => point.x + entry.halfWidth > zone.x && point.x - entry.halfWidth < zone.x + zone.width && point.y + entry.halfHeight > zone.y && point.y - entry.halfHeight < zone.y + zone.height));
         }
         if (entry.bee) {
             entry.beeStops = beeStops(entry, geometry);
@@ -803,6 +837,8 @@ function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme
             entry.beeTimings = entry.beeStops.map((_, index) => beeTiming(entry.beeStops!, index));
             entry.beeCycleDuration = entry.beeTimings.reduce((total, timing) => total + timing.hold + timing.travel, 0);
             entry.beePage = geometry.page;
+            entry.beeRouteWidth = retainedBee?.beePage === geometry.page ? retainedBee.beeRouteWidth : undefined;
+            if (!beeFrame.workspaceLayoutPending) entry.beeRouteWidth = geometry.width;
         }
         (entry.butterflyBroadRoute ? maskedButterflyLayer() : scene).addChild(entry.node);
         return [entry];
@@ -811,28 +847,34 @@ function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme
     // This covers a non-empty layout that omits the sprite before it reaches a
     // bee-zone branch (for example a compact/light count reduction).
     disposeRetainedBee();
-    const finalizeBeeHandoff = (candidates: Motif[], cat?: Motif, catRoute?: CatbeetleRoute | null) => {
+    const finalizeBeeHandoff = (candidates: Motif[], catRoute?: CatbeetleRoute) => {
         if (!retainedBee) return candidates;
         return candidates.filter(entry => {
             if (!entry.bee) return true;
             const transition = entry.beeTransition;
-            const transitionSafe = !transition || transition.hidden || safeCurve([transition.from, transition.controlA, transition.controlB, transition.to], bankedExtents(entry.halfWidth, entry.halfHeight), geometry);
-            const retainedClear = !cat || !catRoute || beeTransitionClearOfCatbeetle(catRoute, cat, entry, transition);
-            const bridged = sameBeeRoute(retainedBee, entry) && transitionSafe && retainedClear || bridgeBeeRoute(entry, elapsed, geometry, cat, catRoute);
-            const clear = bridged && (!cat || !catRoute || beeTransitionClearOfCatbeetle(catRoute, cat, entry));
-            if (!clear) { entry.node.parent?.removeChild(entry.node); entry.node.destroy({children: true}); }
-            return clear;
+            const extent = bankedExtents(entry.halfWidth, entry.halfHeight);
+            const transitionSafe = !transition || (transition.hidden
+                ? safeHull([transition.to], extent, geometry)
+                : safeCurve([transition.from, transition.controlA, transition.controlB, transition.to], extent, geometry));
+            const retainedClear = !catRoute || beeTransitionClearOfCatbeetle(catRoute, entry, transition);
+            const sameRoute = sameBeeRoute(retainedBee, entry);
+            const previousWidth = retainedBee.beeRouteWidth;
+            const resizedOnPage = retainedBee.beePage === entry.beePage && previousWidth !== undefined && previousWidth > 0 && geometry.width > 0 && previousWidth !== geometry.width;
+            const bridged = sameRoute && transitionSafe && retainedClear || bridgeBeeRoute(entry, beeFrame.elapsed, geometry, resizedOnPage ? previousWidth : undefined, catRoute);
+            const clear = bridged && (!catRoute || beeTransitionClearOfCatbeetle(catRoute, entry));
+            if (!clear) { entry.node.parent?.removeChild(entry.node); entry.node.destroy({children: true}); return false; }
+            return true;
         });
     };
-    if (theme !== 'light' || !catbeetleArt || !catbeetleActionArt || capybaraCompact) return finalizeBeeHandoff(entries);
-    const drawn = catbeetle(pixi, catbeetleArt, catbeetleActionArt);
-    const catEntry: Motif = {...drawn, zone: {x: 8, y: 8, width: geometry.width - 16, height: geometry.height - 16}, phase: 0, halfWidth: drawn.halfWidth * CATBEETLE_SCALE, halfHeight: drawn.halfHeight * CATBEETLE_SCALE, originX: 0, originY: 0, pulsePeriod: 0};
-    const route = catbeetleRoute(catEntry, geometry);
+    // Use the same fitted route for transfer eligibility and for the painted actor.
+    const shelfRoute = theme === 'light' && !capybaraCompact ? catbeetleRoute(geometry) : null;
+    const route = shelfRoute && (geometry.page === 'all-tasks' || catbeetleClearOfActors(shelfRoute, entries)) ? shelfRoute : null;
+    if (!route || !catbeetleAtlases) return {motifs: finalizeBeeHandoff(entries), catbeetleEligible: Boolean(route)};
     // Catalogue owns the shelf actor first. A newly introduced yarn contact
     // may not evict a proven Catbeetle cycle; reject that bee candidate instead.
-    const retainedEntries = geometry.page === 'all-tasks' && route
+    const retainedEntries = geometry.page === 'all-tasks'
         ? entries.filter(entry => {
-            let clear = !entry.bee || catbeetleClearOfActors(route, catEntry, [entry]);
+            let clear = !entry.bee || catbeetleClearOfActors(route, [entry]);
             if (!clear && entry.bee) {
                 const sprout = geometry.landings.find(landing => landing.name === 'sprout')?.point;
                 if (sprout) {
@@ -847,7 +889,7 @@ function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme
                         entry.beeCycleDuration = entry.beeTimings.reduce((total, timing) => total + timing.hold + timing.travel, 0);
                         entry.beeSway = sway;
                         if (!sameBeeRoute(retainedBee ?? entry, entry)) entry.beeTransition = undefined;
-                        clear = catbeetleClearOfActors(route, catEntry, [entry]);
+                        clear = catbeetleClearOfActors(route, [entry]);
                     }
                 }
             }
@@ -855,21 +897,11 @@ function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme
             return clear;
         })
         : entries;
-    // Preserve Task's legacy eligibility rule, but once that Catbeetle will
-    // actually paint, reserve it during an incoming All-tasks bridge too.
-    const taskCatEligible = geometry.page === 'task' && Boolean(route && catbeetleClearOfActors(route, catEntry, entries));
-    const reserveCat = route && (geometry.page === 'all-tasks' || taskCatEligible) ? catEntry : undefined;
-    const finalizedEntries = finalizeBeeHandoff(retainedEntries, reserveCat, reserveCat ? route : undefined);
-    if (!route || (geometry.page === 'task' && !taskCatEligible)) {
-        // This provisional Container never entered the stage. Destroy only
-        // its display objects; atlas textures remain owned by CatbeetleArt.
-        drawn.node.destroy({children: true});
-        return finalizedEntries;
-    }
-    catEntry.catbeetleRoute = route;
+    const finalizedEntries = finalizeBeeHandoff(retainedEntries, route);
+    const catEntry = catbeetle(pixi, catbeetleAtlases, route, geometry);
     updateCatbeetle(catEntry, 0);
     scene.addChild(catEntry.node);
-    return [...finalizedEntries, catEntry];
+    return {motifs: [...finalizedEntries, catEntry], catbeetleEligible: true};
 }
 
 function catbeetleState(route: CatbeetleRoute, elapsed: number) {
@@ -1075,7 +1107,7 @@ function updateButterfly(entry: Motif, elapsed: number) {
     return true;
 }
 
-function updateBee(entry: Motif, elapsed: number) {
+function updateBee(entry: Motif, elapsed: number, motionActive: boolean) {
     const bee = entry.bee;
     if (!bee) return false;
     const stops = entry.beeStops, controls = entry.beeControls, timings = entry.beeTimings;
@@ -1199,7 +1231,8 @@ function updateBee(entry: Motif, elapsed: number) {
     entry.beeVelocity = routeVelocity;
     const transition = entry.beeTransition;
     if (transition) {
-        const progress = Math.max(0, Math.min(1, (elapsed - transition.startedAt) / transition.duration));
+        // The clock stops while paused, so a hidden bridge settles at its safe re-entry stop in the frozen frame.
+        const progress = transition.hidden && !motionActive ? 1 : clamp01((elapsed - transition.startedAt) / transition.duration);
         if (progress < 1) {
             const bridged = cubicPoint(transition.from, transition.controlA, transition.controlB, transition.to, progress);
             const derivative = cubicDerivative(transition.from, transition.controlA, transition.controlB, transition.to, progress);
@@ -1251,14 +1284,15 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
     const sceneRef = useRef<Container | null>(null);
     const creaturesRef = useRef<CreatureMotion | null>(null);
     const tickRef = useRef<((ticker: {deltaMS: number}) => void) | null>(null);
-    const geometry = useRef<AmbientGeometry | null>(null);
+    const sceneFrameRef = useRef<AmbientSceneFrame | null>(null);
     const motifs = useRef<Motif[]>([]);
     const beeArtRef = useRef<BeeArt | null>(null);
     const butterflyArtRef = useRef<ButterflyArt[]>([]);
-    const catbeetleArtRef = useRef<CatbeetleArt | null>(null);
-    const catbeetleActionArtRef = useRef<CatbeetleActionArt | null>(null);
+    const catbeetleAtlasesRef = useRef<CatbeetleAtlases | null>(null);
     const fireflyArtRef = useRef<FireflyArt | null>(null);
     const startLightArtRef = useRef<(() => void) | null>(null);
+    const lightArtSettledRef = useRef(false);
+    const syncCatbeetleAtlasesRef = useRef<(() => void) | null>(null);
     const activeElapsed = useRef(0);
     const staticChaosGeometryKey = useRef<string | null>(null);
     const [ready, setReady] = useState(false);
@@ -1321,21 +1355,27 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
         let ownedBeeArt: BeeArt | null = null;
         let ownedButterflyArt: ButterflyArt[] = [];
         let ownedCreatures: CreatureMotion | null = null;
-        let ownedCatbeetleArt: CatbeetleArt | null = null;
-        let ownedCatbeetleActionArt: CatbeetleActionArt | null = null;
+        let ownedCatbeetleAtlases: CatbeetleAtlases | null = null;
         let ownedFireflyArt: FireflyArt | null = null;
         let startLightArt: (() => void) | null = null;
+        let syncCatbeetleAtlases: (() => void) | null = null;
+        let catbeetleLoad: AbortController | null = null;
+        const cancelCatbeetleLoad = () => {
+            catbeetleLoad?.abort();
+            catbeetleLoad = null;
+        };
         void import('pixi.js').then(async pixi => {
             if (disposed || !target.isConnected) return;
             const app = new pixi.Application();
             try {
-                const resolution = isChaosTheme(latest.current.theme) ? latest.current.chaosRenderPolicy?.movingActorId ? Math.min(window.devicePixelRatio || 1, 1.5) : 1 : undefined;
+                const chaos = isChaosTheme(latest.current.theme);
+                const resolution = chaos ? latest.current.chaosRenderPolicy?.movingActorId ? Math.min(window.devicePixelRatio || 1, 1.5) : 1 : undefined;
                 const initOptions: Parameters<Application['init']>[0] & AccessibilitySystemOptions = {
                     backgroundAlpha: 0, antialias: true, autoStart: false, preference: 'webgl', autoDensity: true,
                     // Decorative layers must never install a global Tab or touch
                     // activation path; semantic controls remain in the DOM.
                     accessibilityOptions: {activateOnTab: false, enabledByDefault: false},
-                    ...(isChaosTheme(latest.current.theme) ? {} : {resizeTo: target}), ...(resolution ? {resolution} : {}),
+                    ...(!chaos ? {width: target.clientWidth, height: target.clientHeight} : {}), ...(resolution ? {resolution} : {}),
                 };
                 await app.init(initOptions);
                 if (disposed || !target.isConnected) { app.destroy(true); return; }
@@ -1352,39 +1392,59 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                     app.render(); app.canvas.style.visibility = 'visible';
                 }); creaturesRef.current = ownedCreatures;
                 pixiRef.current = pixi; appRef.current = app; sceneRef.current = scene; setReady(true);
+                const isCurrentApp = () => !disposed && target.isConnected && appRef.current === app;
                 let lightArtStarted = false;
+                let lightAtlasBatchesPending = 2, catbeetleLoadFailed = false;
+                const markLightAtlasBatchSettled = () => {
+                    lightAtlasBatchesPending -= 1;
+                    if (!lightAtlasBatchesPending) lightArtSettledRef.current = true;
+                };
                 startLightArt = () => {
-                    if (lightArtStarted || disposed || !target.isConnected || appRef.current !== app) return;
+                    if (lightArtStarted || !isCurrentApp()) return;
                     lightArtStarted = true;
                     void (async () => {
                         const art = await loadBeeArt(pixi, assetAbort.signal);
-                        if (!art || disposed || !target.isConnected || appRef.current !== app) { disposeBeeArt(art); return; }
+                        if (!isCurrentApp()) { disposeBeeArt(art); return; }
                         ownedBeeArt = art; beeArtRef.current = art;
+                        markLightAtlasBatchSettled();
                         if (latest.current.theme === 'light') setBeeArtVersion(version => version + 1);
                     })();
                     void (async () => {
-                    const results = await Promise.all(BUTTERFLY_ATLASES.map(atlas => loadButterflyArt(pixi, atlas, assetAbort.signal)));
-                    const art = results.filter((item): item is ButterflyArt => Boolean(item));
-                    if (disposed || !target.isConnected || appRef.current !== app) { disposeButterflyArt(art); return; }
-                    // One malformed or failed decorative file never discards a
-                    // valid sibling; the scene can still compose that species.
-                    ownedButterflyArt = art; butterflyArtRef.current = art;
-                    if (latest.current.theme === 'light') setButterflyArtVersion(version => version + 1);
+                        const results = await Promise.all(BUTTERFLY_ATLASES.map(atlas => loadButterflyArt(pixi, atlas, assetAbort.signal)));
+                        const art = results.filter((item): item is ButterflyArt => Boolean(item));
+                        if (!isCurrentApp()) { disposeButterflyArt(art); return; }
+                        // One malformed or failed decorative file never discards a
+                        // valid sibling; the scene can still compose that species.
+                        ownedButterflyArt = art; butterflyArtRef.current = art;
+                        markLightAtlasBatchSettled();
+                        if (latest.current.theme === 'light') setButterflyArtVersion(version => version + 1);
                     })();
+                };
+                syncCatbeetleAtlases = () => {
+                    if (latest.current.theme !== 'light') { cancelCatbeetleLoad(); return; }
+                    if (ownedCatbeetleAtlases || catbeetleLoad || catbeetleLoadFailed || !isCurrentApp()) return;
+                    const request = new AbortController();
+                    catbeetleLoad = request;
                     void (async () => {
-                    const art = await loadCatbeetleArt(pixi, assetAbort.signal);
-                    if (!art || disposed || !target.isConnected || appRef.current !== app) { disposeCatbeetleArt(art); return; }
-                    ownedCatbeetleArt = art; catbeetleArtRef.current = art;
-                    if (latest.current.theme === 'light') setCatbeetleArtVersion(version => version + 1);
-                    })();
-                    void (async () => {
-                    const art = await loadCatbeetleActionArt(pixi, assetAbort.signal);
-                    if (!art || disposed || !target.isConnected || appRef.current !== app) { disposeCatbeetleActionArt(art); return; }
-                    ownedCatbeetleActionArt = art; catbeetleActionArtRef.current = art;
-                    if (latest.current.theme === 'light') setCatbeetleArtVersion(version => version + 1);
+                        const [flight, actions] = await Promise.all([
+                            loadCatbeetleArt(pixi, request.signal),
+                            loadCatbeetleActionArt(pixi, request.signal),
+                        ]);
+                        const current = catbeetleLoad === request && isCurrentApp() && latest.current.theme === 'light';
+                        if (catbeetleLoad === request) catbeetleLoad = null;
+                        if (!current || !flight || !actions) {
+                            disposeCatbeetleArt(flight);
+                            disposeCatbeetleActionArt(actions);
+                            if (current) catbeetleLoadFailed = true;
+                            return;
+                        }
+                        ownedCatbeetleAtlases = {flight, actions};
+                        catbeetleAtlasesRef.current = ownedCatbeetleAtlases;
+                        setCatbeetleArtVersion(version => version + 1);
                     })();
                 };
                 startLightArtRef.current = startLightArt;
+                syncCatbeetleAtlasesRef.current = syncCatbeetleAtlases;
                 if (latest.current.theme === 'light') startLightArt();
             } catch {
                 // A rejected renderer may not have created the Application
@@ -1399,22 +1459,25 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             setRunning(false);
         });
         return () => {
-            disposed = true; assetAbort.abort(); setReady(false);
+            disposed = true; assetAbort.abort(); cancelCatbeetleLoad(); lightArtSettledRef.current = false; setReady(false);
             if (startLightArtRef.current === startLightArt) startLightArtRef.current = null;
+            if (syncCatbeetleAtlasesRef.current === syncCatbeetleAtlases) syncCatbeetleAtlasesRef.current = null;
             const app = appRef.current; if (app && tickRef.current) app.ticker.remove(tickRef.current);
             app?.ticker.stop();
             tickRef.current = null; motifs.current = []; activeElapsed.current = 0; staticChaosGeometryKey.current = null; sceneRef.current?.destroy({children: true, context: true}); sceneRef.current = null; appRef.current = null; pixiRef.current = null;
             if (beeArtRef.current === ownedBeeArt) beeArtRef.current = null;
             if (butterflyArtRef.current === ownedButterflyArt) butterflyArtRef.current = [];
             if (creaturesRef.current === ownedCreatures) creaturesRef.current = null;
-            if (catbeetleArtRef.current === ownedCatbeetleArt) catbeetleArtRef.current = null;
-            if (catbeetleActionArtRef.current === ownedCatbeetleActionArt) catbeetleActionArtRef.current = null;
+            if (catbeetleAtlasesRef.current === ownedCatbeetleAtlases) catbeetleAtlasesRef.current = null;
             if (fireflyArtRef.current === ownedFireflyArt) fireflyArtRef.current = null;
             disposeBeeArt(ownedBeeArt); ownedBeeArt = null;
             disposeButterflyArt(ownedButterflyArt); ownedButterflyArt = [];
             ownedCreatures?.destroy(); ownedCreatures = null;
-            disposeCatbeetleArt(ownedCatbeetleArt); ownedCatbeetleArt = null;
-            disposeCatbeetleActionArt(ownedCatbeetleActionArt); ownedCatbeetleActionArt = null;
+            if (ownedCatbeetleAtlases) {
+                disposeCatbeetleArt(ownedCatbeetleAtlases.flight);
+                disposeCatbeetleActionArt(ownedCatbeetleAtlases.actions);
+                ownedCatbeetleAtlases = null;
+            }
             disposeFireflyArt(ownedFireflyArt); ownedFireflyArt = null;
             target.replaceChildren(); app?.destroy(true);
             delete root.dataset.cattasksAmbientState;
@@ -1422,32 +1485,41 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
     }, [shouldInitialize]);
 
     useEffect(() => {
-        if (ready && theme === 'light') startLightArtRef.current?.();
+        if (!ready) return;
+        if (theme === 'light') startLightArtRef.current?.();
+        else syncCatbeetleAtlasesRef.current?.();
     }, [ready, theme]);
 
     useEffect(() => {
         const target = host.current, root = target?.parentElement, app = appRef.current, scene = sceneRef.current, pixi = pixiRef.current;
         if (!ready || !target || !root || !app || !scene || !pixi) return;
+        const chaos = isChaosTheme(theme);
         let frame = 0, disposed = false;
+        let layoutDirty = false, paintRequested = false;
+        let lastLayout: AmbientLayout | undefined;
+        let previousCompact = false, previousLightArtSettled = false, catbeetleEligible = false;
+        const syncCatbeetleEligibility = (workspaceLayoutPending: boolean) => {
+            // A request started for an eligible route can finish across Light relayouts in the same renderer.
+            if (catbeetleEligible && !workspaceLayoutPending) syncCatbeetleAtlasesRef.current?.();
+        };
+        const isCurrent = () => !disposed && target.isConnected && appRef.current === app && sceneRef.current === scene && pixiRef.current === pixi && latest.current.theme === theme;
         const observed = new Set<Element>();
         const syncProtectedObservers = (current: readonly Element[]) => {
             for (const element of observed) if (!current.includes(element)) { observer.unobserve(element); observed.delete(element); }
             for (const element of current) if (!observed.has(element)) { observer.observe(element); observed.add(element); }
         };
-        const rebuild = () => {
-            frame = 0;
-            if (disposed || !target.isConnected || appRef.current !== app || sceneRef.current !== scene || pixiRef.current !== pixi) return;
+        const rebuild = (): boolean => {
+            if (!isCurrent()) return false;
             const canvas = app.canvas;
-            if (!canvas) return;
-            const chaos = isChaosTheme(latest.current.theme);
-            const policy = chaos ? chaosPolicy(latest.current.theme, root, latest.current.motionEnabled) : null;
+            if (!canvas) return false;
+            const policy = chaos ? chaosPolicy(theme, root, latest.current.motionEnabled) : null;
             // Measure policy before a Chaos canvas can become visible. A stale
             // state update is hidden and retried with the new safe slots.
             if (chaos && !sameChaosPolicy(latest.current.chaosRenderPolicy, policy)) {
                 staticChaosGeometryKey.current = null;
                 canvas.style.visibility = 'hidden';
                 setChaosRenderPolicy(policy);
-                return;
+                return false;
             }
             const staticChaos = Boolean(chaos && policy && !policy.movingActorId);
             // Keep protected-element subscriptions current even with cached static geometry.
@@ -1456,47 +1528,106 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             // This key is entirely DOM-measured. If the static safe slots and
             // logical canvas dimensions did not change, do not resize, hide,
             // or redraw on scroll/editor mutations.
-            const staticKey = staticChaos ? `${latest.current.theme}:${policy!.actorIds.join(',')}:${policy!.silhouettePx}:${policy!.slots.map(slot => `${slot.x},${slot.y},${slot.width},${slot.height}`).join('|')}:${target.clientWidth}x${target.clientHeight}` : null;
-            if (staticKey && staticChaosGeometryKey.current === staticKey) return;
+            const staticKey = staticChaos ? `${theme}:${policy!.actorIds.join(',')}:${policy!.silhouettePx}:${policy!.slots.map(slot => `${slot.x},${slot.y},${slot.width},${slot.height}`).join('|')}:${target.clientWidth}x${target.clientHeight}` : null;
+            if (staticKey && staticChaosGeometryKey.current === staticKey) return false;
             if (chaos) {
-                // Pixi's runtime accepts a falsey target to detach its resize
-                // listener; its installed declaration exposes only targets.
-                Reflect.set(app, 'resizeTo', undefined);
                 const resolution = policy?.movingActorId ? Math.min(window.devicePixelRatio || 1, 1.5) : 1;
                 if (app.renderer.resolution !== resolution) app.renderer.resolution = resolution;
                 app.renderer.resize(target.clientWidth, target.clientHeight);
-            } else if (app.resizeTo !== target) {
-                // A renderer may have previously served Chaos, where manual
-                // sizing is required. Restore the existing Light/Dark owner.
-                app.resizeTo = target;
+            } else if (app.screen.width !== target.clientWidth || app.screen.height !== target.clientHeight) {
+                // ResizePlugin renders immediately. Resize here so this frame
+                // measures and paints the new masks together.
+                app.renderer.resize(target.clientWidth, target.clientHeight);
             }
-            geometry.current = measureAmbientGeometry(root, canvas, app.screen.width, app.screen.height, elements);
-            if (disposed || !geometry.current) return;
+            const capybaraCompact = root.querySelector('[data-cattasks-header="capybara"]')?.getAttribute('data-capybara-compact') === 'true';
+            const layout = measureAmbientLayout(root, canvas, app.screen.width, app.screen.height, elements);
+            const workspace = theme === 'light' ? root.querySelector('[data-cattasks-workspace]') : null;
+            // TaskDashboard publishes this width in the same commit as the
+            // header's artwork. Canvas resize can precede that commit.
+            const workspaceLayoutPending = workspace !== null && Number(workspace.getAttribute('data-cattasks-workspace')) !== Math.floor(workspace.getBoundingClientRect().width);
+            const lightArtSettled = theme === 'light' && lightArtSettledRef.current;
+            if (!chaos && lastLayout && previousCompact === capybaraCompact && previousLightArtSettled === lightArtSettled && sameAmbientLayout(lastLayout, layout)) {
+                if (workspace && !workspaceLayoutPending) {
+                    const bee = motifs.current.find(entry => entry.bee);
+                    if (bee) bee.beeRouteWidth = layout.width;
+                }
+                syncCatbeetleEligibility(workspaceLayoutPending);
+                return false;
+            }
+            lastLayout = layout;
+            previousCompact = capybaraCompact;
+            previousLightArtSettled = lightArtSettled;
+            const geometry = deriveAmbientGeometry(layout);
             if (chaos && !policy) {
                 canvas.style.visibility = 'hidden';
                 staticChaosGeometryKey.current = null;
                 scene.removeChildren().forEach(child => child.destroy({children: true, context: true}));
-                creaturesRef.current?.sync(latest.current.theme, geometry.current, false);
-                setBoundTheme(latest.current.theme); setRunning(false);
-                return;
+                creaturesRef.current?.sync(theme, geometry, false);
+                setBoundTheme(theme); setRunning(false);
+                return false;
             }
             staticChaosGeometryKey.current = staticKey;
             if (chaos) canvas.style.visibility = 'hidden';
-            const capybaraCompact = root.querySelector('[data-cattasks-header="capybara"]')?.getAttribute('data-capybara-compact') === 'true';
-            motifs.current = populate(pixi, scene, geometry.current, latest.current.theme, beeArtRef.current, butterflyArtRef.current, catbeetleArtRef.current, catbeetleActionArtRef.current, fireflyArtRef.current, capybaraCompact, motifs.current, activeElapsed.current);
-            creaturesRef.current?.sync(latest.current.theme, geometry.current, latest.current.motionEnabled, policy ?? undefined);
-            for (const entry of motifs.current) { if (entry.bee) updateBee(entry, activeElapsed.current); else if (entry.butterfly) updateButterfly(entry, activeElapsed.current); else if (entry.catbeetle) updateCatbeetle(entry, activeElapsed.current); }
-            setBoundTheme(latest.current.theme);
-            if (!staticChaos) { app.render(); canvas.style.visibility = 'visible'; }
-            else if (creaturesRef.current?.isSettled()) { app.render(); canvas.style.visibility = 'visible'; }
+            const population = populate(pixi, scene, geometry, theme, beeArtRef.current, butterflyArtRef.current, catbeetleAtlasesRef.current, fireflyArtRef.current, capybaraCompact, motifs.current, {
+                elapsed: activeElapsed.current, workspaceLayoutPending,
+            });
+            motifs.current = population.motifs;
+            // Task clearance must use settled neighbors, including their fallbacks.
+            catbeetleEligible = lightArtSettled && population.catbeetleEligible;
+            syncCatbeetleEligibility(workspaceLayoutPending);
+            creaturesRef.current?.sync(theme, geometry, latest.current.motionEnabled, policy ?? undefined);
+            if (!tickRef.current) {
+                for (const entry of motifs.current) { if (entry.bee) updateBee(entry, activeElapsed.current, false); else if (entry.butterfly) updateButterfly(entry, activeElapsed.current); else if (entry.catbeetle) updateCatbeetle(entry, activeElapsed.current); }
+            }
+            setBoundTheme(theme);
+            if (!chaos) {
+                canvas.style.visibility = 'visible';
+                return true;
+            }
+            if (!staticChaos || creaturesRef.current?.isSettled()) { app.render(); canvas.style.visibility = 'visible'; }
+            return false;
         };
+        const flushLayout = () => {
+            if (frame) { cancelAnimationFrame(frame); frame = 0; }
+            if (!layoutDirty) return false;
+            layoutDirty = false;
+            return rebuild();
+        };
+        const runScheduledFrame = () => {
+            frame = 0;
+            if (!isCurrent() || document.hidden) return;
+            if (chaos) { rebuild(); return; }
+            if (tickRef.current) return;
+            const repaint = paintRequested;
+            paintRequested = false;
+            const rebuilt = flushLayout();
+            if (repaint && !rebuilt) {
+                const beeInHiddenBridge = motifs.current.find(entry => entry.beeTransition?.hidden);
+                if (beeInHiddenBridge) updateBee(beeInHiddenBridge, activeElapsed.current, false);
+            }
+            if (rebuilt || repaint) app.render();
+        };
+        const scheduleFrame = () => {
+            if (!frame && !document.hidden) frame = requestAnimationFrame(runScheduledFrame);
+        };
+        const sceneFrame: AmbientSceneFrame = {
+            flushLayout: () => { paintRequested = false; flushLayout(); },
+            requestPaint: () => {
+                paintRequested = true;
+                if (!tickRef.current) scheduleFrame();
+            },
+        };
+        if (!chaos) sceneFrameRef.current = sceneFrame;
         const dirty = () => {
-            if (disposed || appRef.current !== app) return;
+            if (!isCurrent()) return;
+            layoutDirty = true;
             if (document.hidden) {
-                if (isChaosTheme(latest.current.theme) && app.canvas) app.canvas.style.visibility = 'hidden';
+                if (chaos && app.canvas) app.canvas.style.visibility = 'hidden';
                 return;
             }
-            if (!disposed && !frame) frame = requestAnimationFrame(rebuild);
+            // The moving Light/Dark scene applies layout before drawing on its
+            // private ticker. The rAF is only a fallback when that ticker is off.
+            if (chaos || !tickRef.current) scheduleFrame();
         };
         const observer = new ResizeObserver(dirty);
         const changesLayout = (record: MutationRecord) => {
@@ -1514,9 +1645,17 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
         const afterFonts = () => dirty();
         void fonts.ready.then(afterFonts).catch(() => undefined);
         fonts.addEventListener('loadingdone', afterFonts);
-        mutations.observe(root, {subtree: true, childList: true, attributes: true, attributeFilter: ['hidden', 'aria-expanded', 'data-cattasks-theme', 'data-cattasks-page']});
+        mutations.observe(root, {subtree: true, childList: true, attributes: true, attributeFilter: ['hidden', 'aria-expanded', 'data-cattasks-theme', 'data-cattasks-page', 'data-capybara-compact', 'data-cattasks-workspace']});
+        if (!chaos) document.addEventListener('visibilitychange', dirty);
         window.addEventListener('resize', dirty); window.addEventListener('scroll', dirty, {capture: true, passive: true}); dirty();
-        return () => { disposed = true; if (frame) cancelAnimationFrame(frame); fonts.removeEventListener('loadingdone', afterFonts); observer.disconnect(); mutations.disconnect(); window.removeEventListener('resize', dirty); window.removeEventListener('scroll', dirty, true); };
+        return () => {
+            disposed = true;
+            if (sceneFrameRef.current === sceneFrame) sceneFrameRef.current = null;
+            if (frame) cancelAnimationFrame(frame);
+            if (!chaos) document.removeEventListener('visibilitychange', dirty);
+            fonts.removeEventListener('loadingdone', afterFonts);
+            observer.disconnect(); mutations.disconnect(); window.removeEventListener('resize', dirty); window.removeEventListener('scroll', dirty, true);
+        };
     }, [ready, theme, motionEnabled, chaosRenderPolicy, beeArtVersion, butterflyArtVersion, catbeetleArtVersion]);
 
     useEffect(() => {
@@ -1549,7 +1688,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                 staticChaosGeometryKey.current = null;
                 app.canvas.style.visibility = 'hidden';
             }
-            else if (!isChaosTheme(latest.current.theme)) app.render();
+            else if (!isChaosTheme(latest.current.theme)) sceneFrameRef.current?.requestPaint();
         };
         const sync = () => {
             if (!latest.current.motionEnabled || reduced.matches || document.hidden) return pause(true);
@@ -1558,14 +1697,18 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             if (isChaosTheme(latest.current.theme) && !policy?.movingActorId) return pause(false);
             if (tickRef.current) return;
             const tick = (ticker: {deltaMS: number}) => {
+                const activeTheme = latest.current.theme;
+                if (!isChaosTheme(activeTheme)) {
+                    if (document.hidden) return;
+                    sceneFrameRef.current?.flushLayout();
+                }
                 const dt = Math.min(50, Math.max(0, ticker.deltaMS)) / 1000;
                 const elapsed = activeElapsed.current += dt;
-                const activeTheme = latest.current.theme;
                 const animationTheme: CatTasksTheme = latest.current.theme;
                 creaturesRef.current?.update(dt);
                 if (isChaosTheme(activeTheme)) { app.render(); return; }
                 for (const entry of motifs.current) {
-                    if (animationTheme === 'light' && updateBee(entry, elapsed)) continue;
+                    if (animationTheme === 'light' && updateBee(entry, elapsed, true)) continue;
                     if (animationTheme === 'light' && updateButterfly(entry, elapsed)) continue;
                     if (animationTheme === 'light' && updateCatbeetle(entry, elapsed)) continue;
                     const speed = animationTheme === 'light' ? 8 : animationTheme === 'nurgle' ? 3 : animationTheme === 'khorne' ? 9 : 6;

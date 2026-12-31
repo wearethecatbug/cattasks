@@ -1,7 +1,10 @@
 export type AmbientRect = Readonly<{x: number; y: number; width: number; height: number}>;
 export type AmbientPoint = Readonly<{x: number; y: number}>;
 export type AmbientLanding = Readonly<{name: 'study' | 'nook' | 'shelf' | 'sprout' | 'yarn'; point: AmbientPoint}>;
-export type AmbientGeometry = Readonly<{width: number; height: number; page: 'task' | 'all-tasks'; protectedRects: readonly AmbientRect[]; safeZones: readonly AmbientRect[]; visibleRects: readonly AmbientRect[]; landings: readonly AmbientLanding[]}>;
+type AmbientSurface = Readonly<{width: number; height: number; page: 'task' | 'all-tasks'; protectedRects: readonly AmbientRect[]; landings: readonly AmbientLanding[]}>;
+type ButterflySpace = Readonly<{viewport: AmbientRect; excludedRects: readonly AmbientRect[]; visibleRects: readonly AmbientRect[]}>;
+export type AmbientLayout = AmbientSurface & Readonly<{butterflyClearance: AmbientPoint}>;
+export type AmbientGeometry = AmbientSurface & Readonly<{safeZones: readonly AmbientRect[]; butterfly: ButterflySpace}>;
 
 const selectors = [
     '[data-cattasks-workspace-content]', '[data-cattasks-header] h1', '[data-v146-task-number]',
@@ -10,19 +13,39 @@ const selectors = [
     '#cattasks-theme-options', "[aria-controls='cattasks-theme-options']", "[aria-label='Pet feeding strip']", '[role=dialog]'
 ] as const;
 const GUTTER = 12;
+const BUTTERFLY_CLEARANCE_CSS_PX = 16;
 const MIN_WIDTH = 26;
 const MIN_HEIGHT = 24;
 const area = (rect: AmbientRect) => Math.max(0, rect.width) * Math.max(0, rect.height);
 const nonEmpty = (rect: AmbientRect) => rect.width > 0 && rect.height > 0;
 const valid = (rect: AmbientRect) => rect.width >= MIN_WIDTH && rect.height >= MIN_HEIGHT;
 const overlap = (a: AmbientRect, b: AmbientRect) => a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
-const expanded = (rect: AmbientRect, width: number, height: number): AmbientRect => ({x: Math.max(0, rect.x - GUTTER), y: Math.max(0, rect.y - GUTTER), width: Math.min(width, rect.x + rect.width + GUTTER) - Math.max(0, rect.x - GUTTER), height: Math.min(height, rect.y + rect.height + GUTTER) - Math.max(0, rect.y - GUTTER)});
+
+function expanded(rect: AmbientRect, x: number, y: number): AmbientRect {
+    return {x: rect.x - x, y: rect.y - y, width: rect.width + 2 * x, height: rect.height + 2 * y};
+}
 
 function subtract(source: AmbientRect, cut: AmbientRect): AmbientRect[] {
     if (!overlap(source, cut)) return [source];
     const left = Math.max(source.x, cut.x), top = Math.max(source.y, cut.y);
     const right = Math.min(source.x + source.width, cut.x + cut.width), bottom = Math.min(source.y + source.height, cut.y + cut.height);
     return [{x: source.x, y: source.y, width: source.width, height: top - source.y}, {x: source.x, y: bottom, width: source.width, height: source.y + source.height - bottom}, {x: source.x, y: top, width: left - source.x, height: bottom - top}, {x: right, y: top, width: source.x + source.width - right, height: bottom - top}].filter(nonEmpty);
+}
+
+function visibleRects(bounds: AmbientRect, excludedRects: readonly AmbientRect[]): AmbientRect[] {
+    if (!nonEmpty(bounds)) return [];
+    return excludedRects.reduce((remaining, rect) => remaining.flatMap(zone => subtract(zone, rect)), [bounds]);
+}
+
+/** Keep the preferred bay if it fits; otherwise use the largest clear bay. */
+export function fitButterflyBay(bay: AmbientRect, space: ButterflySpace): AmbientRect | undefined {
+    const {viewport, excludedRects} = space;
+    const x = Math.max(bay.x, viewport.x);
+    const y = Math.max(bay.y, viewport.y);
+    const width = Math.min(bay.x + bay.width, viewport.x + viewport.width) - x;
+    const height = Math.min(bay.y + bay.height, viewport.y + viewport.height) - y;
+    const largestBay = (rects: readonly AmbientRect[]) => rects.filter(valid).sort((left, right) => area(right) - area(left))[0];
+    return largestBay(visibleRects({x, y, width, height}, excludedRects)) ?? largestBay(space.visibleRects);
 }
 function logicalRect(element: Element, canvas: DOMRect, width: number, height: number): AmbientRect | null {
     const rect = element.getBoundingClientRect();
@@ -77,18 +100,44 @@ export function protectedAmbientElements(root: HTMLElement): Element[] {
         });
 }
 /** Measures DOM in a dirty pass and returns logical Pixi coordinates, never physical DPR pixels. */
-export function measureAmbientGeometry(root: HTMLElement, canvas: HTMLCanvasElement, width: number, height: number, elements = protectedAmbientElements(root)): AmbientGeometry {
+export function measureAmbientLayout(root: HTMLElement, canvas: HTMLCanvasElement, width: number, height: number, elements: readonly Element[]): AmbientLayout {
     const canvasRect = canvas.getBoundingClientRect();
     const protectedRects = elements
         .map(element => localRect(element, canvasRect, width, height))
         .filter((rect): rect is AmbientRect => Boolean(rect));
-    const bounds: AmbientRect = {x: 8, y: 8, width: Math.max(0, width - 16), height: Math.max(0, height - 16)};
-    const visibleRects = protectedRects.reduce<AmbientRect[]>((remaining, rect) => remaining.flatMap(zone => subtract(zone, expanded(rect, width, height))), [bounds]);
-    // Motif placement only needs the largest practical bays. The butterfly
-    // clip is a separate consumer: it needs the complete real complement so
-    // an otherwise valid ninth opening is never incorrectly painted opaque.
-    const safeZones = visibleRects.filter(valid).sort((left, right) => area(right) - area(left)).slice(0, 8);
+    // Reserve one backing pixel so a partially covered edge pixel still clears
+    // the CSS margin.
+    const butterflyClearance = {
+        x: width * (BUTTERFLY_CLEARANCE_CSS_PX / (canvasRect.width || 1) + 1 / (canvas.width || 1)),
+        y: height * (BUTTERFLY_CLEARANCE_CSS_PX / (canvasRect.height || 1) + 1 / (canvas.height || 1)),
+    };
     const landings = [...root.querySelectorAll('[data-capybara-art], [data-cato-sleep-support], [data-cattasks-bee-anchor]')].map(element => landing(element, canvasRect, width, height)).filter((item): item is AmbientLanding => Boolean(item));
     const page = root.dataset.cattasksPage === 'all-tasks' ? 'all-tasks' : 'task';
-    return {width, height, page, protectedRects, safeZones, visibleRects, landings};
+    return {width, height, page, protectedRects, butterflyClearance, landings};
+}
+
+export function sameAmbientLayout(previous: AmbientLayout, next: AmbientLayout): boolean {
+    return previous.width === next.width && previous.height === next.height && previous.page === next.page
+        && previous.butterflyClearance.x === next.butterflyClearance.x && previous.butterflyClearance.y === next.butterflyClearance.y
+        && previous.protectedRects.length === next.protectedRects.length
+        && previous.protectedRects.every((rect, index) => {
+            const candidate = next.protectedRects[index];
+            return rect.x === candidate.x && rect.y === candidate.y && rect.width === candidate.width && rect.height === candidate.height;
+        }) && previous.landings.length === next.landings.length
+        && previous.landings.every((contact, index) => {
+            const candidate = next.landings[index];
+            return contact.name === candidate.name && contact.point.x === candidate.point.x && contact.point.y === candidate.point.y;
+        });
+}
+
+export function deriveAmbientGeometry({width, height, page, protectedRects, landings, butterflyClearance}: AmbientLayout): AmbientGeometry {
+    const bounds: AmbientRect = {x: 8, y: 8, width: Math.max(0, width - 16), height: Math.max(0, height - 16)};
+    const safeZones = visibleRects(bounds, protectedRects.map(rect => expanded(rect, GUTTER, GUTTER)))
+        .filter(valid).sort((left, right) => area(right) - area(left)).slice(0, 8);
+    const {x, y} = butterflyClearance;
+    const viewport = {x, y, width: Math.max(0, width - 2 * x), height: Math.max(0, height - 2 * y)};
+    const excludedRects = protectedRects.map(rect => expanded(rect, x, y));
+    // The stencil needs every opening, including small ones.
+    const butterfly = {viewport, excludedRects, visibleRects: visibleRects(viewport, excludedRects)};
+    return {width, height, page, protectedRects, safeZones, butterfly, landings};
 }
