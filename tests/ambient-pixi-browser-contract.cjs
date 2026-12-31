@@ -2285,6 +2285,96 @@ test("Capybara Light loads catbeetle sheets only when a resize makes it visible 
   } finally { await browser.close(); }
 });
 
+test("Capybara Light keeps pending catbeetle requests across a compact view round trip", {timeout: 55_000}, async report => {
+  const base = new URL(baseUrl);
+  assert.ok(["127.0.0.1", "[::1]", "localhost"].includes(base.hostname), "the gate forwards only to the isolated loopback app");
+  const urls = catbeetleAtlasPaths.map(path => new URL(path, base).href);
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1440, height: 900}, deviceScaleFactor: 1, reducedMotion: "no-preference"});
+  const page = await context.newPage();
+  const isSheet = request => urls.includes(request.url());
+  const requests = [], responses = [], routeErrors = [];
+  const gates = new Map(urls.map(url => [url, Promise.withResolvers()]));
+  const release = Promise.withResolvers();
+  page.on("request", request => { if (isSheet(request)) requests.push(request); });
+  page.on("response", response => { if (isSheet(response.request())) responses.push(response); });
+
+  try {
+    for (const [url, gate] of gates) {
+      await page.route(url, async route => {
+        gate.resolve(route.request());
+        await release.promise;
+        try {
+          await route.continue();
+        } catch (error) {
+          routeErrors.push(`${route.request().url()}: ${error.message}`);
+        }
+      });
+    }
+    await installAmbientFramebufferProbe(page, true);
+    const diagnostics = await prepare(page);
+    await expectAmbient(page, "light", "running");
+    const originalRequests = await Promise.race([
+      Promise.all([...gates.values()].map(gate => gate.promise)),
+      page.waitForTimeout(10_000).then(() => assert.fail("wide Light starts both real catbeetle GETs before the round trip")),
+    ]);
+    assert.deepEqual(originalRequests.map(request => `${request.method()} ${request.url()}`), urls.map(url => `GET ${url}`));
+    assert.deepEqual(responses, [], "both atlas responses are pending before the layout changes");
+    const surface = page.locator("[data-cattasks-ambient] canvas");
+    const originalCanvas = await surface.elementHandle();
+    const assertSameCanvas = async layout => {
+      assert.equal(await surface.count(), 1, `${layout} owns one ambient canvas`);
+      assert.equal(await originalCanvas.evaluate(canvas => canvas.isConnected && canvas === document.querySelector("[data-cattasks-ambient] canvas")), true, `${layout} retains the original Light canvas`);
+    };
+    const assertCompactFrame = async layout => {
+      const frame = await renderedCompactCatbeetleFrame(page);
+      assert.deepEqual([frame.bufferWidth, frame.bufferHeight], [390, 900], `${layout} reaches a fresh compact framebuffer`);
+      assert.equal(catbeetleCandidates(frame).length, 0, `${layout} has no catbeetle paint`);
+      await assertSameCanvas(layout);
+    };
+
+    await page.setViewportSize({width: 390, height: 900});
+    await page.waitForFunction(() => document.querySelector("[data-cattasks-ambient] canvas")?.width === 390);
+    await assertCompactFrame("compact Task");
+    await showButterflyCatalogue(page);
+    await assertCompactFrame("compact All tasks");
+    await page.getByRole("button", {name: "Back to task", exact: true}).click();
+    await page.getByRole("heading", {name: "Ambient fixture", exact: true}).waitFor({state: "visible"});
+    await expectAmbient(page, "light", "running");
+    await assertCompactFrame("returned compact Task");
+    assert.deepEqual(responses, [], "neither response is released during the compact round trip");
+
+    release.resolve();
+    await page.unrouteAll({behavior: "wait"});
+    for (const request of originalRequests) {
+      const response = await request.response();
+      if (response) await response.finished();
+    }
+    await assertCompactFrame("compact Task after release");
+    await page.setViewportSize({width: 1440, height: 900});
+    const wide = await waitForCatbeetlePaint(page, 1440);
+    assert.equal(wide.bufferHeight, 900, "the returned wide Task paints the actual catbeetle");
+    await assertSameCanvas("returned wide Task");
+
+    const traffic = requests.map(request => `${request.method()} ${request.url()}`).sort();
+    const replyStatus = responses.map(response => `${response.status()} ${response.url()}`).sort();
+    const failures = diagnostics.request.map(request => `${request.failure()?.errorText} ${request.url()}`);
+    report.diagnostic(JSON.stringify({traffic, replyStatus, failures, routeErrors, compactFrames: 4, returnedWidePaint: true}));
+    assertDiagnostics(diagnostics);
+    assert.deepEqual(routeErrors, [], "both intercepted requests resume normally");
+    assert.deepEqual(traffic, urls.map(url => `GET ${url}`).sort(), "the complete round trip keeps one GET per catbeetle sheet");
+    assert.deepEqual(replyStatus, urls.map(url => `200 ${url}`).sort(), "each sheet finishes with one successful response");
+    assert.ok(responses.every(response => originalRequests.includes(response.request())), "the original held requests deliver the successful responses");
+  } finally {
+    release.resolve();
+    try {
+      await page.unrouteAll({behavior: "wait"});
+    } finally {
+      try { await context.close(); } finally { await browser.close(); }
+    }
+  }
+});
+
 async function capturePausedLightResize(page, height) {
   await page.evaluate(() => {
     window.__cattasksAmbientFramebuffer = undefined;
@@ -2813,6 +2903,99 @@ async function captureBeeAfterRealNavigation(page, buttonName, headingName, refe
   assert.equal(samples.length, 4, `real ${buttonName} navigation reaches four bounded visible bee samples`);
   return {samples, observations, navigatedAt};
 }
+
+test("Capybara Light keeps the bee safely painted after a height-only resize with Motion paused", {timeout: 75_000}, async report => {
+  const size = {width: 683, height: 900};
+  const resizedHeight = 840;
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: size, deviceScaleFactor: 1, reducedMotion: "no-preference"});
+  const page = await context.newPage();
+  try {
+    await installAmbientFramebufferProbe(page, true);
+    await page.addInitScript(() => {
+      const observation = window.__pausedBeePaint = {frames: null};
+      Object.defineProperty(window, "__cattasksAmbientCaptureRequested", {
+        get: () => observation.frames ? observation.frames.length < 8 : observation.requested,
+        set: requested => { observation.requested = requested; },
+      });
+      Object.defineProperty(window, "__cattasksAmbientFramebuffer", {
+        get: () => observation.latest,
+        set: frame => {
+          observation.latest = frame;
+          if (frame && observation.frames) observation.frames.push(frame);
+        },
+      });
+    });
+    const diagnostics = await prepare(page);
+    await expectAmbient(page, "light", "running");
+    const contact = await waitForTaskBeeContact(page, "683px Task before the paused resize");
+    assert.ok(distance(contact.point, contact.geometry.study) <= 32, "the running bee first paints at the real left study perch");
+
+    const deadline = Date.now() + 25_000;
+    let flight;
+    while (Date.now() < deadline) {
+      const sample = await capturePublicBee(page);
+      if (sample.point?.x > 190 && sample.point.x < 260) {
+        flight = sample;
+        break;
+      }
+    }
+    assert.ok(flight, "the real bee leaves the study perch and enters the left half in flight");
+    await page.evaluate(() => { window.__pausedBeePaint.frames = []; });
+    await page.emulateMedia({reducedMotion: "reduce"});
+    await expectAmbient(page, "light", "paused");
+    await settle(page);
+
+    const paused = await publicBeeGeometry(page);
+    const pausedFrame = await page.evaluate(() => window.__pausedBeePaint.frames.at(-1));
+    assert.deepEqual([pausedFrame?.bufferWidth, pausedFrame?.bufferHeight], [size.width, size.height], "pausing reaches a real WebGL paint at the original size");
+    const pausedBees = headerBeeCandidates(pausedFrame);
+    assert.equal(pausedBees.length, 1, "one bee is visibly painted before changing the paused geometry");
+    const oldPaint = spriteInPage(pausedBees[0], paused.canvas);
+    const perchPaint = spriteInPage(contact.candidate, contact.geometry.canvas);
+    assert.ok(oldPaint.x + oldPaint.width < size.width / 2 && perchPaint.x + perchPaint.width < size.width / 2, "the observed flight and its already verified landing share the same canvas side");
+
+    await page.evaluate(paint => {
+      const obstacle = document.createElement("div");
+      obstacle.id = "cattasks-test-paused-bee-obstacle";
+      obstacle.setAttribute("role", "dialog");
+      obstacle.setAttribute("aria-hidden", "true");
+      Object.assign(obstacle.style, {position: "fixed", left: `${paint.x - 20}px`, top: `${paint.y - 20}px`,
+        width: `${paint.width + 40}px`, height: `${paint.height + 40}px`, pointerEvents: "none"});
+      const style = document.createElement("style");
+      style.textContent = "#cattasks-test-paused-bee-obstacle{display:none}@media(max-height:850px){#cattasks-test-paused-bee-obstacle{display:block}}";
+      document.head.append(style);
+      document.querySelector("[data-cattasks-page]").append(obstacle);
+    }, oldPaint);
+    const blocker = page.locator("#cattasks-test-paused-bee-obstacle");
+    assert.equal(await blocker.evaluate(node => getComputedStyle(node).display), "none", "the controlled protected region is absent before the height change");
+
+    await page.evaluate(() => { window.__pausedBeePaint.frames = []; });
+    await page.setViewportSize({width: size.width, height: resizedHeight});
+    await page.waitForFunction(height => window.__pausedBeePaint.frames.some(frame => frame.bufferHeight === height), resizedHeight, {timeout: 5_000});
+    await settle(page);
+    await expectAmbient(page, "light", "paused");
+
+    const geometry = await publicBeeGeometry(page);
+    const obstacle = await blocker.evaluate(rectangle);
+    const frame = await page.evaluate(() => window.__pausedBeePaint.frames.at(-1));
+    assert.deepEqual([frame.bufferWidth, frame.bufferHeight], [size.width, resizedHeight], "the observed paint is from a new GPU buffer with only the height changed");
+    assert.equal(overlaps(oldPaint, obstacle), true, "the height change reveals protected geometry at the previous bee paint");
+    assert.deepEqual(geometry.study, contact.geometry.study, "the real same-side study perch stays in its measured position");
+    assert.equal(overlaps(perchPaint, obstacle), false, "the earlier painted study placement stays clear of the controlled obstacle");
+    const positions = headerBeeCandidates(frame).map(bee => spriteInPage(bee, geometry.canvas));
+    report.diagnostic(JSON.stringify({oldPaint, obstacle, perchPaint, positions, buffer: [frame.bufferWidth, frame.bufferHeight]}));
+    assertDiagnostics(diagnostics);
+    assert.equal(positions.length, 1, "the resized WebGL frame already paints one bee while Motion stays paused");
+    const [paint] = positions;
+    assert.equal(overlaps(paint, obstacle), false, "the paused bee paint clears the newly protected rectangle");
+    assert.ok(paint.x >= 0 && paint.y >= 0 && paint.x + paint.width <= geometry.canvas.width &&
+      paint.y + paint.height <= geometry.canvas.height, "the relocated bee paint fits inside the resized canvas");
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
 
 test("Capybara Light keeps one continuous bee through real Task and All tasks navigation", {timeout: 210_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});

@@ -27,8 +27,7 @@ type FireflyView = {halo: Sprite; core: Graphics};
 type DeityEffect = {accent: Container; secondary?: Container};
 type BeeStop = Readonly<{point: AmbientPoint; landed: boolean; routeCeiling?: number}>;
 type BeeTiming = Readonly<{hold: number; travel: number}>;
-type BeeResize = Readonly<{previousWidth: number; paused: boolean}>;
-type BeeFrame = Readonly<{elapsed: number; motionActive: boolean; workspaceLayoutPending: boolean}>;
+type BeeFrame = Readonly<{elapsed: number; workspaceLayoutPending: boolean}>;
 type BeeTransition = Readonly<{from: AmbientPoint; controlA: AmbientPoint; controlB: AmbientPoint; to: AmbientPoint; startedAt: number; duration: number; targetOffset: number; hidden: boolean; startDirection: number; endDirection: number; bodyTexture: Texture; bodyNextTexture: Texture; bodyAlpha: number; bodyNextAlpha: number; frontWing: readonly [number, number, number]; rearWing: readonly [number, number, number]}>;
 type Motif = {node: Container; wings?: readonly [Graphics, Graphics]; bee?: BeeView; butterfly?: ButterflyView; butterflyRoute?: ButterflyRoute; butterflyBroadRoute?: boolean; butterflyVisibleSamples?: readonly AmbientPoint[]; catbeetle?: CatbeetleView; catbeetleRoute?: CatbeetleRoute; firefly?: FireflyView; deity?: DeityEffect; species?: LightSpecies; zone: AmbientRect; phase: number; halfWidth: number; halfHeight: number; originX: number; originY: number; pulsePeriod: number; beeStops?: readonly BeeStop[]; beeControls?: readonly (readonly [AmbientPoint, AmbientPoint])[]; beeTimings?: readonly BeeTiming[]; beeCycleDuration?: number; beeSway?: number; beePage?: AmbientGeometry['page']; beeRouteWidth?: number; beeVelocity?: AmbientPoint; beeEpoch?: number; beeTransition?: BeeTransition};
 type DrawnMotif = Pick<Motif, 'node' | 'wings' | 'bee' | 'butterfly' | 'firefly' | 'deity' | 'species' | 'halfWidth' | 'halfHeight'> & {preferredScale?: number};
@@ -610,7 +609,7 @@ function sameBeeRoute(left: Motif, right: Motif) {
         return stop.landed === other.landed && stop.routeCeiling === other.routeCeiling && Math.hypot(stop.point.x - other.point.x, stop.point.y - other.point.y) <= 1;
     });
 }
-function bridgeBeeRoute(entry: Motif, elapsed: number, geometry: AmbientGeometry, resize: BeeResize | undefined, catRoute?: CatbeetleRoute) {
+function bridgeBeeRoute(entry: Motif, elapsed: number, geometry: AmbientGeometry, previousWidth?: number, catRoute?: CatbeetleRoute) {
     const stops = entry.beeStops;
     if (!stops?.length) return false;
     const from = {x: entry.node.x, y: entry.node.y};
@@ -627,8 +626,7 @@ function bridgeBeeRoute(entry: Motif, elapsed: number, geometry: AmbientGeometry
         const target = stops[targetIndex].point;
         const distance = Math.hypot(target.x - from.x, target.y - from.y);
         const behind = speed > 2 && (target.x - from.x) * velocity.x + (target.y - from.y) * velocity.y < 0;
-        const hiddenDuration = resize?.paused ? 0 : .3;
-        const duration = hidden ? hiddenDuration : Math.max(.35, distance / 160, behind ? Math.min(1.2, 126 / speed) : 0);
+        const duration = hidden ? .3 : Math.max(.35, distance / 160, behind ? Math.min(1.2, 126 / speed) : 0);
         const controlA = {x: from.x + velocity.x * duration / 3, y: from.y + velocity.y * duration / 3};
         const controlB = target;
         const targetOffset = (entry.beeTimings ?? []).slice(0, targetIndex).reduce((total, timing) => total + timing.hold + timing.travel, 0);
@@ -653,11 +651,11 @@ function bridgeBeeRoute(entry: Motif, elapsed: number, geometry: AmbientGeometry
         return sameSide && Math.abs(targetX - sourceX) <= geometry.width * .26 && apply(index, true);
     });
     if (tryHiddenReturn(from.x)) return true;
-    if (!resize) return false;
+    if (previousWidth === undefined) return false;
     // Compare sides and distance in the resized viewport. The projection
     // only selects a safe re-entry stop; the intervening curve stays hidden.
     const sourceX = entry.beeTransition?.hidden ? entry.beeTransition.to.x : from.x;
-    return tryHiddenReturn(sourceX * geometry.width / resize.previousWidth);
+    return tryHiddenReturn(sourceX * geometry.width / previousWidth);
 }
 
 function catbeetleRoute(geometry: AmbientGeometry): CatbeetleRoute | null {
@@ -857,8 +855,7 @@ function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme
             const sameRoute = sameBeeRoute(retainedBee, entry);
             const previousWidth = retainedBee.beeRouteWidth;
             const resizedOnPage = retainedBee.beePage === entry.beePage && previousWidth !== undefined && previousWidth > 0 && geometry.width > 0 && previousWidth !== geometry.width;
-            const resize = resizedOnPage ? {previousWidth, paused: !beeFrame.motionActive} : undefined;
-            const bridged = sameRoute && transitionSafe && retainedClear || bridgeBeeRoute(entry, beeFrame.elapsed, geometry, resize, catRoute);
+            const bridged = sameRoute && transitionSafe && retainedClear || bridgeBeeRoute(entry, beeFrame.elapsed, geometry, resizedOnPage ? previousWidth : undefined, catRoute);
             const clear = bridged && (!catRoute || beeTransitionClearOfCatbeetle(catRoute, entry));
             if (!clear) { entry.node.parent?.removeChild(entry.node); entry.node.destroy({children: true}); return false; }
             return true;
@@ -1105,7 +1102,7 @@ function updateButterfly(entry: Motif, elapsed: number) {
     return true;
 }
 
-function updateBee(entry: Motif, elapsed: number) {
+function updateBee(entry: Motif, elapsed: number, motionActive: boolean) {
     const bee = entry.bee;
     if (!bee) return false;
     const stops = entry.beeStops, controls = entry.beeControls, timings = entry.beeTimings;
@@ -1229,9 +1226,8 @@ function updateBee(entry: Motif, elapsed: number) {
     entry.beeVelocity = routeVelocity;
     const transition = entry.beeTransition;
     if (transition) {
-        // A paused resize places the bee at the safe stop in the single new
-        // frozen frame instead of waiting for a clock that is not advancing.
-        const progress = transition.duration === 0 ? 1 : clamp01((elapsed - transition.startedAt) / transition.duration);
+        // The clock stops while paused, so a hidden bridge settles at its safe re-entry stop in the frozen frame.
+        const progress = transition.hidden && !motionActive ? 1 : clamp01((elapsed - transition.startedAt) / transition.duration);
         if (progress < 1) {
             const bridged = cubicPoint(transition.from, transition.controlA, transition.controlB, transition.to, progress);
             const derivative = cubicDerivative(transition.from, transition.controlA, transition.controlB, transition.to, progress);
@@ -1291,7 +1287,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
     const fireflyArtRef = useRef<FireflyArt | null>(null);
     const startLightArtRef = useRef<(() => void) | null>(null);
     const lightArtSettledRef = useRef(false);
-    const syncCatbeetleAtlasesRef = useRef<((eligible: boolean) => void) | null>(null);
+    const syncCatbeetleAtlasesRef = useRef<(() => void) | null>(null);
     const activeElapsed = useRef(0);
     const staticChaosGeometryKey = useRef<string | null>(null);
     const [ready, setReady] = useState(false);
@@ -1357,7 +1353,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
         let ownedCatbeetleAtlases: CatbeetleAtlases | null = null;
         let ownedFireflyArt: FireflyArt | null = null;
         let startLightArt: (() => void) | null = null;
-        let syncCatbeetleAtlases: ((eligible: boolean) => void) | null = null;
+        let syncCatbeetleAtlases: (() => void) | null = null;
         let catbeetleLoad: AbortController | null = null;
         const cancelCatbeetleLoad = () => {
             catbeetleLoad?.abort();
@@ -1419,9 +1415,9 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                         if (latest.current.theme === 'light') setButterflyArtVersion(version => version + 1);
                     })();
                 };
-                syncCatbeetleAtlases = eligible => {
-                    if (!eligible) { cancelCatbeetleLoad(); return; }
-                    if (ownedCatbeetleAtlases || catbeetleLoad || catbeetleLoadFailed || !isCurrentApp() || latest.current.theme !== 'light') return;
+                syncCatbeetleAtlases = () => {
+                    if (latest.current.theme !== 'light') { cancelCatbeetleLoad(); return; }
+                    if (ownedCatbeetleAtlases || catbeetleLoad || catbeetleLoadFailed || !isCurrentApp()) return;
                     const request = new AbortController();
                     catbeetleLoad = request;
                     void (async () => {
@@ -1486,7 +1482,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
     useEffect(() => {
         if (!ready) return;
         if (theme === 'light') startLightArtRef.current?.();
-        else syncCatbeetleAtlasesRef.current?.(false);
+        else syncCatbeetleAtlasesRef.current?.();
     }, [ready, theme]);
 
     useEffect(() => {
@@ -1498,7 +1494,8 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
         let lastLayout: AmbientLayout | undefined;
         let previousCompact = false, previousLightArtSettled = false, catbeetleEligible = false;
         const syncCatbeetleEligibility = (workspaceLayoutPending: boolean) => {
-            if (theme === 'light' && !workspaceLayoutPending) syncCatbeetleAtlasesRef.current?.(catbeetleEligible);
+            // A request started for an eligible route can finish across Light relayouts in the same renderer.
+            if (catbeetleEligible && !workspaceLayoutPending) syncCatbeetleAtlasesRef.current?.();
         };
         const isCurrent = () => !disposed && target.isConnected && appRef.current === app && sceneRef.current === scene && pixiRef.current === pixi && latest.current.theme === theme;
         const observed = new Set<Element>();
@@ -1567,7 +1564,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             staticChaosGeometryKey.current = staticKey;
             if (chaos) canvas.style.visibility = 'hidden';
             const population = populate(pixi, scene, geometry, theme, beeArtRef.current, butterflyArtRef.current, catbeetleAtlasesRef.current, fireflyArtRef.current, capybaraCompact, motifs.current, {
-                elapsed: activeElapsed.current, motionActive: Boolean(tickRef.current), workspaceLayoutPending,
+                elapsed: activeElapsed.current, workspaceLayoutPending,
             });
             motifs.current = population.motifs;
             // Task clearance must use settled neighbors, including their fallbacks.
@@ -1575,7 +1572,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             syncCatbeetleEligibility(workspaceLayoutPending);
             creaturesRef.current?.sync(theme, geometry, latest.current.motionEnabled, policy ?? undefined);
             if (!tickRef.current) {
-                for (const entry of motifs.current) { if (entry.bee) updateBee(entry, activeElapsed.current); else if (entry.butterfly) updateButterfly(entry, activeElapsed.current); else if (entry.catbeetle) updateCatbeetle(entry, activeElapsed.current); }
+                for (const entry of motifs.current) { if (entry.bee) updateBee(entry, activeElapsed.current, false); else if (entry.butterfly) updateButterfly(entry, activeElapsed.current); else if (entry.catbeetle) updateCatbeetle(entry, activeElapsed.current); }
             }
             setBoundTheme(theme);
             if (!chaos) {
@@ -1598,7 +1595,12 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             if (tickRef.current) return;
             const repaint = paintRequested;
             paintRequested = false;
-            if (flushLayout() || repaint) app.render();
+            const rebuilt = flushLayout();
+            if (repaint && !rebuilt) {
+                const beeInHiddenBridge = motifs.current.find(entry => entry.beeTransition?.hidden);
+                if (beeInHiddenBridge) updateBee(beeInHiddenBridge, activeElapsed.current, false);
+            }
+            if (rebuilt || repaint) app.render();
         };
         const scheduleFrame = () => {
             if (!frame && !document.hidden) frame = requestAnimationFrame(runScheduledFrame);
@@ -1701,7 +1703,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                 creaturesRef.current?.update(dt);
                 if (isChaosTheme(activeTheme)) { app.render(); return; }
                 for (const entry of motifs.current) {
-                    if (animationTheme === 'light' && updateBee(entry, elapsed)) continue;
+                    if (animationTheme === 'light' && updateBee(entry, elapsed, true)) continue;
                     if (animationTheme === 'light' && updateButterfly(entry, elapsed)) continue;
                     if (animationTheme === 'light' && updateCatbeetle(entry, elapsed)) continue;
                     const speed = animationTheme === 'light' ? 8 : animationTheme === 'nurgle' ? 3 : animationTheme === 'khorne' ? 9 : 6;
