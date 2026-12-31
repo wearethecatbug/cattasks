@@ -2841,7 +2841,7 @@ async function samplesAfterBeeLeaves(page, contact, label) {
   assert.fail(`${label} leaves the measured catalogue contact within the bounded 24-second observation window`);
 }
 
-async function waitForTaskBeeContact(page, label) {
+async function waitForTaskBeeContact(page, label, requiredPerch) {
   const started = Date.now();
   let previous = null;
   while (Date.now() - started < 37_000) {
@@ -2850,11 +2850,13 @@ async function waitForTaskBeeContact(page, label) {
     assert.equal(contacts.length, 2, `${label} exposes both real Task book and owl contacts`);
     if (sample.point) {
       const contact = contacts.sort((left, right) => distance(sample.point, left) - distance(sample.point, right))[0];
-      if (distance(sample.point, contact) <= 32 && previous?.point && distance(sample.point, previous.point) <= 4) return {...sample, contact};
+      // The resize fixture needs the left study perch even if the bee visits the owl first.
+      if ((!requiredPerch || contact === sample.geometry[requiredPerch]) && distance(sample.point, contact) <= 32 &&
+        previous?.point && distance(sample.point, previous.point) <= 4) return {...sample, contact};
     }
     previous = sample;
   }
-  assert.fail(`${label} visibly reaches and briefly rests on its real books or owl contact`);
+  assert.fail(`${label} visibly reaches and briefly rests on its real ${requiredPerch ?? "books or owl"} contact`);
 }
 
 function assertBeeTransition(before, transition, label) {
@@ -2907,6 +2909,8 @@ async function captureBeeAfterRealNavigation(page, buttonName, headingName, refe
 test("Capybara Light keeps the bee safely painted after a height-only resize with Motion paused", {timeout: 75_000}, async report => {
   const size = {width: 683, height: 900};
   const resizedHeight = 840;
+  // Cover the measured left flight band while keeping the earlier study landing clear.
+  const obstruction = {x: 172, y: 64, width: 142, height: 60};
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: size, deviceScaleFactor: 1, reducedMotion: "no-preference"});
   const page = await context.newPage();
@@ -2922,14 +2926,17 @@ test("Capybara Light keeps the bee safely painted after a height-only resize wit
         get: () => observation.latest,
         set: frame => {
           observation.latest = frame;
-          if (frame && observation.frames) observation.frames.push(frame);
+          const expected = observation.expectedBuffer;
+          if (frame && observation.frames && (!expected || (frame.bufferWidth === expected.width && frame.bufferHeight === expected.height))) {
+            observation.frames.push(frame);
+          }
         },
       });
     });
     const diagnostics = await prepare(page);
     await expectAmbient(page, "light", "running");
-    const contact = await waitForTaskBeeContact(page, "683px Task before the paused resize");
-    assert.ok(distance(contact.point, contact.geometry.study) <= 32, "the running bee first paints at the real left study perch");
+    const contact = await waitForTaskBeeContact(page, "683px Task before the paused resize", "study");
+    assert.ok(distance(contact.point, contact.geometry.study) <= 32, "the running bee paints at the real left study perch before the observed flight");
 
     const deadline = Date.now() + 25_000;
     let flight;
@@ -2955,42 +2962,62 @@ test("Capybara Light keeps the bee safely painted after a height-only resize wit
     const perchPaint = spriteInPage(contact.candidate, contact.geometry.canvas);
     assert.ok(oldPaint.x + oldPaint.width < size.width / 2 && perchPaint.x + perchPaint.width < size.width / 2, "the observed flight and its already verified landing share the same canvas side");
 
-    await page.evaluate(paint => {
+    await page.evaluate(rect => {
       const obstacle = document.createElement("div");
       obstacle.id = "cattasks-test-paused-bee-obstacle";
       obstacle.setAttribute("role", "dialog");
       obstacle.setAttribute("aria-hidden", "true");
-      Object.assign(obstacle.style, {position: "fixed", left: `${paint.x - 20}px`, top: `${paint.y - 20}px`,
-        width: `${paint.width + 40}px`, height: `${paint.height + 40}px`, pointerEvents: "none"});
+      Object.assign(obstacle.style, {position: "fixed", left: `${rect.x}px`, top: `${rect.y}px`,
+        width: `${rect.width}px`, height: `${rect.height}px`, pointerEvents: "none"});
       const style = document.createElement("style");
       style.textContent = "#cattasks-test-paused-bee-obstacle{display:none}@media(max-height:850px){#cattasks-test-paused-bee-obstacle{display:block}}";
       document.head.append(style);
       document.querySelector("[data-cattasks-page]").append(obstacle);
-    }, oldPaint);
+    }, obstruction);
     const blocker = page.locator("#cattasks-test-paused-bee-obstacle");
     assert.equal(await blocker.evaluate(node => getComputedStyle(node).display), "none", "the controlled protected region is absent before the height change");
 
-    await page.evaluate(() => { window.__pausedBeePaint.frames = []; });
-    await page.setViewportSize({width: size.width, height: resizedHeight});
-    await page.waitForFunction(height => window.__pausedBeePaint.frames.some(frame => frame.bufferHeight === height), resizedHeight, {timeout: 5_000});
+    const resizedSize = {width: size.width, height: resizedHeight};
+    await page.evaluate(expectedBuffer => {
+      const observation = window.__pausedBeePaint;
+      // Arm before resizing so the first new frame is recorded and old-size draws cannot fill the capture budget.
+      observation.expectedBuffer = expectedBuffer;
+      observation.frames = [];
+    }, resizedSize);
+    await page.setViewportSize(resizedSize);
+    await page.waitForFunction(() => window.__pausedBeePaint.frames.length > 0, null, {timeout: 5_000});
     await settle(page);
     await expectAmbient(page, "light", "paused");
 
     const geometry = await publicBeeGeometry(page);
     const obstacle = await blocker.evaluate(rectangle);
-    const frame = await page.evaluate(() => window.__pausedBeePaint.frames.at(-1));
-    assert.deepEqual([frame.bufferWidth, frame.bufferHeight], [size.width, resizedHeight], "the observed paint is from a new GPU buffer with only the height changed");
-    assert.equal(overlaps(oldPaint, obstacle), true, "the height change reveals protected geometry at the previous bee paint");
+    const frames = await page.evaluate(() => {
+      const observation = window.__pausedBeePaint;
+      const frames = observation.frames;
+      observation.frames = null;
+      observation.requested = false;
+      return frames;
+    });
+    assert.ok(frames.length > 0, "the resize records at least one real WebGL frame");
+    assert.deepEqual(obstacle, obstruction, "the height change reveals the controlled rectangle in the measured flight band");
+    assert.ok(oldPaint.x >= obstacle.x && oldPaint.y >= obstacle.y &&
+      oldPaint.x + oldPaint.width <= obstacle.x + obstacle.width && oldPaint.y + oldPaint.height <= obstacle.y + obstacle.height,
+      "the height change places the entire previous bee paint inside the newly protected geometry");
     assert.deepEqual(geometry.study, contact.geometry.study, "the real same-side study perch stays in its measured position");
     assert.equal(overlaps(perchPaint, obstacle), false, "the earlier painted study placement stays clear of the controlled obstacle");
-    const positions = headerBeeCandidates(frame).map(bee => spriteInPage(bee, geometry.canvas));
-    report.diagnostic(JSON.stringify({oldPaint, obstacle, perchPaint, positions, buffer: [frame.bufferWidth, frame.bufferHeight]}));
+    const paints = frames.map(frame => ({buffer: [frame.bufferWidth, frame.bufferHeight],
+      positions: headerBeeCandidates(frame).map(bee => spriteInPage(bee, geometry.canvas))}));
+    report.diagnostic(JSON.stringify({oldPaint, obstacle, perchPaint, frames: paints}));
     assertDiagnostics(diagnostics);
-    assert.equal(positions.length, 1, "the resized WebGL frame already paints one bee while Motion stays paused");
-    const [paint] = positions;
-    assert.equal(overlaps(paint, obstacle), false, "the paused bee paint clears the newly protected rectangle");
-    assert.ok(paint.x >= 0 && paint.y >= 0 && paint.x + paint.width <= geometry.canvas.width &&
-      paint.y + paint.height <= geometry.canvas.height, "the relocated bee paint fits inside the resized canvas");
+    for (const [index, {buffer, positions}] of paints.entries()) {
+      const label = `resized WebGL frame ${index + 1}`;
+      assert.deepEqual(buffer, [size.width, resizedHeight], `${label} is from a new GPU buffer with only the height changed`);
+      assert.equal(positions.length, 1, `${label} already paints one bee while Motion stays paused`);
+      const [paint] = positions;
+      assert.equal(overlaps(paint, obstacle), false, `${label} clears the newly protected rectangle`);
+      assert.ok(paint.x >= 0 && paint.y >= 0 && paint.x + paint.width <= geometry.canvas.width &&
+        paint.y + paint.height <= geometry.canvas.height, `${label} fits the relocated bee paint inside the resized canvas`);
+    }
   } finally {
     await context.close();
     await browser.close();

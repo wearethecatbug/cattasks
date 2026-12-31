@@ -802,6 +802,11 @@ function populate(pixi: Pixi, scene: Container, geometry: AmbientGeometry, theme
             if (!safeBay) { drawn.node.destroy({children: true}); return []; }
             zone = safeBay;
         }
+        if (drawn.bee) {
+            // Leave room for rounding when the scaled, banked envelope exactly fits a bay.
+            const inset = 1e-6;
+            zone = {x: zone.x + inset, y: zone.y + inset, width: zone.width - 2 * inset, height: zone.height - 2 * inset};
+        }
         // Light insects gently rotate while flying. Reserve their largest
         // rotated footprint before scaling so a narrow safe zone never
         // centers an otherwise exactly-fitted motif over its protected edge.
