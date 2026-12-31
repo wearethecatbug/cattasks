@@ -1,5 +1,5 @@
 import type {CatalogTask, TaskDifficulty} from './taskCatalog';
-import {hasMeaningfulTaskDraft, type TaskWorkspaceState} from '../context/taskWorkspaceState';
+import {hasMeaningfulTaskDraft, type TaskWorkspace, type TaskWorkspaceState} from '../context/taskWorkspaceState';
 import type {CustomTaskTopic} from '../customTasks/customTaskTypes';
 
 export const TASK_TOPICS = ['Arrays', 'Strings', 'Numbers', 'Logic'] as const;
@@ -40,19 +40,31 @@ export function getBuiltInTaskTopic(id: string): TaskTopic {
     return builtInTopics.get(id) ?? 'Uncategorized';
 }
 
-function getTaskProgressStatus(
+export function getTaskProgressStatus(
     task: CatalogTask,
-    state: TaskWorkspaceState,
-    savedDraftProgress: ReadonlySet<string>,
-    durableStatus: ReadonlyMap<string, TaskProgressStatus>,
+    workspace: TaskWorkspace | undefined,
+    hasSavedDraft: boolean,
+    stored: TaskProgressStatus | undefined,
 ): TaskProgressStatus {
-    const workspace = state.workspaces.get(task.id);
-    const stored = durableStatus.get(task.id);
-    if (!workspace) return stored ?? (savedDraftProgress.has(task.id) ? 'In progress' : 'Not started');
+    if (!workspace) return stored ?? (hasSavedDraft ? 'In progress' : 'Not started');
     if (workspace.completedTestGeneration === workspace.draftGeneration) return 'Completed';
     if (stored) return stored;
     return workspace.runGeneration > 0 || hasMeaningfulTaskDraft(workspace.draft, task.starterCode)
         ? 'In progress' : 'Not started';
+}
+
+export function getTaskCatalogueRow(task: CatalogTask, customTopics: ReadonlyMap<string, CustomTaskTopic | undefined>,
+                                    status: TaskProgressStatus, isCurrent: boolean): TaskCatalogueRow {
+    return {
+        id: task.id,
+        ordinal: task.ordinal,
+        title: task.title,
+        description: task.description,
+        topic: customTopics.has(task.id) ? customTopics.get(task.id) ?? 'Uncategorized' : getBuiltInTaskTopic(task.id),
+        status,
+        isCurrent,
+        difficulty: task.difficulty ?? 'Unrated',
+    };
 }
 
 export function getTaskCatalogueRows(
@@ -62,14 +74,7 @@ export function getTaskCatalogueRows(
     savedDraftProgress: ReadonlySet<string> = new Set(),
     durableStatus: ReadonlyMap<string, TaskProgressStatus> = new Map(),
 ): readonly TaskCatalogueRow[] {
-    return tasks.map(task => ({
-        id: task.id,
-        ordinal: task.ordinal,
-        title: task.title,
-        description: task.description,
-        topic: customTopics.has(task.id) ? customTopics.get(task.id) ?? 'Uncategorized' : getBuiltInTaskTopic(task.id),
-        status: getTaskProgressStatus(task, state, savedDraftProgress, durableStatus),
-        isCurrent: task.id === state.selectedId,
-        difficulty: task.difficulty ?? 'Unrated',
-    }));
+    return tasks.map(task => getTaskCatalogueRow(task, customTopics,
+        getTaskProgressStatus(task, state.workspaces.get(task.id), savedDraftProgress.has(task.id), durableStatus.get(task.id)),
+        task.id === state.selectedId));
 }

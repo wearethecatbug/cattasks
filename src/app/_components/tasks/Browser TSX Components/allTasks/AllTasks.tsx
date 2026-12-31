@@ -3,7 +3,7 @@
 import {useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent} from 'react';
 import {TASK_TOPICS, type TaskProgressStatus, type TaskTopic} from '../../catalog/taskCatalogueRows';
 import type {TaskDifficulty} from '../../catalog/taskCatalog';
-import {useTaskContext} from '../../context/TaskProvider';
+import {useTaskCatalogue} from '../../context/TaskProvider';
 import {CustomTaskControls} from '../../customTasks/CustomTaskControls';
 import {LearningDataControls} from '../../learningData/LearningDataControls';
 import styles from './AllTasks.module.css';
@@ -65,7 +65,7 @@ export function AllTasksHeader({className, onBack}: AllTasksProps) {
 }
 
 export default function AllTasks({className, onBack, isOpen = true}: AllTasksProps) {
-    const {catalogueRows, catalogError, retryCatalog, selectTask, customTasks} = useTaskContext();
+    const {catalogueRows, catalogError, retryCatalog, selectTask, customTasks} = useTaskCatalogue();
     const {theme} = useCatTasksTheme();
     const [query, setQuery] = useState('');
     const [topic, setTopic] = useState<TopicFilter>('All topics');

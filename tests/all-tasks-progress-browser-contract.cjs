@@ -166,6 +166,29 @@ async function openStorageWriter(context) {
   return page;
 }
 
+async function holdDraftWrite(context, page, task) {
+  const key = `cattasks:task-draft:v2:${encodeURIComponent(task.id)}`;
+  const holder = await openStorageWriter(context);
+  const held = await holder.evaluate(key => new Promise((resolve, reject) => {
+    navigator.locks.request(key, {ifAvailable: true}, lock => {
+      resolve(Boolean(lock));
+      // Closing the inert page releases this lock without settling the application's write early.
+      if (lock) return new Promise(() => {});
+    }).catch(reject);
+  }), key);
+  assert.equal(held, true, `the fixture holds ${task.id}'s real draft write lock`);
+  await page.bringToFront();
+  return {holder, key};
+}
+
+async function expectQueuedDraft(page, key) {
+  await autosaveMessage(page, "Saving draft…").waitFor({timeout: assertionTimeout});
+  await page.waitForFunction(async key => {
+    const {held, pending} = await navigator.locks.query();
+    return held.some(lock => lock.name === key) && pending.some(lock => lock.name === key);
+  }, key, {timeout: assertionTimeout});
+}
+
 function v2Draft(draft, alternateDrafts = []) {
   return JSON.stringify({
     version: 2, taskId: secondTask.id, draft, updatedAt: 1, alternateDrafts,
@@ -198,7 +221,16 @@ test("All tasks reflects successful Test completion through Run and invalidates 
   await currentRow.getByText(firstTask.title, {exact: true}).waitFor({state: "visible"});
   assert.equal(await taskAction(page, secondTask).count(), 0, "Completed excludes a not-started row");
 
-  await page.getByRole("button", {name: "Back to task", exact: true}).click();
+  await page.getByRole("radio", {name: "All statuses", exact: true}).check();
+  await taskAction(page, secondTask).click();
+  await expectActiveDraft(page, secondTask.starterCode);
+  await page.getByRole("button", {name: "Test solution"}).click();
+  await passed.waitFor({state: "visible"});
+  await showCatalogue(page);
+  await taskStatus(page, secondTask, "Completed").waitFor({state: "visible"});
+  await taskAction(page, firstTask).click();
+  await expectActiveDraft(page, firstTask.starterCode);
+
   await page.getByRole("button", {name: "Run Code"}).click();
   await results.getByText("Run completed", {exact: true}).waitFor({state: "visible"});
   assert.match(await results.innerText(), /\bActual\b[\s\S]*race/, "Run completion records the selected entry-point's actual default-fixture result before navigation");
@@ -207,13 +239,30 @@ test("All tasks reflects successful Test completion through Run and invalidates 
 
   await page.getByRole("button", {name: "Back to task", exact: true}).click();
   const edited = firstTask.starterCode + "\n// changed";
-  await editDraft(page, firstTask.starterCode, edited);
-  await autosaveMessage(page, "Draft saved automatically").waitFor();
-  await showCatalogue(page);
-  await currentRow.getByText("In progress", {exact: true}).waitFor({state: "visible"});
-  assert.equal(await currentRow.getByText("Completed", {exact: true}).count(), 0, "editing a completed draft must revoke Completed");
+  const {holder, key} = await holdDraftWrite(context, page, firstTask);
+  try {
+    const before = await page.evaluate(key => localStorage.getItem(key), key);
+    await editDraft(page, firstTask.starterCode, edited);
+    await expectQueuedDraft(page, key);
+    await showCatalogue(page);
+    await currentRow.getByText("In progress", {exact: true}).waitFor({state: "visible"});
+    await taskStatus(page, secondTask, "Completed").waitFor({state: "visible"});
+
+    // Filter membership must follow live code even while the saved completion is still on disk.
+    await page.getByRole("radio", {name: "Completed", exact: true}).check();
+    await taskStatus(page, secondTask, "Completed").waitFor({state: "visible"});
+    assert.equal(await taskAction(page, firstTask).count(), 0, "the edited row leaves Completed before save settles");
+    await page.getByRole("radio", {name: "In progress", exact: true}).check();
+    await taskStatus(page, firstTask, "In progress").waitFor({state: "visible"});
+    assert.equal(await taskAction(page, secondTask).count(), 0, "the other completed row stays outside In progress");
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), key), before, "the status and filters changed while the autosave was still held");
+    await page.getByRole("radio", {name: "All statuses", exact: true}).check();
+  } finally {
+    await holder.close();
+  }
 
   await page.getByRole("button", {name: "Back to task", exact: true}).click();
+  await autosaveMessage(page, "Draft saved automatically").waitFor();
   await page.getByRole("button", {name: "Test solution"}).click();
   await passed.waitFor({state: "visible"});
   await showCatalogue(page);
@@ -224,7 +273,7 @@ test("All tasks reflects successful Test completion through Run and invalidates 
   await taskStatus(page, firstTask, "Completed").waitFor({state: "visible"});
   await page.getByRole("radio", {name: "Completed", exact: true}).check();
   await taskStatus(page, firstTask, "Completed").waitFor({state: "visible"});
-  assert.equal(await taskAction(page, secondTask).count(), 0, "the cold Completed filter still excludes the untouched task");
+  await taskStatus(page, secondTask, "Completed").waitFor({state: "visible"});
 
   const catalogueUrl = new URL("/task-catalog.v1.json", baseUrl).href;
   assert.deepEqual(catalogRequests, [catalogueUrl, catalogueUrl]);
@@ -238,7 +287,17 @@ test("All tasks shows task 02's real autosave after reload before and after its 
   await expectSecondStatusFilters(page, "Not started");
   await taskAction(page, secondTask).click();
   const draft = "// Autosaved task 02\n" + secondTask.starterCode;
-  await editDraft(page, secondTask.starterCode, draft);
+  const {holder, key} = await holdDraftWrite(context, page, secondTask);
+  try {
+    await editDraft(page, secondTask.starterCode, draft);
+    await expectQueuedDraft(page, key);
+    await showCatalogue(page);
+    await expectSecondStatusFilters(page, "In progress");
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null, "the untouched task joins In progress before it has any durable draft");
+  } finally {
+    await holder.close();
+  }
+  await page.getByRole("button", {name: "Back to task", exact: true}).click();
   await waitForDurableCopies(page, draft);
   await autosaveMessage(page, "Draft saved automatically").waitFor();
   const stored = await page.evaluate(key => localStorage.getItem(key), currentKey);
@@ -256,6 +315,18 @@ test("All tasks shows task 02's real autosave after reload before and after its 
   await showCatalogue(page);
   await expectSecondStatusFilters(page, "In progress");
   assert.equal(await page.evaluate(key => localStorage.getItem(key), currentKey), stored, "reading and revisiting a draft leaves its durable bytes unchanged");
+
+  // Without a practice attempt, blank and exact starter text are both Not started.
+  for (const [previous, next, status] of [
+    [draft, "", "Not started"],
+    ["", draft, "In progress"],
+    [draft, secondTask.starterCode, "Not started"],
+  ]) {
+    await page.getByRole("button", {name: "Back to task", exact: true}).click();
+    await editDraft(page, previous, next);
+    await showCatalogue(page);
+    await expectSecondStatusFilters(page, status);
+  }
 });
 
 // Background tabs can spend about two seconds per pointer action on Playwright's stability check.
