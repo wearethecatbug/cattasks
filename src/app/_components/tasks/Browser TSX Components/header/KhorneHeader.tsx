@@ -1,7 +1,7 @@
 'use client';
 
 import type {RefCallback, RefObject} from 'react';
-import {useTaskContext} from '../../context/TaskProvider';
+import {useTaskNavigation} from '../../context/TaskProvider';
 import styles from './KhorneHeader.module.css';
 import type {WarhammerTheme} from '../taskDashboard/CatTasksTheme';
 import V146Header, {type V146Construction} from './v146/V146Header';
@@ -44,7 +44,7 @@ export function WarhammerCatalogHeader({className, onBack, theme = 'khorne'}: Wa
 }
 
 export function KhorneDashboardHeader({className, isAllTasksOpen, onAllTasks, onBack, allTasksButtonRef, theme = 'khorne', construction = 'industrial', workspaceWidth = 320, appearanceHostRef}: KhorneDashboardHeaderProps) {
-    const {tasks, catalogError, selectedTask, previousTaskDisabled, nextTaskDisabled, selectPreviousTask, selectNextTask} = useTaskContext();
+    const {tasks, catalogError, selectedTask, previousTaskDisabled, nextTaskDisabled, selectPreviousTask, selectNextTask} = useTaskNavigation();
     const hasTasks = tasks.length > 0;
     const title = selectedTask
         ? selectedTask.title

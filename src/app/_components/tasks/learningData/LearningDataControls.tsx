@@ -1,7 +1,7 @@
 'use client';
 
 import {useCallback, useEffect, useRef, useState, type ChangeEvent, type FocusEvent} from 'react';
-import {useTaskContext} from '../context/TaskProvider';
+import {useLearningBackup} from '../context/TaskProvider';
 import {
     LearningBackupValidationError,
     LearningRestoreReadError,
@@ -41,7 +41,7 @@ function downloadBackup(text: string, archiveOnly: boolean) {
 const readError = 'Learning data could not be read. Check browser storage and select the backup again.';
 
 export function LearningDataControls({isOpen}: LearningDataControlsProps) {
-    const {buildLearningBackup, previewLearningBackup, applyLearningBackup, hasSessionOnlyLearning} = useTaskContext();
+    const {buildLearningBackup, previewLearningBackup, applyLearningBackup, hasSessionOnlyLearning} = useLearningBackup();
     const [preview, setPreview] = useState<ActivePreview | null>(null);
     const [exportPreview, setExportPreview] = useState<ExportPreview | null>(null);
     const [busy, setBusy] = useState(false);

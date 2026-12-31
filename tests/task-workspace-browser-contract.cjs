@@ -1104,12 +1104,17 @@ test("CatTasks protects workspace edits from reload while a draft write is pendi
   const context = await browser.newContext({reducedMotion: "reduce"});
   const [task, otherTask] = catalog.tasks;
   const draftKey = `cattasks:task-draft:v2:${encodeURIComponent(task.id)}`;
-  const durable = "// previously saved\n" + task.starterCode;
-  const pending = "// latest pending edit\n" + task.starterCode;
-  const evidence = {};
+  const otherDraftKey = `cattasks:task-draft:v2:${encodeURIComponent(otherTask.id)}`;
+  const durable = task.starterCode + "\n// previously saved";
+  const pending = durable + "-a-b-c";
+  const evidence = {catalogRequests: []};
   let tab;
   try {
-    await context.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)}));
+    const catalogUrl = new URL("/task-catalog.v1.json", baseUrl).href;
+    await context.route(catalogUrl, route => {
+      evidence.catalogRequests.push(`${route.request().method()} ${route.request().url()}`);
+      return route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)});
+    });
     const holderUrl = new URL("/__test_draft_lock_holder", baseUrl).href;
     await context.route(holderUrl, route => route.fulfill({contentType: "text/html", body: "<!doctype html><title>Draft lock holder</title>"}));
     const holder = await context.newPage();
@@ -1130,18 +1135,24 @@ test("CatTasks protects workspace edits from reload while a draft write is pendi
       }).catch(reject);
     }), draftKey);
     assert.equal(acquired, true, "the holder acquires the real lock used for this task's storage write");
-    await setActiveDraft(page, durable, pending);
+    const input = page.getByLabel("User JavaScript code", {exact: true});
+    await input.focus();
+    await page.keyboard.press("Control+End");
+    await page.keyboard.insertText("-a");
     await draftStatus(page, "Saving draft…").waitFor();
     await page.waitForFunction(async key => {
       const {held, pending} = await navigator.locks.query();
       return held.some(lock => lock.name === key) && pending.some(lock => lock.name === key);
     }, draftKey, {timeout: 10_000});
-    assert.equal(await draftCodeInView(page), pending, "the edit reaches the live editor while its write waits for the lock");
+    assert.equal(await draftCodeInView(page), durable + "-a", "the first input reaches Monaco and the real save queue before the lock is released");
 
-    await selectTaskFromCatalogue(page, otherTask.title);
+    // Two more input events and Next run without a save or catalogue round trip between them.
+    await page.keyboard.insertText("-b");
+    await page.keyboard.insertText("-c");
+    await page.getByRole("button", {name: "Select next task", exact: true}).click();
     await page.getByRole("heading", {name: otherTask.title, exact: true}).waitFor();
     await draftStatus(page, "No saved draft yet").waitFor();
-    assert.equal(await draftCodeInView(page), otherTask.starterCode, "the pending edit belongs to the task now out of view");
+    assert.equal(await draftCodeInView(page), otherTask.starterCode, "rapid input stays owned by the task now out of view");
     assert.equal(await page.evaluate(() => navigator.userActivation.hasBeenActive), true, "the real task selection supplies the browser activation needed to show a departure warning");
     assert.equal(await page.evaluate(key => localStorage.getItem(key), draftKey), previousRecord, "the pending edit has not reached durable storage at the reload attempt");
     const originalDocument = await page.evaluate(() => performance.timeOrigin);
@@ -1156,12 +1167,14 @@ test("CatTasks protects workspace edits from reload while a draft write is pendi
     await holder.close();
     await draftStatus(page, "Draft saved automatically").waitFor();
     assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key))?.draft, draftKey), pending, "releasing the lock persists the exact retained edit");
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), otherDraftKey), null, "the next task never receives a stored draft from the originating queue");
     evidence.savedReload = await reloadObservingDraftWarning(page);
     assert.deepEqual(evidence.savedReload, {http: 200}, "a durable edit allows a normal reload without a stale beforeunload warning");
     assert.notEqual(await page.evaluate(() => performance.timeOrigin), originalDocument, "the normal reload creates a fresh document");
     await waitForDraftWorker(page);
     await draftStatus(page, "Draft saved automatically").waitFor();
     assert.equal(await draftCodeInView(page), pending, "the reloaded editor restores the exact latest durable text");
+    assert.deepEqual(evidence.catalogRequests, [`GET ${catalogUrl}`, `GET ${catalogUrl}`], "only the original document and successful reload fetch the exact catalogue route");
     assert.deepEqual(tab.diagnostics, []);
   } finally {
     writeBrowserDiagnostics("workspace-pending-reload", {...evidence, browser: tab?.diagnostics});

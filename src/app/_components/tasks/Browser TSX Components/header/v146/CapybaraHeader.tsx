@@ -2,7 +2,7 @@
 
 import {useLayoutEffect, useRef} from 'react';
 import type {CSSProperties, RefObject} from 'react';
-import {useTaskContext} from '../../../context/TaskProvider';
+import {useTaskNavigation} from '../../../context/TaskProvider';
 import styles from './CapybaraHeader.module.css';
 import {getCapybaraLayout} from './capybara-layout';
 
@@ -14,7 +14,7 @@ const clamp = (value: number, min: number, max: number) => Math.min(max, Math.ma
 type ArtName = 'fox' | 'study' | 'nook' | 'rabbit' | 'catalogCapybara' | 'leaves' | 'samoyed' | 'yarn';
 
 export default function CapybaraHeader({className, isAllTasksOpen, onAllTasks, onBack, allTasksButtonRef, workspaceWidth}: Props) {
-    const {tasks, catalogError, selectedTask, previousTaskDisabled, nextTaskDisabled, selectPreviousTask, selectNextTask} = useTaskContext();
+    const {tasks, catalogError, selectedTask, previousTaskDisabled, nextTaskDisabled, selectPreviousTask, selectNextTask} = useTaskNavigation();
     const hasTasks = tasks.length > 0;
     const title = isAllTasksOpen ? 'All tasks' : selectedTask?.title ?? (catalogError ? 'Tasks unavailable.' : hasTasks ? 'No task selected.' : 'Loading tasks…');
     const layout = getCapybaraLayout(workspaceWidth);

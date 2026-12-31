@@ -3,7 +3,7 @@
 import {useEffect, useRef, useState} from 'react';
 import {CUSTOM_TASK_IMPORT_SIZE_ERROR, MAX_CUSTOM_TASK_IMPORT_BYTES, parseCustomTask} from './customTaskTransfer';
 import {CUSTOM_TASK_TOPICS} from './customTaskTypes';
-import {useTaskContext} from '../context/TaskProvider';
+import {useCustomTaskManagement} from '../context/TaskProvider';
 import {CatalogueFieldArt, CatalogueFileChoose, CatalogueMetalButton, CataloguePlus} from '../Browser TSX Components/allTasks/controlsV3/AllTasksControlsV3';
 import styles from './CustomTaskControls.module.css';
 
@@ -26,7 +26,7 @@ type CustomTaskControlsProps = {
 };
 
 export function CustomTaskControls({useV3Controls = false, className}: CustomTaskControlsProps) {
-    const {customStorageError, customStorageReady, recoveryCustomTaskExport, addCustomTasks, prepareCustomTaskImport, exportCustomTasks, retryCustomStorage} = useTaskContext();
+    const {customStorageError, customStorageReady, recoveryCustomTaskExport, addCustomTasks, prepareCustomTaskImport, exportCustomTasks, retryCustomStorage} = useCustomTaskManagement();
     const [isOpen, setIsOpen] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
     const [isExporting, setIsExporting] = useState(false);
