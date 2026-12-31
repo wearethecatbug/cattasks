@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect, useMemo, useRef, useState, type KeyboardEvent} from 'react';
+import {useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent} from 'react';
 import {TASK_TOPICS, type TaskProgressStatus, type TaskTopic} from '../../catalog/taskCatalogueRows';
 import type {TaskDifficulty} from '../../catalog/taskCatalog';
 import {useTaskContext} from '../../context/TaskProvider';
@@ -28,6 +28,11 @@ const pageSize = 8;
 
 function getCatalogueExcerpt(description: string) {
     return description.split(' Examples:', 1)[0];
+}
+
+function focusTaskList(taskList: HTMLElement | null) {
+    taskList?.focus({preventScroll: true});
+    taskList?.scrollIntoView({block: 'start'});
 }
 
 export function AllTasksHeader({className, onBack}: AllTasksProps) {
@@ -70,6 +75,7 @@ export default function AllTasks({className, onBack, isOpen = true}: AllTasksPro
     const [filtersOpen, setFiltersOpen] = useState(false);
     const searchRef = useRef<HTMLInputElement>(null);
     const taskListRef = useRef<HTMLElement>(null);
+    const pageToFocusRef = useRef<number | null>(null);
     const filtersToggleRef = useRef<HTMLButtonElement>(null);
     const filtersRef = useRef<HTMLElement>(null);
     const returnSnapshotRef = useRef<{action: HTMLButtonElement; x: number; y: number} | null>(null);
@@ -173,6 +179,15 @@ export default function AllTasks({className, onBack, isOpen = true}: AllTasksPro
     const pageCount = Math.max(1, Math.ceil(orderedRows.length / pageSize));
     const currentPage = Math.min(page, pageCount);
 
+    useLayoutEffect(() => {
+        const pageToFocus = pageToFocusRef.current;
+        pageToFocusRef.current = null;
+        if (!isOpen || pageToFocus !== page || page !== currentPage) return;
+
+        // Move focus with the results update, before the next keyboard interaction.
+        focusTaskList(taskListRef.current);
+    }, [currentPage, isOpen, page]);
+
     useEffect(() => {
         setPage(current => Math.min(current, pageCount));
     }, [pageCount]);
@@ -198,11 +213,14 @@ export default function AllTasks({className, onBack, isOpen = true}: AllTasksPro
         onBack();
     };
     const goToPage = (nextPage: number) => {
-        setPage(Math.max(1, Math.min(nextPage, pageCount)));
-        requestAnimationFrame(() => {
-            taskListRef.current?.focus({preventScroll: true});
-            taskListRef.current?.scrollIntoView({block: 'start'});
-        });
+        const targetPage = Math.max(1, Math.min(nextPage, pageCount));
+        if (targetPage === currentPage) {
+            pageToFocusRef.current = null;
+            focusTaskList(taskListRef.current);
+        } else {
+            pageToFocusRef.current = targetPage;
+        }
+        setPage(targetPage);
     };
 
     return (

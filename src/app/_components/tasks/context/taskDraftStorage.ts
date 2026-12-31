@@ -80,7 +80,7 @@ export type TaskDraftReadResult =
     | { readonly kind: 'found'; readonly draft: string; readonly storage: {readonly kind: 'saved'}; readonly version: TaskDraftVersion; readonly versions: readonly TaskDraftVersion[]; readonly replacementPolicy: DraftReplacementPolicy };
 
 type TaskDraftWriteResult =
-    | { readonly kind: 'saved'; readonly version: TaskDraftVersion; readonly versions: readonly TaskDraftVersion[] }
+    | { readonly kind: 'saved'; readonly version: TaskDraftVersion; readonly versions: readonly TaskDraftVersion[]; readonly recoveryKnown: boolean }
     | typeof SESSION_ONLY;
 
 export function taskDraftStorageKey(taskId: string): string {
@@ -476,7 +476,14 @@ export async function writeTaskDraft(
         // The read, comparison, and replacement must use one origin-wide lock.
         return await locks.request(key, {signal}, async (): Promise<TaskDraftWriteResult> => {
             if (signal?.aborted) return SESSION_ONLY;
-            const recovered = await readRecovery?.();
+            let recovered: RecoveredTask | undefined;
+            let recoveryKnown = true;
+            try {
+                recovered = await readRecovery?.();
+            } catch {
+                recoveryKnown = false;
+            }
+            if (signal?.aborted) return SESSION_ONLY;
             const storage = window.localStorage;
             const stored = readStoredDrafts(storage, key, taskId);
             const versions = stored?.versions ?? [];
@@ -521,7 +528,7 @@ export async function writeTaskDraft(
                 const maxLength = MAX_STORED_RECORD_LENGTH * (next.length + (migratedLegacy ? 1 : 0));
                 if (raw.length > maxLength) return SESSION_ONLY;
                 storage.setItem(key, raw);
-                return {kind: 'saved', version, versions: [...includeLegacyDraft(next, legacy, migratedLegacy), ...protectedVersions]};
+                return {kind: 'saved', version, versions: [...includeLegacyDraft(next, legacy, migratedLegacy), ...protectedVersions], recoveryKnown};
             };
 
             const current = base && versions[base.id];
@@ -532,7 +539,9 @@ export async function writeTaskDraft(
                     if (replaced) return replaced;
                 }
             }
-            return save(versions.length);
+            // An authorized native replacement keeps occupancy and native precedence intact.
+            // An append needs a current recovery read to prove capacity and preserve every branch.
+            return recoveryKnown ? save(versions.length) : SESSION_ONLY;
         });
     } catch {
         return SESSION_ONLY;

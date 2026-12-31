@@ -1430,6 +1430,7 @@ test("CatTasks preserves both tabs' latest drafts from legacy code and keeps man
     await tabB.page.getByRole("button", {name: /^My solution/}).click();
     await tabB.page.getByRole("heading", {name: "Saved solution", exact: true}).waitFor();
     const snapshot = tabB.page.locator("pre").filter({hasText: "// A first draft"});
+    await snapshot.waitFor({state: "visible", timeout: 10_000});
     assert.equal(await snapshot.count(), 1, "the manual snapshot remains available after concurrent autosaves and recovery");
     assert.equal(await snapshot.textContent(), firstA);
     assert.deepEqual([...tabA.diagnostics, ...tabB.diagnostics], []);

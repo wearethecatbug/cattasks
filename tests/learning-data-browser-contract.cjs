@@ -1673,6 +1673,402 @@ async function afterLearningRender(page) {
   }));
 }
 
+test("learning delivery keeps native My solution copies usable and checks exact replacement consent during an IDB outage", {timeout: 120_000}, async t => {
+  const newContext = await browserFixture(t);
+  const unread = task("learning-delivery-unread", "Learning unread copy");
+  const context = await newContext({tasks: [first, second, unread]});
+  const source = await context.newPage();
+  await goto(source);
+  await catalogue(source);
+  const seed = definition => definition.starterCode + "\n// Private imported copy";
+  await restore(source, payload([first, second, unread].map(definition => ({
+    taskId: definition.id, drafts: [], savedSolution: seed(definition),
+  }))));
+  await source.close();
+
+  const peer = await openInertPage(context, "/__learning-delivery-copy");
+  const savedKey = definition => `cattasks:saved-solution:v1:${definition.id}`;
+  const writeCopy = (definition, code) => peer.evaluate(({key, code}) => localStorage.setItem(key, code),
+    {key: savedKey(definition), code});
+  const native = first.starterCode + "\n// Exact first native copy";
+  const raced = first.starterCode + "\n// Distinct peer copy";
+  await writeCopy(first, native);
+  await writeCopy(second, "");
+
+  const page = await context.newPage();
+  await startupReadFault(page, taskKey(first), "deny");
+  await goto(page);
+  await page.getByText("Learning data could not be read.", {exact: true}).waitFor(wait);
+  assert.ok(await countObserved(page, "getHits") > 0, "the first native copy is exercised alongside a denied learning read");
+  await editorHas(page, first.starterCode);
+  const panel = page.getByRole("region", {name: "Saved solution", exact: true});
+  const code = panel.getByLabel("Saved solution code", {exact: true});
+  const save = panel.getByRole("button", {name: "Save current code", exact: true});
+  const restoreCopy = panel.getByRole("button", {name: "Restore to editor", exact: true});
+  const assertCopy = async expected => {
+    await code.waitFor({state: "visible", ...wait});
+    assert.equal(await code.textContent(), expected, "the saved panel shows the exact native copy");
+  };
+  await savedPanel(page);
+  await assertCopy(native);
+  await confirmAction(page, restoreCopy, false);
+  await editorHas(page, first.starterCode);
+
+  await holdTaskLock(peer, draftKey(first));
+  try {
+    await confirmAction(page, save, true);
+    await waitForObservedState(() => peer.evaluate(async key =>
+      (await navigator.locks.query()).pending.some(lock => lock.name === key), draftKey(first)),
+    "the first consent reaches the blocked copy write before the peer replaces the native text");
+    await writeCopy(first, raced);
+    const reconfirmation = page.waitForEvent("dialog", wait).then(async dialog => {
+      await dialog.dismiss();
+      return {type: dialog.type(), message: dialog.message()};
+    });
+    await peer.evaluate(() => window.releaseLearningTaskLock());
+    assert.deepEqual(await reconfirmation, {type: "confirm", message: "Replace the saved copy for this task?"});
+  } finally {
+    await peer.evaluate(() => window.releaseLearningTaskLock());
+  }
+  await waitForObservedState(async () => await code.textContent(wait) === raced,
+    "refusing renewed consent shows and preserves the exact peer copy");
+  assert.equal((await nativeStorage(peer))[savedKey(first)], raced);
+  await confirmAction(page, save, true);
+  await panel.getByText("Solution saved.", {exact: true}).waitFor(wait);
+  assert.equal((await nativeStorage(peer))[savedKey(first)], first.starterCode);
+  await edit(page, first.starterCode, native);
+  await assertCopy(first.starterCode);
+  await confirmAction(page, restoreCopy, true);
+  await editorHas(page, first.starterCode);
+
+  await setFault(page, "get", {key: taskKey(second), mode: "deny"});
+  await select(page, second);
+  await editorHas(page, second.starterCode);
+  await savedPanel(page);
+  await assertCopy("");
+  await confirmAction(page, save, false);
+  assert.equal((await nativeStorage(peer))[savedKey(second)], "", "an empty native copy also requires replacement consent");
+  await confirmAction(page, restoreCopy, true);
+  await editorHas(page, "");
+
+  const reads = await countObserved(page, "getHits");
+  await setFault(page, "get", {key: taskKey(unread), mode: "deny"});
+  await select(page, unread);
+  await editorHas(page, unread.starterCode);
+  await savedPanel(page);
+  await panel.getByRole("alert").waitFor(wait);
+  assert.ok(await countObserved(page, "getHits") > reads, "the absent native copy actually reached its unreadable seed");
+  assert.equal(await code.count(), 0);
+  assert.equal(await save.isEnabled(), false, "unknown saved text cannot be replaced without consent");
+  assert.equal(await restoreCopy.isEnabled(), false, "a different task's native copy cannot be restored here");
+  assert.equal((await nativeStorage(peer))[savedKey(unread)], undefined);
+  for (const definition of [first, second, unread]) {
+    assert.equal((await readDocument(peer, taskKey(definition))).recovery.savedSolution, seed(definition));
+  }
+});
+
+test("learning delivery replaces an authorized native draft during an IDB outage and protects all 16 current drafts plus v1", {timeout: 90_000}, async t => {
+  const newContext = await browserFixture(t);
+  const context = await newContext();
+  const source = await context.newPage();
+  await goto(source);
+  await catalogue(source);
+  const imported = first.starterCode + "\n// Protected imported branch";
+  await restore(source, payload([{
+    taskId: first.id, drafts: [{id: "imported", code: imported}], effectiveDraftId: "imported",
+  }]));
+  await source.close();
+
+  const peer = await openInertPage(context, "/__learning-delivery-drafts");
+  const head = first.starterCode + "\n// Native slot zero";
+  const alternatives = Array.from({length: 14}, (_, index) => first.starterCode + `\n// Native alternate ${index + 1}`);
+  const legacy = first.starterCode + "\n// Separate v1 branch";
+  const v1Key = `cattasks:task-draft:v1:${first.id}`;
+  await seedDraft(peer, first, head, alternatives);
+  await peer.evaluate(({key, taskId, draft}) =>
+    localStorage.setItem(key, JSON.stringify({version: 1, taskId, draft, updatedAt: 1})),
+  {key: v1Key, taskId: first.id, draft: legacy});
+  const originalImport = await readDocument(peer, taskKey(first));
+  assert.deepEqual(originalImport.recovery.versions.map(branch => branch.draft), [imported]);
+  const originalLegacy = (await nativeStorage(peer))[v1Key];
+  assert.equal(JSON.parse(originalLegacy).draft, legacy);
+
+  const page = await context.newPage();
+  await goto(page);
+  await editorHas(page, head);
+  await versionsInclude(page, [imported, legacy]);
+  await setFault(page, "get", {key: taskKey(first), mode: "deny"});
+  const replacement = first.starterCode + "\n// Durable replacement in the same native slot";
+  await edit(page, head, replacement);
+  await localDraft(page, first, replacement);
+  const committed = await nativeStorage(peer);
+  const nativeRecord = JSON.parse(committed[draftKey(first)]);
+  assert.deepEqual([nativeRecord.draft, ...nativeRecord.alternateDrafts], [replacement, ...alternatives]);
+  assert.equal(committed[v1Key], originalLegacy);
+  assert.deepEqual(await readDocument(peer, taskKey(first)), originalImport);
+
+  await page.close();
+  const appending = await context.newPage();
+  await startupReadFault(appending, taskKey(first), "deny");
+  await goto(appending);
+  await appending.getByText("Learning data could not be read.", {exact: true}).waitFor(wait);
+  await editorHas(appending, replacement);
+  await versionsInclude(appending, [alternatives[0], legacy]);
+  const version = appending.getByRole("region", {name: /^Draft [0-9]+$/})
+    .filter({has: appending.getByText(alternatives[0], {exact: true})});
+  await version.getByRole("button", {name: /^Use draft [0-9]+$/}).click(wait);
+  await editorHas(appending, alternatives[0]);
+  const reads = await countObserved(appending, "getHits");
+  const live = alternatives[0] + "\n// New slot must stay in this tab";
+  await edit(appending, alternatives[0], live);
+  const retry = button(appending, "Retry draft autosave");
+  await retry.waitFor(wait);
+  assert.ok(await countObserved(appending, "getHits") > reads, "the new tab's append could not read its unseen protected recovery");
+  assert.deepEqual(await nativeStorage(peer), committed, "the denied append leaves every native slot and v1 byte-identical");
+  assert.deepEqual(await readDocument(peer, taskKey(first)), originalImport, "the denied append preserves the imported branch");
+
+  await setFault(appending, "get", {key: taskKey(first), mode: "observe"});
+  const retryReads = await countObserved(appending, "getHits");
+  await retry.click(wait);
+  await appending.waitForFunction(old => window.learningFixture.getHits > old, retryReads, wait);
+  await retry.waitFor(wait);
+  await editorHas(appending, live);
+  assert.deepEqual(await nativeStorage(peer), committed, "retry at the recovered capacity cannot append or discard a branch");
+  assert.deepEqual(await readDocument(peer, taskKey(first)), originalImport);
+  await catalogue(appending);
+  await appending.getByText("Session-only work is excluded from the backup.", {exact: true}).waitFor(wait);
+  const backup = await exported(appending);
+  assert.equal(backup.archiveOnly, undefined, "the 16 current drafts plus v1 are still restorable");
+  const entries = backup.entries.filter(entry => entry.taskId === first.id);
+  assert.equal(entries.length, 1);
+  const [entry] = entries;
+  assert.deepEqual(entry.drafts.filter(draft => !draft.legacy).map(draft => draft.code).sort(),
+    [replacement, ...alternatives, imported].sort());
+  assert.deepEqual(entry.drafts.filter(draft => draft.legacy).map(draft => draft.code), [legacy]);
+});
+
+test("learning delivery retries the newest denied Run timestamp and preserves another task's retry", {timeout: 90_000}, async t => {
+  const newContext = await browserFixture(t);
+  const context = await newContext();
+  const page = await context.newPage();
+  await goto(page);
+  await editorHas(page, first.starterCode);
+  const originalPass = await pass(page, first);
+  const deniedRun = async definition => {
+    const key = taskKey(definition);
+    const previous = await readDocument(page, key);
+    const hits = await countObserved(page, "putHits");
+    const launches = await countObserved(page, "launches");
+    await setFault(page, "put", {key, mode: "quota", once: true});
+    await setFault(page, "holdTerminal", true);
+    const terminal = await page.evaluate(() => window.learningFixture.heldTerminals.length);
+    const after = await page.evaluate(() => Date.now());
+    await button(page, "Run Code").click(wait);
+    await page.waitForFunction(hits => window.learningFixture.putHits === hits + 1, hits, wait);
+    const before = await page.evaluate(() => Date.now());
+    await page.waitForFunction(index => window.learningFixture.heldTerminals.length === index + 1, terminal, wait);
+    assert.equal(await countObserved(page, "launches"), launches + 1, "the denied timestamp did not block the real Run");
+    await deliver(page, terminal);
+    await results(page).getByText("Run completed", {exact: true}).waitFor(wait);
+    await learningProgress(page, definition);
+    assert.deepEqual(await readDocument(page, key), previous, "the failed Run write did not alter the durable record");
+    return {after, before};
+  };
+
+  await select(page, second);
+  const other = await deniedRun(second);
+  await select(page, first);
+  const older = await deniedRun(first);
+  await page.waitForFunction(before => Date.now() > before, older.before, wait);
+  const newest = await deniedRun(first);
+  assert.ok(newest.after > older.before, "the two actual Run starts occupy distinct time windows");
+  await retryProgress(page, first);
+  await learningProgress(page, second);
+  assert.equal(await readDocument(page, taskKey(second)), undefined, "the unrelated retry was neither consumed nor committed");
+  const one = (await readDocument(page, taskKey(first))).progress;
+  assert.ok(one.lastPracticeAt >= newest.after && one.lastPracticeAt <= newest.before,
+    "the retried timestamp identifies the newer Run, excluding the older Run and the retry click");
+  assert.deepEqual(one.completion, originalPass.completion);
+
+  await retryProgress(page, second);
+  await button(page, "Retry progress").waitFor({state: "hidden", ...wait});
+  const two = (await readDocument(page, taskKey(second))).progress;
+  assert.ok(two.lastPracticeAt >= other.after && two.lastPracticeAt <= other.before);
+  await catalogue(page);
+  const backup = await exported(page);
+  assert.equal(backup.entries.find(entry => entry.taskId === first.id)?.progress?.lastPracticeAt, one.lastPracticeAt);
+  assert.equal(backup.entries.find(entry => entry.taskId === second.id)?.progress?.lastPracticeAt, two.lastPracticeAt);
+  await cold(context, [[first, "Completed"], [second, "In progress"]]);
+});
+
+test("learning delivery releases a held export lock on catalogue close before the next lock becomes available", {timeout: 90_000}, async t => {
+  const newContext = await browserFixture(t);
+  const context = await newContext();
+  const page = await context.newPage();
+  await goto(page);
+  await editorHas(page, first.starterCode);
+  const progress = await pass(page, first);
+  await catalogue(page);
+  const holder = await openInertPage(context, "/__learning-delivery-export");
+  const lockA = draftKey(second);
+  const lockB = draftKey(first);
+  assert.ok(lockA < lockB, "the fixture names A and B in task-lock acquisition order");
+  await holdTaskLock(holder, lockB);
+  const locks = () => holder.evaluate(() => navigator.locks.query());
+  const canAcquire = key => holder.evaluate(key =>
+    navigator.locks.request(key, {ifAvailable: true}, lock => Boolean(lock)), key);
+  const exportInFlight = async () => {
+    const {held, pending} = await locks();
+    const request = pending.find(lock => lock.name === lockB);
+    return Boolean(request && held.some(lock => lock.name === lockA && lock.clientId === request.clientId) &&
+      held.some(lock => lock.name === lockB && lock.clientId !== request.clientId));
+  };
+  let downloads = 0;
+  page.on("download", () => { downloads += 1; });
+  try {
+    assert.equal(await exportInFlight(), false, "A is idle and only the fixture owns B before export");
+    await button(page, "Export learning backup").click(wait);
+    await waitForObservedState(exportInFlight, "export holds A while its acquisition of B is genuinely queued");
+    await back(page);
+    await editorHas(page, first.starterCode);
+    await waitForObservedState(() => canAcquire(lockA), "an independent peer can acquire A without releasing B");
+    const cancelled = await locks();
+    assert.ok(cancelled.held.some(lock => lock.name === lockB), "B is still held when A becomes available");
+    assert.equal(cancelled.pending.some(lock => lock.name === lockB), false, "close also cancels the queued acquisition of B");
+    await catalogue(page);
+  } finally {
+    await holder.evaluate(() => window.releaseLearningTaskLock());
+  }
+  const backupControls = page.getByRole("region", {name: "Learning backup", exact: true});
+  const assertNoLateExport = async () => {
+    await backupControls.waitFor(wait);
+    await afterLearningRender(page);
+    assert.equal(await exportHeading(page).count(), 0);
+    assert.equal(await button(page, "Download learning backup").count(), 0);
+    assert.equal(await backupControls.getByRole("alert").count(), 0);
+    assert.equal(downloads, 0, "a cancelled export does not produce late output");
+  };
+  await assertNoLateExport();
+
+  await holdTaskLock(holder, lockB);
+  try {
+    await button(page, "Export learning backup").click(wait);
+    await waitForObservedState(exportInFlight, "the second export has finished discovery and is waiting to begin locked capture");
+    await page.evaluate(databaseName => {
+      const nativeOpen = IDBFactory.prototype.open;
+      const gate = window.learningExportOpen = {held: false, released: false, deliver: null};
+      IDBFactory.prototype.open = function (name, ...args) {
+        const request = nativeOpen.call(this, name, ...args);
+        if (name === databaseName) {
+          IDBFactory.prototype.open = nativeOpen;
+          request.addEventListener("success", event => {
+            if (gate.released) return;
+            event.stopImmediatePropagation();
+            gate.held = true;
+            gate.deliver = () => request.dispatchEvent(new Event("success"));
+          }, {capture: true, once: true});
+        }
+        return request;
+      };
+      gate.release = () => {
+        gate.released = true;
+        IDBFactory.prototype.open = nativeOpen;
+        gate.deliver?.();
+      };
+    }, databaseName);
+    await holder.evaluate(() => window.releaseLearningTaskLock());
+    await page.waitForFunction(() => window.learningExportOpen.held, undefined, wait);
+    const locked = (await locks()).held;
+    const ownedA = locked.find(lock => lock.name === lockA);
+    assert.ok(ownedA && locked.some(lock => lock.name === lockB && lock.clientId === ownedA.clientId),
+      "the capture owns both locks while delivery of the real IDB open success is held");
+    await back(page);
+    await editorHas(page, first.starterCode);
+    await waitForObservedState(async () => await canAcquire(lockA) && await canAcquire(lockB),
+      "a peer can take both locks before the late IndexedDB open result is delivered");
+    assert.equal(await page.evaluate(() => window.learningExportOpen.released), false);
+    await catalogue(page);
+  } finally {
+    await holder.evaluate(() => window.releaseLearningTaskLock());
+    await page.evaluate(() => window.learningExportOpen?.release());
+  }
+  await assertNoLateExport();
+
+  const backup = await exported(page);
+  assert.equal(downloads, 1, "only the new explicit download produced a file");
+  assert.equal(backup.entries.find(entry => entry.taskId === first.id)?.progress?.lastPracticeAt, progress.lastPracticeAt);
+});
+
+test("learning delivery previews canonical same-profile progress as duplicates while retaining real conflicts", {timeout: 120_000}, async t => {
+  const newContext = await browserFixture(t);
+  const definitions = {tasks: [first, second]};
+  const context = await newContext(definitions);
+  const original = await context.newPage();
+  await goto(original);
+  await catalogue(original);
+  await restore(original, payload([{taskId: first.id, drafts: [], progress: {attempted: true}}]));
+  const initialProgress = (await readDocument(original, taskKey(first))).progress;
+  assert.equal(initialProgress.attempted, true);
+  assert.equal(initialProgress.lastPracticeAt, undefined, "the initial restore is attempted-only");
+  assert.equal(initialProgress.completion, undefined);
+  await back(original);
+  await editorHas(original, first.starterCode);
+  const started = await original.evaluate(() => Date.now());
+  await button(original, "Run Code").click(wait);
+  await results(original).getByText("Run completed", {exact: true}).waitFor(wait);
+  await waitForObservedState(async () => (await readDocument(original, taskKey(first)))?.progress?.lastPracticeAt >= started,
+    "Run adds a durable timestamp to the previously attempted-only task");
+  const firstTime = (await readDocument(original, taskKey(first))).progress.lastPracticeAt;
+  await select(original, second);
+  const oldPass = await pass(original, second);
+  await original.close();
+
+  const changed = {...second, tests: [{args: ["Updated fixture input"], expected: "Updated fixture input"}]};
+  definitions.tasks = [first, changed];
+  const page = await cold(context, [[first, "In progress"], [changed, "In progress"]]);
+  assert.deepEqual((await readDocument(page, taskKey(changed))).progress.completion, oldPass.completion,
+    "the prior completion still exists in storage but belongs to the previous Test contract");
+  const backup = await exported(page);
+  assert.deepEqual(backup.entries.find(entry => entry.taskId === first.id)?.progress, {lastPracticeAt: firstTime});
+  assert.deepEqual(backup.entries.find(entry => entry.taskId === changed.id)?.progress, {lastPracticeAt: oldPass.lastPracticeAt});
+  const previewComparison = async (incoming, duplicates, conflicts) => {
+    await preview(page, incoming);
+    const comparison = page.getByRole("region", {name: "Learning backup preview", exact: true});
+    await previewHeading(page).waitFor(wait);
+    const fields = comparison.locator("dt");
+    for (const [label, expected] of [["Additions", "None"], ["Duplicates", duplicates], ["Conflicts", conflicts]]) {
+      const value = fields.filter({hasText: new RegExp(`^${label}$`)}).locator("xpath=following-sibling::dd[1]");
+      await value.waitFor(wait);
+      assert.deepEqual((await value.textContent()).split(", ").sort(), expected.split(", ").sort(),
+        `preview shows the exact ${label.toLowerCase()}`);
+    }
+    assert.equal(await button(page, "Restore learning backup").isEnabled(), false, "the comparison has no writeable additions");
+    await button(page, "Cancel").click(wait);
+  };
+  await previewComparison(backup, [first.id, changed.id].join(", "), "None");
+  const different = {...backup, entries: backup.entries.map(entry =>
+    entry.taskId === first.id ? {...entry, savedSolution: "// Real incoming saved-copy difference"} : entry)};
+  await previewComparison(different, changed.id, first.id);
+
+  await back(page);
+  await select(page, changed);
+  await editorHas(page, changed.starterCode);
+  const pending = await testHeld(page, changed, false);
+  await waitForObservedState(async () => {
+    const {progress} = await readDocument(page, taskKey(changed));
+    return Boolean(progress.pending?.id && progress.lastPracticeAt > oldPass.lastPracticeAt);
+  }, "the new Test is pending durably with its own practice timestamp");
+  await catalogue(page);
+  const pendingExport = await exported(page);
+  const pendingProgress = (await readDocument(page, taskKey(changed))).progress;
+  assert.deepEqual(pendingExport.entries.find(entry => entry.taskId === changed.id)?.progress,
+    {lastPracticeAt: pendingProgress.lastPracticeAt}, "the exported timestamp matches, but a file cannot carry a live pending attempt");
+  await previewComparison(pendingExport, first.id, changed.id);
+  await back(page);
+  await deliver(page, pending);
+  await committedPass(page, changed, changed.starterCode, pendingProgress.lastPracticeAt);
+});
+
 for (const theme of ["Light", "Khorne"]) {
   for (const {endpoint, awayLabel, reverseLabel} of [
     {endpoint: first, awayLabel: "Select next task", reverseLabel: "Select previous task"},

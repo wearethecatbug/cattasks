@@ -34,10 +34,10 @@ const SavedSolutionContext = createContext<SavedSolutionState | null>(null);
 
 async function readSavedSolution(taskId: string): Promise<string | null> {
     const native = window.localStorage.getItem(savedSolutionStorageKey(taskId));
-    const key = learningTaskKey(taskId);
-    const seed = await accessLearningData([key], values => readTaskLearningRecord(values.get(key))?.recovery?.savedSolution);
     // An empty native copy still takes precedence over the imported seed.
-    return native ?? seed ?? null;
+    if (native !== null) return native;
+    const key = learningTaskKey(taskId);
+    return accessLearningData([key], values => readTaskLearningRecord(values.get(key))?.recovery?.savedSolution ?? null);
 }
 
 export function SavedSolutionProvider({children}: ProviderProps) {

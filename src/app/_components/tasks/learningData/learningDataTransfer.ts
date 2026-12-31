@@ -25,9 +25,11 @@ import {
 import {
     isLearningDigest,
     learningDigest,
+    matchesCompletion,
     readTaskLearningRecord,
     taskCodeDigest,
     taskTestContract,
+    type CompletionIdentity,
     type LearningProgress,
     type TaskLearningRecord,
 } from '../context/taskWorkspaceState';
@@ -201,26 +203,38 @@ function portableDrafts({selected}: TaskDraftFacts): Pick<BackupEntry, 'drafts' 
     return {drafts, effectiveDraftId};
 }
 
+async function describeTestedCode(task: CatalogTask, code: string): Promise<CompletionIdentity> {
+    const [contract, digest] = await Promise.all([taskTestContract(task), taskCodeDigest(code)]);
+    return {contract, code: digest};
+}
+
+function portableCompletion(dest: Destination, tested: CompletionIdentity | undefined, draftId?: string): PortableCompletion | undefined {
+    const learned = dest.record?.progress;
+    if (!tested || learned?.pending) return undefined;
+    const {selected} = dest.drafts;
+    if (selected.kind === 'missing' && !hasUntouchedStarter(dest.drafts)) return undefined;
+    const revision = selected.kind === 'found' ? selected.version.revision : undefined;
+    return matchesCompletion(learned?.completion, {...tested, revision})
+        ? {code: tested.code, contract: tested.contract, draftId} : undefined;
+}
+
+function portableProgress(learned?: LearningProgress, completion?: PortableCompletion): PortableProgress | undefined {
+    return learned?.lastPracticeAt !== undefined || learned?.pending || learned?.attempted ? {
+        // Pending attempts carry practice history into a backup without transferring their write authority.
+        lastPracticeAt: learned.lastPracticeAt,
+        attempted: learned.lastPracticeAt === undefined ? true : undefined,
+        completion,
+    } : undefined;
+}
+
 async function exportEntry(id: string, task: CatalogTask | undefined, dest: Destination): Promise<BackupEntry | null> {
     const {record, drafts, snapshot} = dest;
     const branches = portableDrafts(drafts);
     const learned = record?.progress;
-    const completion = learned?.pending ? undefined : learned?.completion;
-    let verified: PortableCompletion | undefined;
-    if (task && completion) {
-        const branch = drafts.selected.kind === 'found' ? drafts.selected.version : undefined;
-        const code = branch?.draft ?? task.starterCode;
-        if (completion.revision === branch?.revision && (branch || hasUntouchedStarter(drafts)) &&
-            completion.code === await taskCodeDigest(code) && completion.contract === await taskTestContract(task)) {
-            verified = {code: completion.code, contract: completion.contract, draftId: branches.effectiveDraftId};
-        }
-    }
-    const progress = learned?.lastPracticeAt !== undefined || learned?.pending || learned?.attempted ? {
-        // Pending attempts carry practice history into a backup without transferring their write authority.
-        lastPracticeAt: learned.lastPracticeAt,
-        attempted: learned.lastPracticeAt === undefined ? true as const : undefined,
-        completion: verified,
-    } : undefined;
+    const tested = task && learned?.completion && !learned.pending
+        ? await describeTestedCode(task, drafts.selected.kind === 'found' ? drafts.selected.draft : task.starterCode)
+        : undefined;
+    const progress = portableProgress(learned, portableCompletion(dest, tested, branches.effectiveDraftId));
     const archive = drafts.incompatible ? {nativeV1: drafts.nativeV1, nativeV2: drafts.nativeV2} : undefined;
     if (!branches.drafts.length && snapshot === undefined && !progress && !archive) return null;
     return {taskId: id, ...branches, savedSolution: snapshot, progress, archive};
@@ -270,10 +284,11 @@ type ExportSnapshot = {
 type ExportCapture = {readonly kind: 'captured'; readonly snapshot: ExportSnapshot} |
     {readonly kind: 'expand'; readonly uncovered: readonly string[]};
 
-async function captureExport(builtInIds: ReadonlySet<string>): Promise<ExportSnapshot> {
+async function captureExport(builtInIds: ReadonlySet<string>, signal?: AbortSignal): Promise<ExportSnapshot> {
     const keys = [CUSTOM_TASK_DOCUMENT_KEY, LAST_LEARNING_TASK_KEY];
+    const options = {includeLearningTasks: true, signal};
     const ids = await accessLearningData(keys,
-        values => exportTaskIds(builtInIds, exportCustomFrom(values), values), {includeLearningTasks: true});
+        values => exportTaskIds(builtInIds, exportCustomFrom(values), values), options);
     for (let attempt = 0; attempt < MAX_EXPORT_CAPTURE_ATTEMPTS; attempt += 1) {
         const capture = await withTaskDraftLocks([...ids], () => accessLearningData<ExportCapture>(keys, values => {
             const custom = exportCustomFrom(values);
@@ -286,7 +301,7 @@ async function captureExport(builtInIds: ReadonlySet<string>): Promise<ExportSna
                 entries: Array.from(required, id => [id, readDestination(id, readTaskLearningRecord(values.get(learningTaskKey(id))))] as const),
             };
             return {kind: 'captured', snapshot};
-        }, {includeLearningTasks: true}));
+        }, options), signal);
         if (capture.kind === 'captured') return capture.snapshot;
         // A disjoint writer can add an ID before capture. Release and reacquire the full set in lock order.
         capture.uncovered.forEach(id => ids.add(id));
@@ -294,12 +309,14 @@ async function captureExport(builtInIds: ReadonlySet<string>): Promise<ExportSna
     throw new Error('Learning data changed during export.');
 }
 
-export async function exportLearningBackup(builtIns: readonly CatalogTask[]): Promise<LearningBackupExport> {
+export async function exportLearningBackup(builtIns: readonly CatalogTask[], signal?: AbortSignal): Promise<LearningBackupExport> {
     const builtInIds = new Set(builtIns.map(task => task.id));
-    const captured = await captureExport(builtInIds);
+    const captured = await captureExport(builtInIds, signal);
+    signal?.throwIfAborted();
     const tasks = new Map([...captured.custom.map(task => ({...task, ordinal: 0})), ...builtIns].map(task => [task.id, task]));
     const entries = (await Promise.all(captured.entries.map(([id, dest]) => exportEntry(id, tasks.get(id), dest))))
         .filter(entry => entry !== null);
+    signal?.throwIfAborted();
     const customText = exportCustomTasks(captured.custom);
     const archiveOnly = new Set([...entries.map(entry => entry.taskId), ...captured.custom.map(task => task.id)]).size > MAX_TASK_ENTRIES ||
         entries.some(entry => entry.archive || entry.drafts.filter(draft => !draft.legacy).length > MAX_DRAFT_VERSIONS ||
@@ -312,12 +329,13 @@ export async function exportLearningBackup(builtIns: readonly CatalogTask[]): Pr
         lastTaskId,
         archiveOnly: archiveOnly ? true : undefined,
     };
-    const text = await serializeLearningBackup(payload);
     const summary = {taskIds: entries.map(entry => entry.taskId), customTaskIds: captured.custom.map(task => task.id), lastTaskId};
-    if (!archiveOnly && byteLength(text) > MAX_LEARNING_BACKUP_BYTES) {
-        return {...summary, text: await serializeLearningBackup({...payload, archiveOnly: true}), archiveOnly: true};
-    }
-    return {...summary, text, archiveOnly};
+    let text = await serializeLearningBackup(payload);
+    signal?.throwIfAborted();
+    const oversized = !archiveOnly && byteLength(text) > MAX_LEARNING_BACKUP_BYTES;
+    if (oversized) text = await serializeLearningBackup({...payload, archiveOnly: true});
+    signal?.throwIfAborted();
+    return {...summary, text, archiveOnly: archiveOnly || oversized};
 }
 
 type RestoreComparison = {
@@ -333,6 +351,7 @@ type RestoreEntry = {
     readonly custom?: CustomTaskRecord;
     readonly source?: BackupEntry;
     readonly completion?: PortableCompletion;
+    readonly tested?: CompletionIdentity;
 };
 
 export type LearningRestorePreview = RestoreComparison & {
@@ -341,11 +360,10 @@ export type LearningRestorePreview = RestoreComparison & {
     readonly candidates: readonly RestoreEntry[];
 };
 
-async function transferableCompletion(task: CatalogTask | undefined, source?: BackupEntry): Promise<PortableCompletion | undefined> {
+function transferableCompletion(tested: CompletionIdentity | undefined, source?: BackupEntry): PortableCompletion | undefined {
     const completion = source?.progress?.completion;
-    if (!task || !source || !completion || completion.draftId !== source.effectiveDraftId) return undefined;
-    const tested = source.drafts.find(branch => branch.id === completion.draftId)?.code ?? task.starterCode;
-    return completion.contract === await taskTestContract(task) && completion.code === await taskCodeDigest(tested) ? completion : undefined;
+    return tested && completion && completion.draftId === source?.effectiveDraftId &&
+        completion.contract === tested.contract && completion.code === tested.code ? completion : undefined;
 }
 
 function sameEntry(dest: Destination, entry: RestoreEntry): boolean {
@@ -358,13 +376,12 @@ function sameEntry(dest: Destination, entry: RestoreEntry): boolean {
         drafts.findIndex(draft => draft.id === effectiveDraftId) !== source.drafts.findIndex(draft => draft.id === source.effectiveDraftId) ||
         source.savedSolution !== dest.snapshot) return false;
     const stored = dest.record?.progress;
-    const imported = source.progress;
-    if (stored?.pending || stored?.lastPracticeAt !== imported?.lastPracticeAt || stored?.attempted !== imported?.attempted) return false;
-    const actual = stored?.completion;
-    const expected = entry.completion;
-    if (!expected) return actual === undefined;
-    const revision = dest.drafts.selected.kind === 'found' ? dest.drafts.selected.version.revision : undefined;
-    return expected.code === actual?.code && expected.contract === actual.contract && actual.revision === revision;
+    if (stored?.pending) return false;
+    // The effective code already matches the source, so its preview digests also verify the current destination revision.
+    const actual = portableProgress(stored, portableCompletion(dest, entry.tested, effectiveDraftId));
+    const expected = portableProgress(source.progress, entry.completion);
+    return actual?.lastPracticeAt === expected?.lastPracticeAt && actual?.attempted === expected?.attempted &&
+        actual?.completion?.code === expected?.completion?.code && actual?.completion?.contract === expected?.completion?.contract;
 }
 
 function hasLearningWork(dest: Destination): boolean {
@@ -428,10 +445,14 @@ export async function previewLearningRestore(
     const values = await accessLearningData(restoreKeys(source), snapshot => snapshot);
     const destinationTasks = new Map(customFrom(values, builtInIds).map(task => [task.id, task]));
     const candidates = await Promise.all(source.map(async entry => {
-        const {id, custom} = entry;
+        const {id, custom, source: backupEntry} = entry;
         const definition = custom ?? destinationTasks.get(id);
         const task = builtIns.find(item => item.id === id) ?? (definition && {...definition, ordinal: 0});
-        return {...entry, completion: await transferableCompletion(task, entry.source)};
+        const stored = task && backupEntry ? readTaskLearningRecord(values.get(learningTaskKey(id))) : undefined;
+        const tested = task && backupEntry && (backupEntry.progress?.completion || stored?.progress?.completion)
+            ? await describeTestedCode(task, backupEntry.drafts.find(branch => branch.id === backupEntry.effectiveDraftId)?.code ?? task.starterCode)
+            : undefined;
+        return {...entry, tested, completion: transferableCompletion(tested, backupEntry)};
     }));
     const {comparison, signature} = compareRestore(candidates, values, builtInIds, payload.lastTaskId);
     return {...comparison, signature, candidates, archiveOnly: false};

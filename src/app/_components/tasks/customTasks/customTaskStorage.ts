@@ -30,16 +30,31 @@ export function readLearningCustomTasks(raw: unknown, builtInIds: ReadonlySet<st
 
 const readDocument = readLearningCustomTasks;
 
-function openDatabase(): Promise<IDBDatabase> {
+function openDatabase(signal?: AbortSignal): Promise<IDBDatabase> {
     if (typeof indexedDB === 'undefined') return Promise.reject(new Error('Custom task storage is unavailable'));
     return new Promise((resolve, reject) => {
+        signal?.throwIfAborted();
+        const request = indexedDB.open(CUSTOM_TASK_DATABASE, 1);
         let settled = false;
-        const fail = (error: Error) => {
-            if (settled) return;
+        const finish = () => {
             settled = true;
+            signal?.removeEventListener('abort', abort);
+        };
+        const fail = (error: unknown) => {
+            if (settled) return;
+            finish();
             reject(error);
         };
-        const request = indexedDB.open(CUSTOM_TASK_DATABASE, 1);
+        const abort = () => {
+            fail(signal?.reason);
+            // The open request can still finish later. Its handlers reject a late upgrade or close the connection.
+            try {
+                request.transaction?.abort();
+            } catch {
+                // The upgrade transaction may already be finishing.
+            }
+        };
+        signal?.addEventListener('abort', abort, {once: true});
         request.onupgradeneeded = () => {
             if (settled) {
                 try {
@@ -71,7 +86,7 @@ function openDatabase(): Promise<IDBDatabase> {
                 database.close();
                 return;
             }
-            settled = true;
+            finish();
             resolve(database);
         };
     });
@@ -87,7 +102,7 @@ export async function accessLearningData<T>(
 ): Promise<T> {
     const {signal, write} = options;
     signal?.throwIfAborted();
-    const database = await openDatabase();
+    const database = await openDatabase(signal);
     try {
         signal?.throwIfAborted();
         return await new Promise<T>((resolve, reject) => {

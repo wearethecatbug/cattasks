@@ -196,6 +196,52 @@ async function focusWithKeyboard(page, locator, label) {
   assert.fail(`${label} is not reachable by sequential keyboard navigation`);
 }
 
+async function holdAnimationFrames(page) {
+  // Keep native keyboard input and rendering active while page callbacks wait for release.
+  const release = await page.evaluateHandle(() => {
+    const request = window.requestAnimationFrame;
+    const cancel = window.cancelAnimationFrame;
+    const pending = new Map();
+    let released = false;
+
+    window.requestAnimationFrame = callback => {
+      if (released) return request.call(window, callback);
+      const run = timestamp => {
+        if (!released) {
+          pending.set(id, request.call(window, run));
+          return;
+        }
+        pending.delete(id);
+        callback(timestamp);
+      };
+      const id = request.call(window, run);
+      pending.set(id, id);
+      return id;
+    };
+    window.cancelAnimationFrame = id => {
+      cancel.call(window, pending.get(id) ?? id);
+      pending.delete(id);
+    };
+
+    return async () => {
+      released = true;
+      try {
+        await new Promise(resolve => request.call(window, () => request.call(window, resolve)));
+      } finally {
+        window.requestAnimationFrame = request;
+        window.cancelAnimationFrame = cancel;
+      }
+    };
+  });
+  return async () => {
+    try {
+      await release.evaluate(resume => resume());
+    } finally {
+      await release.dispose();
+    }
+  };
+}
+
 function catalogueRows(page) {
   return page.locator("main ul > li");
 }
@@ -440,6 +486,12 @@ test("All tasks difficulty is an accessible multi-select applied before eight-ro
     await page.getByRole("button", {name: "Next page"}).click();
     await page.getByText("9–10 of 10 tasks", {exact: true}).waitFor({state: "visible"});
     assert.deepEqual(await page.locator("[data-task-ordinal]").allTextContents(), ["09", "10"]);
+    const taskList = page.getByRole("region", {name: "Task list", exact: true});
+    await taskList.and(page.locator(":focus")).waitFor();
+    assert.equal(await taskList.evaluate(node => {
+      const {top} = node.getBoundingClientRect();
+      return top >= 0 && top < innerHeight;
+    }), true, "Next page focuses the Task list and brings its start into view when focus stays with pagination");
 
     await medium.click();
     await page.getByText("1–6 of 6 tasks", {exact: true}).waitFor({state: "visible"});
@@ -507,14 +559,26 @@ test("In progress is keyboard-selectable and intersects real filters before pagi
     const search = page.getByRole("searchbox", {name: "Search tasks"});
     await search.waitFor();
     assert.equal(await search.evaluate(node => node === document.activeElement), true);
-    await page.getByRole("button", {name: "Next page", exact: true}).click();
-    await page.getByText("9–10 of 10 tasks", {exact: true}).waitFor();
     const statusGroup = page.getByRole("group", {name: "Status", exact: true});
     const inProgress = statusGroup.getByRole("radio", {name: "In progress", exact: true});
-    await focusWithKeyboard(page, statusGroup.getByRole("radio", {name: "All statuses", exact: true}), "Status radio group");
-    for (let move = 0; move < 3 && !(await inProgress.isChecked()); move += 1) await page.keyboard.press("ArrowRight");
-    assert.equal(await inProgress.isChecked(), true);
-    await page.getByText("1–4 of 4 tasks", {exact: true}).waitFor();
+    const statusSnapshot = () => inProgress.evaluate(node => ({focused: node === document.activeElement, x: scrollX, y: scrollY}));
+    const resumeFrames = await holdAnimationFrames(page);
+    let beforeFrame;
+    try {
+      await page.getByRole("button", {name: "Next page", exact: true}).click();
+      await page.getByText("9–10 of 10 tasks", {exact: true}).waitFor();
+      await focusWithKeyboard(page, statusGroup.getByRole("radio", {name: "All statuses", exact: true}), "Status radio group");
+      await page.keyboard.press("ArrowRight");
+      assert.equal(await statusGroup.getByRole("radio", {name: "Not started", exact: true}).isChecked(), true);
+      await page.keyboard.press("ArrowRight");
+      assert.equal(await inProgress.isChecked(), true);
+      await page.getByText("1–4 of 4 tasks", {exact: true}).waitFor();
+      beforeFrame = await statusSnapshot();
+      assert.equal(beforeFrame.focused, true, "the native Status arrows deliberately move focus before the pagination frame");
+    } finally {
+      await resumeFrames();
+    }
+    assert.deepEqual(await statusSnapshot(), beforeFrame, "the pagination frame preserves deliberate Status focus and scroll");
     assert.deepEqual(await page.locator("[data-task-ordinal]").allTextContents(), ["02", "05", "03", "10"]);
     assert.equal(await catalogueRows(page).getByText("In progress", {exact: true}).count(), 4);
 
@@ -951,8 +1015,35 @@ test("Tzeentch Industrial catalogue compacts its live management row and vertica
   const diagnostics = await prepare(page, route => route.fulfill({contentType: "application/json", body: JSON.stringify(mixedDifficultyCatalog)}));
 
   try {
-    const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
-    assert.equal(response.status(), 200, "the Industrial scenario starts from the inert catalogue fixture");
+    const lightArt = new Set([
+      "bee-flight-atlas.webp",
+      "butterfly-copper-atlas.webp",
+      "butterfly-violet-atlas.webp",
+      "catbeetle-flight-v2-atlas.webp",
+      "catbeetle-actions-v3.webp",
+    ].map(file => new URL(`/cattasks/ambient/${file}`, baseUrl).href));
+    const recordTransfer = request => lightArt.delete(request.url());
+    page.on("requestfinished", recordTransfer);
+    try {
+      const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
+      assert.equal(response.status(), 200, "the Industrial scenario starts from the inert catalogue fixture");
+
+      const canRenderLightArt = await page.evaluate(() => {
+        const canvas = document.createElement("canvas");
+        const webgl = canvas.getContext("webgl2") ?? canvas.getContext("webgl");
+        webgl?.getExtension("WEBGL_lose_context")?.loseContext();
+        return webgl !== null && typeof createImageBitmap === "function";
+      });
+      // Reduced motion still loads Light art. Let its real transfers finish before switching scenes.
+      if (canRenderLightArt) {
+        await Promise.all(Array.from(lightArt, url => page.waitForEvent("requestfinished", {
+          predicate: request => request.url() === url,
+          timeout: 15_000,
+        })));
+      }
+    } finally {
+      page.off("requestfinished", recordTransfer);
+    }
 
     const themeTrigger = page.getByRole("button", {name: /Choose theme.*current:/i});
     await themeTrigger.click();

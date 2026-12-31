@@ -127,7 +127,7 @@ type TaskContextValue = {
     retryLearningRead: () => void;
     learningRevision: number;
     hasSessionOnlyLearning: boolean;
-    buildLearningBackup: () => Promise<LearningBackupExport>;
+    buildLearningBackup: (signal: AbortSignal) => Promise<LearningBackupExport>;
     previewLearningBackup: (payload: LearningBackupPayload) => Promise<LearningRestorePreview>;
     applyLearningBackup: (preview: LearningRestorePreview, payload: LearningBackupPayload, signal: AbortSignal) => Promise<'restored' | 'changed'>;
     customTasks: readonly CustomTaskRecord[];
@@ -218,6 +218,8 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
     const [pointerSessionOnly, setPointerSessionOnly] = useState(false);
     const [pendingSelectionId, setPendingSelectionId] = useState<string | null>(null);
     const [progressIssues, setProgressIssues] = useState<ReadonlyMap<string, ProgressIssue>>(() => new Map());
+    const [practiceWriteFailures, setPracticeWriteFailures] = useState<ReadonlySet<string>>(() => new Set());
+    const pendingPractice = useRef(new Map<string, number>());
     const activeTest = useRef<ActiveTest | null>(null);
     const cancelledTests = useRef(new Map<string, ActiveTest>());
     const latestTests = useRef(new Map<string, string>());
@@ -322,6 +324,18 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         });
     }, []);
 
+    const acknowledgePractice = useCallback((id: string, committedAt: number | undefined) => {
+        const pendingAt = pendingPractice.current.get(id);
+        if (pendingAt === undefined || committedAt === undefined || committedAt < pendingAt) return;
+        pendingPractice.current.delete(id);
+        setPracticeWriteFailures(current => {
+            if (!current.has(id)) return current;
+            const next = new Set(current);
+            next.delete(id);
+            return next;
+        });
+    }, []);
+
     const settleTest = useCallback(async (attempt: ActiveTest, outcome: 'pass' | 'failure' | 'cancelled') => {
         const prepared = await attempt.prepared;
         if (!prepared || !prepared.fenced && outcome === 'cancelled') {
@@ -335,7 +349,7 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
             const latestTask = tasksRef.current.find(item => item.id === task.id) ?? customTasksRef.current.find(item => item.id === task.id);
             const contract = latestTask ? await taskTestContract({...latestTask, ordinal: 0}) : undefined;
             const digest = await taskCodeDigest(code);
-            await withTaskDraftLocks([task.id], () => updateLearningProgress(task.id, (progress, record) => {
+            const settled = await withTaskDraftLocks([task.id], () => updateLearningProgress(task.id, (progress, record) => {
                 // Cancellation follows the original durable fence, even after a different task opens.
                 if (prepared.fenced ? progress.pending?.id !== id :
                     progress.pending?.id !== prepared.previousPendingId || progress.testId !== prepared.previousTestId) return progress;
@@ -354,6 +368,7 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
                     Math.max(progress.lastPracticeAt ?? 0, attempt.acceptedAt);
                 return {...progress, lastPracticeAt, testId: id, pending: undefined, completion};
             }));
+            acknowledgePractice(task.id, settled.lastPracticeAt);
             if (latestTests.current.get(task.id) === id) setProgressIssue(task.id);
             if (cancelledTests.current.get(task.id) === attempt) cancelledTests.current.delete(task.id);
             publishLearningChange({kind: 'task', id: task.id});
@@ -366,7 +381,7 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
             }
         };
         await retry();
-    }, [publishLearningChange, setProgressIssue]);
+    }, [acknowledgePractice, publishLearningChange, setProgressIssue]);
 
     const revokeTest = useCallback((defer = false, token?: TaskRunToken) => {
         const attempt = activeTest.current;
@@ -773,9 +788,13 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
                 }
                 session.base = result.version;
                 session.replacementPolicy = 'owner-only';
-                session.versions = result.versions;
-                session.lastReadRecord = record;
-                rememberTaskDraftVersion(id, result.version.id);
+                // Keep previously verified imports selectable when only the native write was possible.
+                session.versions = result.recoveryKnown ? result.versions :
+                    [...result.versions, ...(session.lastReadRecord?.recovery?.versions ?? [])];
+                if (result.recoveryKnown) {
+                    session.lastReadRecord = record;
+                    rememberTaskDraftVersion(id, result.version.id);
+                }
                 if (session.pending === draft) session.pending = null;
             }
             session.request = null;
@@ -869,28 +888,28 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         return true;
     }, [allTasks, commitState, publishLearningChange, refreshDraft, refreshLearning, revokeTest, setProgressIssue]);
 
-    const recordPractice = useCallback((id: string, time: number, attemptId?: string) => {
-        const retry = async () => {
-            try {
-                await withTaskDraftLocks([id], () => updateLearningProgress(id, progress => {
-                    if ((progress.lastPracticeAt ?? 0) >= time) return progress;
-                    return {...progress, lastPracticeAt: time};
-                }));
-                publishLearningChange({kind: 'task', id});
-                setProgressIssues(current => {
-                    if (current.get(id)?.retry !== retry) return current;
-                    const next = new Map(current);
-                    next.delete(id);
-                    return next;
-                });
-            } catch {
-                if (!attemptId || activeTest.current?.id === attemptId) {
-                    setProgressIssues(current => current.has(id) ? current : new Map(current).set(id, {taskId: id, retry}));
-                }
+    const persistPractice = useCallback(async (id: string) => {
+        if (!pendingPractice.current.has(id)) return;
+        try {
+            const committed = await withTaskDraftLocks([id], () => updateLearningProgress(id, progress => {
+                const newest = pendingPractice.current.get(id);
+                if (newest === undefined || (progress.lastPracticeAt ?? -1) >= newest) return progress;
+                return {...progress, lastPracticeAt: newest};
+            }));
+            acknowledgePractice(id, committed.lastPracticeAt);
+            publishLearningChange({kind: 'task', id});
+        } catch {
+            if (pendingPractice.current.has(id)) {
+                setPracticeWriteFailures(current => current.has(id) ? current : new Set(current).add(id));
             }
-        };
-        void retry();
-    }, [publishLearningChange]);
+        }
+    }, [acknowledgePractice, publishLearningChange]);
+
+    const recordPractice = useCallback((id: string, time: number) => {
+        // Practice retry owns only the newest accepted timestamp. Test and branch outcomes keep their own guards.
+        pendingPractice.current.set(id, Math.max(time, pendingPractice.current.get(id) ?? 0));
+        void persistPractice(id);
+    }, [persistPractice]);
 
     const beginSelectedRun = useCallback(async (mode: TaskRunRecord['mode'], requestId: string, code: string, abort: () => void) => {
         const task = allTasks.find(candidate => candidate.id === workspaceStateRef.current.selectedId);
@@ -994,7 +1013,7 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         commitState(prepared.suspended ? {...launch.state, workspaces: new Map(launch.state.workspaces).set(task.id,
             {...workspace, completedTestGeneration: workspace.draftGeneration})} : launch.state);
         attempt.acceptedAt = Date.now();
-        recordPractice(task.id, attempt.acceptedAt, attempt.id);
+        recordPractice(task.id, attempt.acceptedAt);
         return token;
     }, [allTasks, commitState, recordPractice, revokeTest, setProgressIssue, settleTest]);
 
@@ -1060,7 +1079,7 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         return tasksRef.current;
     }, []);
 
-    const buildLearningBackup = useCallback(async () => exportLearningBackup(readyBuiltIns()), [readyBuiltIns]);
+    const buildLearningBackup = useCallback(async (signal: AbortSignal) => exportLearningBackup(readyBuiltIns(), signal), [readyBuiltIns]);
     const previewLearningBackup = useCallback(async (payload: LearningBackupPayload) =>
         previewLearningRestore(payload, readyBuiltIns()), [readyBuiltIns]);
     const applyLearningBackup = useCallback(async (preview: LearningRestorePreview, payload: LearningBackupPayload, signal: AbortSignal) => {
@@ -1084,16 +1103,25 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         }
     }, [commitState, settleTest]);
 
-    const progressIssue = (workspaceState.selectedId && progressIssues.get(workspaceState.selectedId)) ||
-        [...progressIssues.values()].find(issue => !issue.blocked) || null;
+    const selectedId = workspaceState.selectedId;
+    const progressIssue = useMemo<ProgressIssue | null>(() => {
+        const selectedIssue = selectedId ? progressIssues.get(selectedId) : undefined;
+        if (selectedIssue) return selectedIssue;
+        if (selectedId && practiceWriteFailures.has(selectedId)) return {taskId: selectedId};
+        const practiceFailure = practiceWriteFailures.values().next().value;
+        return [...progressIssues.values()].find(issue => !issue.blocked) ??
+            (practiceFailure ? {taskId: practiceFailure} : null);
+    }, [practiceWriteFailures, progressIssues, selectedId]);
 
     const retryProgress = useCallback(() => {
-        if (!progressIssue?.retry) return;
-        const task = allTasks.find(item => item.id === progressIssue.taskId);
-        const session = draftSessions.current.get(progressIssue.taskId);
+        if (!progressIssue || progressIssue.blocked) return;
+        const {taskId, retry} = progressIssue;
+        const task = allTasks.find(item => item.id === taskId);
+        const session = draftSessions.current.get(taskId);
         if (task && session && session.pending !== null) void persistDraft(task, session);
-        void progressIssue.retry();
-    }, [allTasks, persistDraft, progressIssue]);
+        void retry?.();
+        void persistPractice(taskId);
+    }, [allTasks, persistDraft, persistPractice, progressIssue]);
 
     const value: TaskContextValue = {
         tasks: allTasks,
@@ -1131,7 +1159,7 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         },
         learningRevision,
         hasSessionOnlyLearning: hasPendingDrafts(draftSessions.current) || pointerSessionOnly ||
-            [...progressIssues.values()].some(issue => !issue.blocked),
+            practiceWriteFailures.size > 0 || [...progressIssues.values()].some(issue => !issue.blocked),
         buildLearningBackup,
         previewLearningBackup,
         applyLearningBackup,

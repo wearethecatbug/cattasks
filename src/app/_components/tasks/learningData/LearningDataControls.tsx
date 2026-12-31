@@ -140,7 +140,7 @@ export function LearningDataControls({isOpen}: LearningDataControlsProps) {
         setPreview(null);
         setExportPreview(null);
         try {
-            const backup = await buildLearningBackup();
+            const backup = await buildLearningBackup(operation.signal);
             if (work.current !== operation) return;
             setExportPreview({...backup, excludedSessionWork: hasSessionOnlyLearning, preparation: operation});
         } catch {
