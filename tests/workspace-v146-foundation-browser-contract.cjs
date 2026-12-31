@@ -208,7 +208,7 @@ async function assertStackedTaskGrid(page, width, theme) {
   assert.ok(layout.editor.scrollWidth <= layout.editor.clientWidth + 1, `${context} editor has no inner horizontal overflow (${layout.editor.scrollWidth}/${layout.editor.clientWidth})`);
 }
 
-async function assertDiagnostics(diagnostics) {
+function assertDiagnostics(diagnostics) {
   assert.deepEqual(diagnostics.console, []);
   assert.deepEqual(diagnostics.page, []);
   assert.deepEqual(diagnostics.failed, []);
@@ -734,6 +734,15 @@ test("v146 foundation presents the genuine unavailable-catalogue fallback for an
   try {
     const diagnostics = await prepare(page, {payload: invalidCatalog, waitForEditor: false});
     await chooseTheme(page, "Khorne");
+    await page.waitForFunction(() => {
+      const root = document.querySelector("[data-cattasks-theme='khorne'][data-cattasks-page='task']");
+      const workspace = root?.querySelector("[data-cattasks-workspace-content]")?.getBoundingClientRect();
+      const bounds = root?.getBoundingClientRect();
+      // The unavailable shell may omit one or both fitting ambient bays.
+      if (!workspace || workspace.left - bounds.left < 72 || bounds.right - workspace.right < 72) return true;
+      const canvas = root.querySelector("[data-cattasks-ambient][data-ambient-theme='khorne'] canvas");
+      return canvas && getComputedStyle(canvas).visibility === "visible";
+    }, undefined, {timeout: 10_000});
     await setOwningContainerWidth(page, 834);
     await page.getByRole("heading", {name: "Tasks unavailable.", exact: true}).waitFor();
     await assertFrame(page, 834, "Khorne unavailable catalogue");

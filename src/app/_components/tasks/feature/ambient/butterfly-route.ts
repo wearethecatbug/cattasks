@@ -14,7 +14,7 @@ const cubic = (start: AmbientPoint, controlA: AmbientPoint, controlB: AmbientPoi
 
 function sideBay(geometry: AmbientGeometry, side: 'left' | 'right', extent: {x: number; y: number}): AmbientRect | undefined {
     const boundary = side === 'left' ? geometry.width * .31 : geometry.width * .69;
-    return geometry.safeZones
+    return geometry.butterfly.visibleRects
         .filter(zone => zone.width >= extent.x * 2 + 84 && zone.height >= extent.y * 2 + 112
             && zone.y + zone.height >= geometry.height * .56
             && (side === 'left' ? zone.x + zone.width <= boundary : zone.x >= boundary))
@@ -25,7 +25,7 @@ function sideBay(geometry: AmbientGeometry, side: 'left' | 'right', extent: {x: 
  * Returns a single continuous, deliberately slow route through measured side
  * bays. The middle legs are intentionally allowed underneath protected work:
  * AmbientCanvas clips this butterfly-only layer with the same measured
- * disjoint safe rectangles, so it disappears behind a panel and re-emerges
+ * disjoint butterfly rectangles, so it disappears behind a panel and re-emerges
  * from the opposite bay instead of being replaced by a separate actor.
  */
 export function createBroadButterflyRoute(geometry: AmbientGeometry, extent: {x: number; y: number}, variant: number): ButterflyRoute | null {
@@ -45,15 +45,13 @@ export function createBroadButterflyRoute(geometry: AmbientGeometry, extent: {x:
     const radius = (bay: AmbientRect) => ({x: Math.min(72, bay.width * .2), y: Math.min(42, bay.height * .12)});
     const leftRadius = radius(leftBay), rightRadius = radius(rightBay);
     const center = (bay: AmbientRect, size: {x: number; y: number}, lower: number): AmbientPoint | null => {
+        const centerX = bay.x + bay.width / 2;
         const minimumY = bay.y + extent.y + size.y + 30;
         const maximumY = bay.y + bay.height - extent.y - size.y - 30;
         // A constrained bay cannot safely contain a complete turn. Returning
         // null lets AmbientCanvas keep the actor on its measured fallback route.
-        if (minimumY > maximumY) return null;
-        return {
-            x: clamp(bay.x + bay.width / 2, bay.x + extent.x + 28, bay.x + bay.width - extent.x - 28),
-            y: clamp(lower, minimumY, maximumY),
-        };
+        if (extent.x + size.x > bay.width / 2 || minimumY > maximumY) return null;
+        return {x: centerX, y: clamp(lower, minimumY, maximumY)};
     };
     const left = center(leftBay, leftRadius, lower), right = center(rightBay, rightRadius, lower + (variant % 2 ? 8 : 42));
     if (!left || !right) return null;

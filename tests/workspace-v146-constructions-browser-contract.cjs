@@ -3,8 +3,8 @@ const test = require("node:test");
 const playwright = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 
 // Independent browser contract for the public construction chooser.  The only
-// intercepted resource is an inert catalogue: this file never presses Test or
-// Run and never executes fixture code.
+// normal interception supplies an inert catalogue. Focused ambient controls
+// also delay or fail one idle sheet. Nothing presses Test or Run.
 const baseUrl = process.env.CATTASKS_BASE_URL || "http://127.0.0.1:43950";
 const constructionStorageKey = "cattasks-header-construction";
 const widths = [320, 360, 430, 622, 623, 700, 834, 933, 1040, 1160, 1280, 1440, 1600];
@@ -62,10 +62,10 @@ async function settle(page) {
 
 async function prepare(page, payload = catalog, {waitForEditor = true} = {}) {
   const diagnostics = {console: [], page: [], failed: [], responses: [], assets: []};
-  page.on("console", message => { if (message.type() === "error") diagnostics.console.push(message.text()); });
+  page.on("console", message => { if (message.type() === "error") diagnostics.console.push({text: message.text(), url: message.location().url}); });
   page.on("pageerror", error => diagnostics.page.push(error.message));
-  page.on("requestfailed", request => diagnostics.failed.push(request.url()));
-  page.on("response", response => { if (response.status() >= 400) diagnostics.responses.push(`${response.status()} ${response.url()}`); });
+  page.on("requestfailed", request => diagnostics.failed.push(request));
+  page.on("response", response => { if (response.status() >= 400) diagnostics.responses.push(`${response.request().method()} ${response.status()} ${response.url()}`); });
   page.on("request", request => { if (request.resourceType() === "image") diagnostics.assets.push(request.url()); });
   await page.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(payload)}));
   assert.equal((await page.goto(baseUrl, {waitUntil: "domcontentloaded"}))?.status(), 200, "the isolated loopback app loads");
@@ -85,6 +85,7 @@ async function chooseTheme(page, name) {
   await themesGroup.waitFor({state: "visible", timeout: 5_000});
   await themesGroup.getByRole("button", {name, exact: true}).click();
   await page.locator(`[data-cattasks-theme='${name.toLowerCase()}']`).waitFor({state: "visible"});
+  await settleWideKhorne(page);
   await ensureConstructionGroup(page);
   await settle(page);
 }
@@ -105,6 +106,21 @@ async function closeChooser(page) {
   const trigger = page.getByRole("button", {name: /Choose theme.*current:/i});
   if ((await trigger.getAttribute("aria-expanded")) === "true") await trigger.click();
   await constructionGroup(page).waitFor({state: "hidden", timeout: 5_000});
+  await settleWideKhorne(page);
+}
+
+async function settleWideKhorne(page) {
+  // Geometry cases measure the full-width Task before editing its owner width
+  // or opening Appearance. Its two fitting bays must settle before that action.
+  await page.waitForFunction(() => {
+    const root = document.querySelector("[data-cattasks-theme='khorne'][data-cattasks-page='task']");
+    if (!root || innerWidth !== 1800 || innerHeight !== 1100 || root.querySelector("#cattasks-theme-options")) return true;
+    const workspace = root.querySelector("[data-cattasks-workspace-content]")?.getBoundingClientRect();
+    const bounds = root.getBoundingClientRect();
+    if (!workspace || workspace.left - bounds.left < 72 || bounds.right - workspace.right < 72) return true;
+    const canvas = root.querySelector("[data-cattasks-ambient][data-ambient-theme='khorne'] canvas");
+    return canvas && getComputedStyle(canvas).visibility === "visible";
+  }, undefined, {timeout: 10_000});
 }
 
 async function chooseConstructionWithKeyboard(page, name) {
@@ -248,12 +264,226 @@ async function assertVisibleV146Art(page, theme, construction) {
   return [...new Set(paths)].sort();
 }
 
-async function assertDiagnostics(diagnostics) {
-  assert.deepEqual(diagnostics.console, [], "no console errors occurred");
-  assert.deepEqual(diagnostics.page, [], "no page errors occurred");
-  assert.deepEqual(diagnostics.failed, [], "no browser request failed");
-  assert.deepEqual(diagnostics.responses, [], "no failing response occurred");
+function assertDiagnostics(diagnostics, retiredRequest) {
+  if (retiredRequest) assert.equal(diagnostics.failed.filter(request => request === retiredRequest).length, 1);
+  const failures = diagnostics.failed.filter(request => request !== retiredRequest);
+  assert.deepEqual({
+    console: diagnostics.console,
+    page: diagnostics.page,
+    failed: failures.map(request => `${request.method()} ${request.url()} ${request.failure()?.errorText}`),
+    responses: diagnostics.responses,
+  }, {console: [], page: [], failed: [], responses: []}, "no active or unexplained browser errors occurred");
 }
+
+const khorneIdleRoot = new URL("/cattasks/ambient/khorne/", baseUrl).href;
+const scorpionIdle = khorneIdleRoot + "scorpion/idle.png";
+const juggernautIdle = khorneIdleRoot + "juggernaut/idle.png";
+
+async function observeKhorne(page) {
+  const requests = [];
+  page.on("request", request => {
+    if (request.url().startsWith(khorneIdleRoot)) requests.push(request);
+  });
+  await page.addInitScript(idleUrl => {
+    localStorage.setItem("cattasks-theme", "khorne");
+    const snapshot = () => {
+      const root = document.querySelector("[data-cattasks-theme][data-cattasks-page]");
+      const canvas = root?.querySelector("[data-cattasks-ambient] canvas");
+      const content = root?.querySelector("[data-cattasks-workspace-content]")?.getBoundingClientRect();
+      const menu = root?.querySelector("#cattasks-theme-options")?.getBoundingClientRect();
+      const blocksRight = Boolean(content && menu
+        && menu.right > content.right && menu.left < innerWidth
+        && menu.bottom + 16 > (innerHeight - 88) / 2 && menu.top - 16 < (innerHeight + 88) / 2);
+      return {theme: root?.dataset.cattasksTheme, mode: root?.dataset.cattasksPage, canvas: Boolean(canvas), blocksRight};
+    };
+    window.scorpionLoads = [];
+    const fetch = window.fetch;
+    window.fetch = function(input, init) {
+      if (new URL(input instanceof Request ? input.url : input, document.baseURI).href !== idleUrl) return fetch.apply(this, arguments);
+      const load = {start: snapshot(), hasSignal: Boolean(init?.signal)};
+      window.scorpionLoads.push(load);
+      init?.signal?.addEventListener("abort", () => { load.abort = snapshot(); }, {once: true});
+      return fetch.apply(this, arguments).then(response => {
+        load.response = {status: response.status, scene: snapshot()};
+        return response;
+      });
+    };
+    // Keep the backing pixels of static renders available for side-bay sampling.
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(type, options) {
+      const attrs = type === "webgl" || type === "webgl2" ? {...options, preserveDrawingBuffer: true} : options;
+      return getContext.call(this, type, attrs);
+    };
+  }, scorpionIdle);
+  return requests;
+}
+
+async function expectKhornePaint(page, rightPainted) {
+  await page.waitForFunction(hasRight => {
+    const root = document.querySelector("[data-cattasks-theme='khorne'][data-cattasks-page='task']");
+    const canvas = root?.querySelector("[data-cattasks-ambient][data-ambient-theme='khorne'] canvas");
+    const workspace = root?.querySelector("[data-cattasks-workspace-content]")?.getBoundingClientRect();
+    if (!canvas || !workspace || getComputedStyle(canvas).visibility !== "visible") return false;
+    const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
+    if (!gl) return false;
+    const bounds = canvas.getBoundingClientRect();
+    const scale = gl.drawingBufferWidth / bounds.width;
+    const left = Math.floor((workspace.left - bounds.left) * scale);
+    const right = Math.ceil((workspace.right - bounds.left) * scale);
+    if (left < 20 || gl.drawingBufferWidth - right < 20) return false;
+    const height = Math.round(120 * gl.drawingBufferHeight / bounds.height);
+    const y = Math.floor((gl.drawingBufferHeight - height) / 2);
+    const painted = (x, width) => {
+      const pixels = new Uint8Array(width * height * 4);
+      gl.readPixels(x, y, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      let opaque = 0;
+      for (let index = 3; index < pixels.length; index += 4) if (pixels[index] >= 128) opaque += 1;
+      return opaque;
+    };
+    const leftPixels = painted(0, left);
+    const rightPixels = painted(right, gl.drawingBufferWidth - right);
+    return leftPixels > 100 && (hasRight ? rightPixels > 100 : rightPixels === 0);
+  }, rightPainted, {timeout: 10_000});
+}
+
+function assertIdleRequests(requests, juggernaut, scorpion) {
+  assert.deepEqual(requests.map(request => `${request.method()} ${request.url()}`).sort(), [
+    ...Array(juggernaut).fill(`GET ${juggernautIdle}`),
+    ...Array(scorpion).fill(`GET ${scorpionIdle}`),
+  ].sort(), "each eligible Khorne actor generation requests only its own idle sheet once");
+}
+
+const eligibleRightActor = {theme: "khorne", mode: "task", canvas: true, blocksRight: false};
+
+test("v146 Khorne retires only the delayed right actor and restores the current scene after rapid transitions", {timeout: 60_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1800, height: 1100}, reducedMotion: "no-preference"});
+  const page = await context.newPage();
+  let heldRequest;
+  let routeCompletion;
+  let routeError;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  try {
+    const requests = await observeKhorne(page);
+    await page.route(scorpionIdle, route => {
+      heldRequest = route.request();
+      routeCompletion = (async () => {
+        await gate;
+        try { await route.continue(); }
+        catch (error) { routeError = error; }
+      })();
+      return routeCompletion;
+    }, {times: 1});
+    const diagnostics = await prepare(page);
+    await page.waitForFunction(() => window.scorpionLoads.length === 1, undefined, {timeout: 10_000});
+    assert.deepEqual(await page.evaluate(() => window.scorpionLoads), [{start: eligibleRightActor, hasSignal: true}],
+      "the first right-actor request starts in the eligible closed Khorne scene");
+    assertIdleRequests(requests, 1, 1);
+    assert.ok(heldRequest, "the first Scorpion request reached the route gate");
+    assert.equal(heldRequest, requests.find(request => request.url() === scorpionIdle), "the controlled delay holds the observed Scorpion request");
+
+    await ensureConstructionGroup(page);
+    await page.waitForFunction(() => Boolean(window.scorpionLoads[0]?.abort), undefined, {timeout: 10_000});
+    const retiredLoad = {start: eligibleRightActor, hasSignal: true, abort: {...eligibleRightActor, blocksRight: true}};
+    assert.deepEqual(await page.evaluate(() => window.scorpionLoads), [retiredLoad],
+      "Appearance overlaps the right bay and retires the pending load while Khorne still owns Task");
+    await expectKhornePaint(page, false);
+
+    // Prove retirement while the response is held. Chromium's network event
+    // may already be recorded or arrive as the interception is released.
+    const failed = diagnostics.failed.includes(heldRequest)
+      ? Promise.resolve()
+      : page.waitForEvent("requestfailed", {predicate: request => request === heldRequest, timeout: 10_000});
+    release();
+    await Promise.all([routeCompletion, failed]);
+    assert.ifError(routeError);
+    assert.equal(heldRequest.failure()?.errorText, "net::ERR_ABORTED", "the exact pending right request was cancelled");
+    assert.deepEqual(diagnostics.failed.map(request => request === heldRequest), [true], "exactly one failed transfer belongs to the retired actor");
+    await settle(page);
+    await expectKhornePaint(page, false);
+    assert.deepEqual(await page.evaluate(() => window.scorpionLoads), [retiredLoad], "releasing the old interception delivers no response to the retired generation");
+    assertIdleRequests(requests, 1, 1);
+
+    await closeChooser(page);
+    await expectKhornePaint(page, true);
+    assertIdleRequests(requests, 1, 2);
+    assert.deepEqual(await page.evaluate(() => window.scorpionLoads[1]), {
+      start: eligibleRightActor, hasSignal: true, response: {status: 200, scene: eligibleRightActor},
+    },
+      "closing Appearance creates a fresh live right-actor generation");
+
+    await page.setViewportSize({width: 834, height: 900});
+    const canvas = page.locator("[data-cattasks-ambient] canvas");
+    await canvas.waitFor({state: "detached", timeout: 10_000});
+    for (const theme of ["Nurgle", "Khorne"]) {
+      await chooseTheme(page, theme);
+      await closeChooser(page);
+      await page.getByRole("button", {name: "All tasks", exact: true}).click();
+      await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor();
+      assert.equal(await canvas.count(), 0, theme + " catalogue owns no stale Task canvas");
+      await page.getByRole("button", {name: "Back to task", exact: true}).click();
+      await page.getByRole("heading", {name: "Short", exact: true}).waitFor();
+      await settle(page);
+      assert.equal(await canvas.count(), 0, theme + " compact Task owns no stale wide canvas");
+    }
+    assertIdleRequests(requests, 1, 2);
+    await page.setViewportSize({width: 1800, height: 1100});
+    await expectKhornePaint(page, true);
+    assertIdleRequests(requests, 2, 3);
+    assertDiagnostics(diagnostics, heldRequest);
+  } finally {
+    release();
+    await routeCompletion;
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("v146 Khorne diagnoses one failed active Scorpion sheet and retains its painted sibling", {timeout: 45_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1800, height: 1100}, reducedMotion: "no-preference"});
+  const page = await context.newPage();
+  try {
+    const requests = await observeKhorne(page);
+    let injected = 0;
+    await page.route(scorpionIdle, route => {
+      if (route.request().method() !== "GET") return route.fallback();
+      injected += 1;
+      return route.fulfill({status: 503, contentType: "text/plain", body: "Controlled active idle-sheet failure"});
+    }, {times: 1});
+    const diagnostics = await prepare(page);
+    await expectKhornePaint(page, false);
+    assert.equal(injected, 1, "the active HTTP control was exercised exactly once");
+    assertIdleRequests(requests, 1, 1);
+    const loads = await page.evaluate(() => window.scorpionLoads);
+    assert.equal(loads.length, 1, "the failure belongs to the one observed right-actor generation");
+    assert.deepEqual(loads[0].start, eligibleRightActor, "the right actor was needed at request start");
+    assert.deepEqual(loads[0].response, {status: 503, scene: eligibleRightActor}, "the right actor was still needed when the failure arrived");
+    if (loads[0].abort) assert.deepEqual(loads[0].abort, eligibleRightActor, "failure cleanup does not establish actor retirement");
+    assert.throws(() => assertDiagnostics(diagnostics), error => {
+      assert.equal(error.code, "ERR_ASSERTION");
+      const {failed, ...reports} = error.actual;
+      assert.deepEqual(reports, {
+        console: [{text: "Failed to load resource: the server responded with a status of 503 (Service Unavailable)", url: scorpionIdle}],
+        page: [],
+        responses: [`GET 503 ${scorpionIdle}`],
+      }, "strict diagnostics reject exactly the targeted active resource failure");
+      // The HTTP error is decisive. Chromium can also report the exact failed
+      // body transfer when the active actor aborts during its error cleanup.
+      assert.ok(failed.length <= 1);
+      if (failed.length) {
+        assert.equal(diagnostics.failed[0], requests.find(request => request.url() === scorpionIdle));
+        assert.deepEqual(failed, [`GET ${scorpionIdle} net::ERR_ABORTED`]);
+      }
+      return true;
+    });
+    await page.getByRole("heading", {name: "Short", exact: true}).waitFor({state: "visible"});
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
 
 test("v146 construction overlap helper distinguishes Playwright boxes", () => {
   assert.equal(intersects({x: 10, y: 10, width: 20, height: 20}, {x: 25, y: 20, width: 20, height: 20}), true, "known overlapping Playwright bounding boxes intersect");
