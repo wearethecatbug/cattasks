@@ -742,6 +742,41 @@ async function turnOffPetMotion(page) {
   await chooser.click();
 }
 
+async function waitForStaticPosePaint(page, pose) {
+  const deadline = performance.now() + 5_000;
+  do {
+    const paint = await compositedPaintBounds(page, pose);
+    if (paint.opaque > 16) return;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  } while (performance.now() < deadline);
+  assert.fail("the visible pet layer did not paint substantial connected artwork within 5 seconds");
+}
+
+async function assertCompleteStaticPose(page, strip, pose, box, stripBox, paint) {
+  const viewport = page.viewportSize();
+  assert.ok(viewport && box.x >= 0 && box.y >= 0 && box.x + box.width <= viewport.width && box.y + box.height <= viewport.height,
+    "the viewport contains the full pose rectangle for the unclipped comparison");
+
+  // Remove only the strip's overflow clip so the pose keeps its sprite crop and placement.
+  const priorStyle = await strip.getAttribute("style");
+  try {
+    await strip.evaluate(element => element.style.setProperty("overflow", "visible", "important"));
+    assert.deepEqual(await strip.boundingBox(), stripBox, "unclipping does not move or resize the strip");
+    assert.deepEqual(await pose.boundingBox(), box, "unclipping does not move or resize the pet layer");
+    const full = await compositedPaintBounds(page, pose);
+    assert.ok(full.opaque > 16, "the unclipped reference contains substantial connected artwork");
+    assert.deepEqual(paint, full, "the strip clip preserves the full painted pet silhouette and coverage");
+    assert.ok(box.x + full.left >= stripBox.x - 1 && box.x + full.right <= stripBox.x + stripBox.width + 1 &&
+      box.y + full.top >= stripBox.y - 1 && box.y + full.bottom <= stripBox.y + stripBox.height + 1,
+    "the complete painted pet silhouette fits inside the strip even if its transparent padding extends beyond it");
+  } finally {
+    await strip.evaluate((element, style) => {
+      if (style === null) element.removeAttribute("style");
+      else element.setAttribute("style", style);
+    }, priorStyle);
+  }
+}
+
 for (const theme of [...capybaraThemes, "khorne", "tzeentch"]) {
   for (const reducedMotion of ["no-preference", "reduce"]) {
     const mode = reducedMotion === "reduce" ? "OS reduced motion" : "Motion off";
@@ -760,6 +795,7 @@ for (const theme of [...capybaraThemes, "khorne", "tzeentch"]) {
           await pose.waitFor({state: "visible", timeout: 3_000});
           assert.equal(await pose.count(), 1, "the compact strip shows one stationary pet pose");
           assert.equal(await pose.evaluate(node => Boolean(node.closest("[aria-hidden='true']"))), true, "decorative artwork does not add an accessible control");
+          await waitForStaticPosePaint(page, pose);
           const box = await pose.boundingBox();
           const stripBox = await strip.boundingBox();
           assert.ok(box && stripBox, "the pet pose and strip have observable compositor rectangles");
@@ -767,9 +803,7 @@ for (const theme of [...capybaraThemes, "khorne", "tzeentch"]) {
           await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 500);
           const paint = await compositedPaintBounds(page, pose);
           assert.ok(paint.opaque > 16, "the identified pet layer contributes connected rendered artwork");
-          assert.ok(box.x + paint.left >= stripBox.x - 1 && box.x + paint.right <= stripBox.x + stripBox.width + 1 &&
-            box.y + paint.top >= stripBox.y - 1 && box.y + paint.bottom <= stripBox.y + stripBox.height + 1,
-            "the painted pet silhouette fits inside the strip even if its transparent padding extends beyond it");
+          await assertCompleteStaticPose(page, strip, pose, box, stripBox, paint);
           await page.clock.runFor(500);
           assert.deepEqual(await pose.boundingBox(), box, "the pose does not travel as browser time advances");
           const settled = await compositedPaintBounds(page, pose);
