@@ -1,8 +1,8 @@
 import type {TaskDefinition} from '../catalog/taskCatalog';
-import {TASK_TOPICS} from '../catalog/taskCatalogueRows';
+import type {AuthoredTaskTopic} from '../catalog/taskTopics';
 
-export const CUSTOM_TASK_TOPICS = TASK_TOPICS;
-export type CustomTaskTopic = (typeof CUSTOM_TASK_TOPICS)[number];
+export {TASK_TOPICS as CUSTOM_TASK_TOPICS} from '../catalog/taskTopics';
+export type CustomTaskTopic = AuthoredTaskTopic;
 export type CustomTaskRecord = TaskDefinition & { readonly topic?: CustomTaskTopic };
 export type CustomTaskResult =
     | { readonly ok: true; readonly tasks: readonly CustomTaskRecord[] }

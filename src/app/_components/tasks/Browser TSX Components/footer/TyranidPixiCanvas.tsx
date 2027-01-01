@@ -5,8 +5,21 @@ import type {AccessibilitySystemOptions} from 'pixi.js';
 import type {TyranidActor as TyranidActorInstance, TyranidAnimation, TyranidSnapshot} from '../../feature/pixi/petstrip/TyranidActor';
 import styles from './PetStrip.module.css';
 
-type Travel = {from: number; startedAt: number; duration: number} | null;
-type Props = {eligibilityRef: MutableRefObject<boolean>; trackRef: RefObject<HTMLSpanElement | null>; position: number; biteTarget: number | null; direction: 'left' | 'right'; state: TyranidAnimation; stateStartedAt: number | null; travel: Travel};
+export type PetDirection = TyranidSnapshot['direction'];
+// The departure (from) is a percentage of track width. startedAt comes from
+// performance.now(), and duration is in milliseconds.
+export type TyranidTravel = {readonly from: number; readonly startedAt: number; readonly duration: number};
+
+type Props = {
+    eligibilityRef: MutableRefObject<boolean>;
+    trackRef: RefObject<HTMLSpanElement | null>;
+    position: number;
+    biteTarget: number | null;
+    direction: PetDirection;
+    state: TyranidAnimation;
+    stateStartedAt: number | null;
+    travel: TyranidTravel | null;
+};
 type Pixi = typeof import('pixi.js');
 const ATLAS = '/cattasks/themes/shared/tyranid/tyranid-all-actions-v3.png';
 const X = [0, 194, 387, 580, 774, 968], Y = [0, 194, 387, 581, 774, 968, 1161];
@@ -14,7 +27,7 @@ const WIDTH = [194, 193, 193, 194, 194, 193], HEIGHT = [194, 193, 194, 193, 194,
 const ORIGIN: Record<number, number> = {0: 157, 1: 157, 2: 157, 6: 159, 7: 159, 8: 159, 10: 159, 11: 159, 12: 152, 13: 152, 14: 152, 15: 152, 16: 152, 17: 152, 18: 146, 19: 147, 20: 146, 21: 145, 22: 146, 23: 146, 24: 136, 25: 136, 26: 136, 27: 136, 28: 136, 29: 136, 36: 109, 37: 109, 41: 109};
 export const TYRANID_BITE_OFFSET_PX = 30;
 
-export function projectTyranidBitePosition(target: number | null, direction: 'left' | 'right', trackWidth: number, fallback: number): number {
+export function projectTyranidBitePosition(target: number | null, direction: PetDirection, trackWidth: number, fallback: number): number {
     if (target === null) return fallback;
     return target + (direction === 'right' ? -1 : 1) * TYRANID_BITE_OFFSET_PX / Math.max(trackWidth, 1) * 100;
 }

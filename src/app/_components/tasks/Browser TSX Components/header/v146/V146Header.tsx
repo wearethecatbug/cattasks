@@ -3,17 +3,16 @@
 import {useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefCallback, type RefObject} from 'react';
 import {getWorkspaceHeaderLayouts} from './pure/workspace/header-placement.mjs';
 import {renderHeaderArtwork, resolveHeaderAsset} from './header-artwork';
-import {getIndustrialTaskTextLayout} from './themed-layout';
-import type {WarhammerTheme} from '../../taskDashboard/CatTasksTheme';
+import {getIndustrialTaskTextLayout, type V146Style, type V146Theme} from './themed-layout';
 
-export type V146Construction = 'industrial' | 'gothic' | 'armor';
-export type V146Theme = WarhammerTheme;
+export type {V146Style as V146Construction, V146Theme} from './themed-layout';
 
+type V146HeaderMode = 'task' | 'catalogue';
 type Props = {
     readonly width: number;
-    readonly construction: V146Construction;
+    readonly construction: V146Style;
     readonly theme: V146Theme;
-    readonly mode: 'task' | 'catalogue';
+    readonly mode: V146HeaderMode;
     readonly title: string;
     readonly taskNumber?: number;
     readonly onBack: () => void;
@@ -46,7 +45,7 @@ const supportRailStyle = (asset: string): CSSProperties => ({
     boxShadow: 'inset 0 1px var(--v146-support-rail-highlight, rgb(255 237 177 / .32)), inset 0 -3px var(--v146-support-rail-shadow, rgb(0 0 0 / .56)), 0 -1px 4px rgb(0 0 0 / .38)'
 });
 
-const tzeentchBackPaintWidth = (mode: Props['mode'], width: number, naturalWidth: number): number => {
+const tzeentchBackPaintWidth = (mode: V146HeaderMode, width: number, naturalWidth: number): number => {
     if (mode === 'task') return width >= 1200 ? Math.min(naturalWidth, 172) : naturalWidth;
     if (width <= 414) return 113;
     if (width <= 808) return 113 + (width - 414) * 41 / 394;
@@ -54,7 +53,7 @@ const tzeentchBackPaintWidth = (mode: Props['mode'], width: number, naturalWidth
     return 187;
 };
 
-const tzeentchBackPaintHeight = (mode: Props['mode'], width: number, naturalHeight: number): number =>
+const tzeentchBackPaintHeight = (mode: V146HeaderMode, width: number, naturalHeight: number): number =>
     mode === 'task' && width >= 1200 ? Math.min(naturalHeight, 52) : mode === 'catalogue' && width >= 1200 ? Math.min(naturalHeight, 56) : naturalHeight;
 
 /** Decorative SVG receives only enum/numeric data. All user-visible text stays React text. */

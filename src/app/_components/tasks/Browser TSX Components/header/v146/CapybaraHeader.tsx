@@ -1,12 +1,16 @@
 'use client';
 
 import {useLayoutEffect, useRef} from 'react';
-import type {CSSProperties, RefObject} from 'react';
+import type {CSSProperties} from 'react';
 import {useTaskNavigation} from '../../../context/TaskProvider';
+import type {DashboardHeaderNavigation} from '../dashboardHeaderNavigation';
 import styles from './CapybaraHeader.module.css';
 import {getCapybaraLayout} from './capybara-layout';
 
-type Props = { readonly className?: string; readonly isAllTasksOpen: boolean; readonly onAllTasks: () => void; readonly onBack: () => void; readonly allTasksButtonRef: RefObject<HTMLButtonElement | null>; readonly workspaceWidth: number; };
+type Props = DashboardHeaderNavigation & {
+    readonly className?: string;
+    readonly workspaceWidth: number;
+};
 
 const px = (value: number) => `${value}px`;
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
@@ -103,7 +107,7 @@ export default function CapybaraHeader({className, isAllTasksOpen, onAllTasks, o
     const backLabel = isAllTasksOpen ? 'Back to task' : 'All tasks';
     return <header className={`${styles.header} ${className ?? ''}`} style={css} data-cattasks-header="capybara" data-capybara-compact={layout.compact}>
         <div className={styles.shelf} data-cato-sleep-support="shelf" aria-hidden="true"><span className={styles.bracketLeft} style={{width: px(layout.bracketWidth)}}/><span className={styles.bracketRight} style={{width: px(layout.bracketWidth)}}/></div>
-        <button ref={allTasksButtonRef} type="button" className={styles.back} style={placed(layout.back)} onClick={isAllTasksOpen ? onBack : onAllTasks} aria-label={backLabel}><span aria-hidden="true">←</span><span>{layout.back[2] < 120 ? (isAllTasksOpen ? 'Back' : layout.back[2] < 85 ? 'Tasks' : 'All tasks') : backLabel}</span></button>
+        <button ref={isAllTasksOpen ? undefined : allTasksButtonRef} type="button" className={styles.back} style={placed(layout.back)} onClick={isAllTasksOpen ? onBack : onAllTasks} aria-label={backLabel}><span aria-hidden="true">←</span><span>{layout.back[2] < 120 ? (isAllTasksOpen ? 'Back' : layout.back[2] < 85 ? 'Tasks' : 'All tasks') : backLabel}</span></button>
         <p className={styles.number} data-v146-task-number style={placed(layout.number)} hidden={isAllTasksOpen}>Task {String(selectedTask?.ordinal ?? 1).padStart(2, '0')}</p>
         <h1 ref={titleRef} className={styles.title} style={placed(layout.title)} title={title}>{title}</h1>
         {!isAllTasksOpen && <>

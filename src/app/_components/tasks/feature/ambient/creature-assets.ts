@@ -1,4 +1,6 @@
-export type CreatureTheme = 'nurgle' | 'khorne' | 'tzeentch' | 'slaanesh';
+import type {WarhammerTheme} from '@/app/_components/tasks/Browser TSX Components/taskDashboard/CatTasksTheme';
+
+export type CreatureTheme = WarhammerTheme;
 
 export type CreatureClipSpec = {
     url: string;

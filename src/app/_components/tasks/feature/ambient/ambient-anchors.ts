@@ -141,3 +141,50 @@ export function deriveAmbientGeometry({width, height, page, protectedRects, land
     const butterfly = {viewport, excludedRects, visibleRects: visibleRects(viewport, excludedRects)};
     return {width, height, page, protectedRects, safeZones, butterfly, landings};
 }
+
+export type AmbientSize = Readonly<{halfWidth: number; halfHeight: number}>;
+export const LIGHT_INSECT_MAX_ROTATION = .12;
+export const smoothstep = (value: number) => value * value * (3 - 2 * value);
+
+export function bankedExtents(halfWidth: number, halfHeight: number) {
+    const cosine = Math.cos(LIGHT_INSECT_MAX_ROTATION), sine = Math.sin(LIGHT_INSECT_MAX_ROTATION);
+    return {x: cosine * halfWidth + sine * halfHeight, y: sine * halfWidth + cosine * halfHeight};
+}
+
+export function cubicPoint(start: AmbientPoint, controlA: AmbientPoint, controlB: AmbientPoint, end: AmbientPoint, progress: number): AmbientPoint {
+    const inverse = 1 - progress;
+    return {
+        x: inverse ** 3 * start.x + 3 * inverse ** 2 * progress * controlA.x + 3 * inverse * progress ** 2 * controlB.x + progress ** 3 * end.x,
+        y: inverse ** 3 * start.y + 3 * inverse ** 2 * progress * controlA.y + 3 * inverse * progress ** 2 * controlB.y + progress ** 3 * end.y,
+    };
+}
+export function cubicDerivative(start: AmbientPoint, controlA: AmbientPoint, controlB: AmbientPoint, end: AmbientPoint, progress: number): AmbientPoint {
+    const inverse = 1 - progress;
+    return {
+        x: 3 * inverse ** 2 * (controlA.x - start.x) + 6 * inverse * progress * (controlB.x - controlA.x) + 3 * progress ** 2 * (end.x - controlB.x),
+        y: 3 * inverse ** 2 * (controlA.y - start.y) + 6 * inverse * progress * (controlB.y - controlA.y) + 3 * progress ** 2 * (end.y - controlB.y),
+    };
+}
+export function safeHull(points: readonly AmbientPoint[], extent: AmbientPoint, geometry: AmbientGeometry) {
+    const xs = points.map(point => point.x), ys = points.map(point => point.y);
+    const hull = {x: Math.min(...xs) - extent.x, y: Math.min(...ys) - extent.y, width: Math.max(...xs) - Math.min(...xs) + extent.x * 2, height: Math.max(...ys) - Math.min(...ys) + extent.y * 2};
+    const viewport = {x: 8, y: 8, width: geometry.width - 16, height: geometry.height - 16};
+    return hull.x >= viewport.x && hull.y >= viewport.y && hull.x + hull.width <= viewport.x + viewport.width && hull.y + hull.height <= viewport.y + viewport.height
+        && !geometry.protectedRects.some(rect => overlap(hull, {x: rect.x - 12, y: rect.y - 12, width: rect.width + 24, height: rect.height + 24}));
+}
+function splitCubic(points: readonly AmbientPoint[]) {
+    const midpoint = (left: AmbientPoint, right: AmbientPoint): AmbientPoint => ({x: (left.x + right.x) / 2, y: (left.y + right.y) / 2});
+    const ab = midpoint(points[0], points[1]), bc = midpoint(points[1], points[2]), cd = midpoint(points[2], points[3]);
+    const abc = midpoint(ab, bc), bcd = midpoint(bc, cd), center = midpoint(abc, bcd);
+    return [[points[0], ab, abc, center], [center, bcd, cd, points[3]]] as const;
+}
+// Check a conservative bounding box around the cubic and the actor extent.
+// Subdivide an unsafe box and reject the route if it is still unsafe at the depth limit.
+export function safeCurve(points: readonly AmbientPoint[], extent: AmbientPoint, geometry: AmbientGeometry, depth = 0): boolean {
+    if (!safeHull(points, extent, geometry)) {
+        if (depth >= 5) return false;
+        const [left, right] = splitCubic(points);
+        return safeCurve(left, extent, geometry, depth + 1) && safeCurve(right, extent, geometry, depth + 1);
+    }
+    return true;
+}

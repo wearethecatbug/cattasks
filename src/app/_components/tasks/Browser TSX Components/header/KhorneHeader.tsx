@@ -4,14 +4,11 @@ import type {RefCallback, RefObject} from 'react';
 import {useTaskNavigation} from '../../context/TaskProvider';
 import styles from './KhorneHeader.module.css';
 import type {WarhammerTheme} from '../taskDashboard/CatTasksTheme';
+import type {DashboardHeaderNavigation} from './dashboardHeaderNavigation';
 import V146Header, {type V146Construction} from './v146/V146Header';
 
-type KhorneDashboardHeaderProps = {
+type KhorneDashboardHeaderProps = DashboardHeaderNavigation & {
     readonly className?: string;
-    readonly isAllTasksOpen: boolean;
-    readonly onAllTasks: () => void;
-    readonly onBack: () => void;
-    readonly allTasksButtonRef: RefObject<HTMLButtonElement | null>;
     readonly theme?: WarhammerTheme;
     readonly construction?: V146Construction;
     readonly workspaceWidth?: number;
@@ -55,7 +52,7 @@ export function KhorneDashboardHeader({className, isAllTasksOpen, onAllTasks, on
                 : 'Loading tasks…';
 
     return <div className={`${styles.dashboardShell} ${isAllTasksOpen ? styles.catalogueDashboardShell : ''} ${className ?? ''}`} data-cattasks-v146-shell="" data-warhammer-variant={theme}>
-        <V146Header width={workspaceWidth} construction={construction} theme={theme} mode={isAllTasksOpen ? 'catalogue' : 'task'} title={title} taskNumber={selectedTask?.ordinal} onBack={isAllTasksOpen ? onBack : onAllTasks} onPrevious={selectPreviousTask} onNext={selectNextTask} previousDisabled={previousTaskDisabled} nextDisabled={nextTaskDisabled} backButtonRef={allTasksButtonRef} appearanceHostRef={appearanceHostRef}/>
+        <V146Header width={workspaceWidth} construction={construction} theme={theme} mode={isAllTasksOpen ? 'catalogue' : 'task'} title={title} taskNumber={selectedTask?.ordinal} onBack={isAllTasksOpen ? onBack : onAllTasks} onPrevious={selectPreviousTask} onNext={selectNextTask} previousDisabled={previousTaskDisabled} nextDisabled={nextTaskDisabled} backButtonRef={isAllTasksOpen ? undefined : allTasksButtonRef} appearanceHostRef={appearanceHostRef}/>
     </div>;
 }
 

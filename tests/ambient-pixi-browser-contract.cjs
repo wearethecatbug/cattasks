@@ -2168,8 +2168,8 @@ async function observeCatbeetleSheets(page, delayedPath) {
     const beeUploadCanvases = new WeakSet();
     let release;
     const delayedDecode = new Promise(resolve => { release = resolve; });
-    const started = [], decoded = [], uploads = [];
-    window.__ambientCatbeetleSheets = {started, decoded, uploads, release, beeUploadCanvases};
+    const started = [], decoded = [], uploads = [], closed = [];
+    window.__ambientCatbeetleSheets = {started, decoded, uploads, closed, release, beeUploadCanvases};
     const blob = Response.prototype.blob;
     Response.prototype.blob = async function () {
       const result = await blob.call(this);
@@ -2192,24 +2192,33 @@ async function observeCatbeetleSheets(page, delayedPath) {
       if (path === delayedPath) await delayedDecode;
       return result;
     };
-    if (delayedPath) for (const prototype of [WebGLRenderingContext.prototype, WebGL2RenderingContext.prototype]) {
-      for (const name of ["texImage2D", "texSubImage2D"]) {
-        const original = prototype[name];
-        prototype[name] = function (...args) {
-          const host = this.canvas?.closest?.("[data-cattasks-ambient]");
-          if (host) for (const value of args) {
-            const path = pathsByBitmap.get(value);
-            if (path === beeAtlasPath) beeUploadCanvases.add(this.canvas);
-            if (path) uploads.push({path, theme: host.getAttribute("data-ambient-theme")});
-          }
-          return original.apply(this, args);
-        };
+    if (delayedPath) {
+      const close = ImageBitmap.prototype.close;
+      ImageBitmap.prototype.close = function (...args) {
+        const result = close.apply(this, args);
+        const path = pathsByBitmap.get(this);
+        if (path) closed.push(path);
+        return result;
+      };
+      for (const prototype of [WebGLRenderingContext.prototype, WebGL2RenderingContext.prototype]) {
+        for (const name of ["texImage2D", "texSubImage2D"]) {
+          const original = prototype[name];
+          prototype[name] = function (...args) {
+            const host = this.canvas?.closest?.("[data-cattasks-ambient]");
+            if (host) for (const value of args) {
+              const path = pathsByBitmap.get(value);
+              if (path === beeAtlasPath) beeUploadCanvases.add(this.canvas);
+              if (path) uploads.push({path, theme: host.getAttribute("data-ambient-theme")});
+            }
+            return original.apply(this, args);
+          };
+        }
       }
     }
   }, {watched, delayedPath, beeAtlasPath});
   return async () => ({requests: [...requests], ...await page.evaluate(() => {
-    const {started, decoded, uploads} = window.__ambientCatbeetleSheets;
-    return {started, decoded, uploads};
+    const {started, decoded, uploads, closed} = window.__ambientCatbeetleSheets;
+    return {started, decoded, uploads, closed};
   })});
 }
 
@@ -2436,13 +2445,18 @@ test("a delayed catbeetle bitmap stays out of the new ambient scene after a shri
       }, heldPath, {timeout: 10_000});
       const held = await readSheets();
       assert.equal(held.requests.filter(request => request.method === "GET" && request.path === heldPath).length, 1, "the real wide Light scene requests the exact held catbeetle sheet once");
+      assert.equal(held.decoded.filter(path => path === heldPath).length, 1, "the controlled decoder has produced exactly one real bitmap for the held sheet");
+      assert.ok(!held.closed.includes(heldPath), "the held bitmap has not been closed before it is released to the renderer");
       assert.ok(!held.uploads.some(({path}) => path === heldPath), "the delayed real bitmap has not reached the GPU upload boundary");
+      const canvas = await page.locator("[data-cattasks-ambient] canvas").elementHandle();
+      assert.ok(canvas, "the wide Light renderer has a connected canvas before the handoff");
 
       await page.setViewportSize({width: 390, height: 900});
       await page.waitForFunction(() => document.querySelector("[data-cattasks-ambient] canvas")?.width === 390);
       await chooseTheme(page, "Dark");
       await expectAmbient(page, "dark", "running");
       await page.evaluate(() => window.__ambientCatbeetleSheets.release());
+      await page.waitForFunction(path => window.__ambientCatbeetleSheets.closed.includes(path), heldPath, {timeout: 10_000});
       await settle(page);
       assert.equal((await ambientSurface(page)).theme, "dark", "settling stale work leaves the new Dark ambient scene current");
       assert.equal(catbeetleCandidates(await renderedAmbientFrame(page)).length, 0, "the new Dark scene paints without a late Light catbeetle");
@@ -2457,7 +2471,25 @@ test("a delayed catbeetle bitmap stays out of the new ambient scene after a shri
       report.diagnostic(JSON.stringify({phase: "stale wide Light work after Dark and compact Light", before: afterThemeChange, after: compact}));
       assert.deepEqual(catbeetleRequests(compact), catbeetleRequests(afterThemeChange), "returning to compact Light starts no new catbeetle request after the handoff");
       assert.deepEqual(catbeetleDecodes(compact), catbeetleDecodes(afterThemeChange), "returning to compact Light starts no new catbeetle decode after the handoff");
+      assert.deepEqual(compact.closed.filter(path => path === heldPath), [heldPath], "the single stale bitmap is closed exactly once after release");
       assert.deepEqual(compact.uploads.filter(({path}) => path === heldPath), [], "the released wide bitmap is never uploaded by either compact scene");
+      assert.equal((await ambientSurface(page)).canvasCount, 1, "the compact theme handoff retains one renderer canvas");
+      assert.equal(await canvas.evaluate(element => element.isConnected && element === document.querySelector("[data-cattasks-ambient] canvas")), true, "compact Light uses the original renderer canvas after the Dark handoff");
+      assert.equal(compact.decoded.filter(path => path === beeAtlasPath).length, 1, "the compatible resize and theme handoff retain the original ready bee bitmap");
+      assert.ok(!compact.closed.includes(beeAtlasPath), "the ready bee bitmap stays open while its renderer is reused");
+
+      // Compact Khorne makes the live renderer ineligible without unloading
+      // the document, so the teardown remains directly observable.
+      await chooseTheme(page, "Khorne");
+      await expectAmbient(page, "khorne", "paused");
+      await page.locator("[data-cattasks-ambient] canvas").waitFor({state: "detached", timeout: 10_000});
+      await page.waitForFunction(path => window.__ambientCatbeetleSheets.closed.includes(path), beeAtlasPath, {timeout: 10_000});
+      await settle(page);
+      const retired = await readSheets();
+      assert.equal(await canvas.evaluate(element => element.isConnected), false, "the original canvas detaches when the renderer becomes ineligible");
+      assert.equal((await ambientSurface(page)).canvasCount, 0, "the ineligible theme does not attach a replacement canvas");
+      assert.deepEqual(retired.closed.filter(path => path === beeAtlasPath), [beeAtlasPath], "renderer teardown closes the previously uploaded bee bitmap exactly once");
+      assert.deepEqual(retired.closed.filter(path => path === heldPath), [heldPath], "renderer teardown does not close the already-discarded catbeetle bitmap again");
       assertDiagnostics(diagnostics);
     } finally { await context.close(); }
   } finally { await browser.close(); }
