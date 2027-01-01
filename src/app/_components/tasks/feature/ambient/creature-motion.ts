@@ -98,10 +98,12 @@ export class CreatureMotion {
     private policySlots: readonly AmbientRect[] = [];
     private expectedLoads = 0;
     private settledLoads = 0;
+    private visibleAssetChanged = false;
 
     constructor(private readonly pixi: Pixi, private readonly layer: Container, private readonly renderWhenIdle: () => void) {}
 
     sync(theme: string, geometry: AmbientGeometry, enabled: boolean, policy?: ChaosRenderPolicy) {
+        this.visibleAssetChanged = false;
         this.geometry = geometry;
         const creatureTheme = theme === 'nurgle' || theme === 'khorne' || theme === 'tzeentch' || theme === 'slaanesh' ? theme : null;
         if (!creatureTheme) { this.clear(); return; }
@@ -134,15 +136,27 @@ export class CreatureMotion {
         this.refreshLoadState();
     }
 
-    update(dt: number) {
+    update(dt: number): boolean {
+        // A delayed idle sheet can change the canvas even when no moving
+        // actor is available to advance a frame.
+        let changed = this.visibleAssetChanged;
+        this.visibleAssetChanged = false;
         for (const actor of this.actors) {
             if (actor.disposed || actor.failed || !actor.current || actor.static) continue;
-            if (!this.slotIsCurrent(actor)) { this.hide(actor); continue; }
+            if (!this.slotIsCurrent(actor)) {
+                changed = actor.node.visible || changed;
+                this.hide(actor);
+                continue;
+            }
             actor.actionElapsed += dt;
             const clip = actor.current.spec;
             const frame = Math.floor(actor.actionElapsed * clip.fps) % clip.frameCount;
-            actor.body.gotoAndStop(frame);
+            if (frame !== actor.body.currentFrame) {
+                actor.body.gotoAndStop(frame);
+                changed = actor.node.visible || changed;
+            }
         }
+        return changed;
     }
 
     destroy() { this.clear(); this.layer.destroy({children: true}); }
@@ -210,7 +224,10 @@ export class CreatureMotion {
             actor.body.anchor.set(clip.spec.anchor[0], clip.spec.anchor[1]);
             actor.body.textures = [...clip.frames]; actor.body.loop = false; actor.body.gotoAndStop(0);
             actor.body.scale.x = actor.facing === 'right' ? -1 : 1;
-            if (this.slotIsCurrent(actor)) actor.node.visible = true;
+            if (this.slotIsCurrent(actor)) {
+                actor.node.visible = true;
+                this.visibleAssetChanged = true;
+            }
             this.settleLoad(actor);
         });
     }

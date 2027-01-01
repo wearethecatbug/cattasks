@@ -37,6 +37,13 @@ function getTravelDuration(from: number, to: number, trackWidth: number): number
     return Math.max(480, Math.round(visualDistance / 0.28), Math.round(logicalDistance * 17.5));
 }
 
+function getStaticStatus(state: PetState, status: string): string {
+    if (status === 'Food appeared' || state === 'running') return 'Food added';
+    // A delayed pile can update the last event during the next meal.
+    if (state === 'eating') return 'Pet is eating';
+    return status;
+}
+
 export default function PetStrip() {
     const {theme, motionEnabled} = useCatTasksTheme();
     const usesTyranid = isWarhammerTheme(theme);
@@ -59,6 +66,7 @@ export default function PetStrip() {
     const [isStripVisible, setIsStripVisible] = useState(false);
     const [isDocumentVisible, setIsDocumentVisible] = useState(true);
     const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
+    const motionPaused = !motionEnabled || prefersReducedMotion;
     const stripRef = useRef<HTMLElement | null>(null);
     const trackRef = useRef<HTMLSpanElement | null>(null);
     const dogRef = useRef<HTMLSpanElement | null>(null);
@@ -74,9 +82,16 @@ export default function PetStrip() {
     const sleepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const usesTyranidRef = useRef(usesTyranid);
     const activeMealUsesTyranidRef = useRef<boolean | null>(null);
-    const reducedMotionRef = useRef(false);
+    const motionPausedRef = useRef(motionPaused);
     const stripIntersectionRef = useRef(false);
     useLayoutEffect(() => { usesTyranidRef.current = usesTyranid; }, [usesTyranid]);
+    useLayoutEffect(() => {
+        motionPausedRef.current = motionPaused;
+        if (motionPaused) {
+            // Settle the effect while the meal and puddle keep their deadlines.
+            setAcidEffects((current) => current.some((acid) => acid.phase !== 5) ? current.map((acid) => ({...acid, phase: 5})) : current);
+        }
+    }, [motionPaused]);
 
     const setProjectionState = (usesTyranidProjection: boolean, state: PetState) => {
         if (usesTyranidProjection) setTyranidState(state);
@@ -198,12 +213,13 @@ export default function PetStrip() {
                     setTyranidStateStartedAt(performance.now());
                     setProjectionStatus(true, 'Tyranid releases acid');
                     setTyranidTravel(null);
-                    setAcidEffects((current) => [...current, {id: target.id, position: acidPosition, phase: reducedMotionRef.current ? 2 : 0}]);
-                    if (!reducedMotionRef.current) {
+                    const animateAcid = !motionPausedRef.current;
+                    setAcidEffects((current) => [...current, {id: target.id, position: acidPosition, phase: animateAcid ? 0 : 2}]);
+                    if (animateAcid) {
                         let elapsed = 0;
                         TYRANID_ACID_PHASE_DURATIONS.forEach((duration, phase) => {
                             if (phase > 0) schedule(() => {
-                                if (reducedMotionRef.current) return;
+                                if (motionPausedRef.current) return;
                                 setAcidEffects((current) => current.map((acid) => acid.id === target.id ? {...acid, phase: Math.max(acid.phase, phase)} : acid));
                             }, elapsed);
                             elapsed += duration;
@@ -277,11 +293,7 @@ export default function PetStrip() {
 
     useEffect(() => {
         const mediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
-        const sync = () => {
-            reducedMotionRef.current = mediaQuery.matches;
-            setPrefersReducedMotion(mediaQuery.matches);
-            if (mediaQuery.matches) setAcidEffects((current) => current.map((acid) => ({...acid, phase: 5})));
-        };
+        const sync = () => setPrefersReducedMotion(mediaQuery.matches);
         sync();
         mediaQuery.addEventListener('change', sync);
         return () => mediaQuery.removeEventListener('change', sync);
@@ -328,10 +340,13 @@ export default function PetStrip() {
     const visibleFoods = foods.filter((food) => activeTargetRef.current?.id !== food.id || activeMealIsVisible);
     const visibleState = usesTyranid ? tyranidState : dogState;
     const visibleStatus = usesTyranid ? tyranidStatus : dogStatus;
-    const rendersTyranid = usesTyranid && motionEnabled && isStripVisible && isDocumentVisible && !prefersReducedMotion;
+    const status = motionPaused ? getStaticStatus(visibleState, visibleStatus) : visibleStatus;
+    const rendersTyranid = usesTyranid && !motionPaused && isStripVisible && isDocumentVisible;
+    const staticTyranidPosition = tyranidBiteTarget === null ? `${tyranidPosition}%` :
+        `calc(${tyranidBiteTarget}% + ${tyranidDirection === 'left' ? TYRANID_BITE_OFFSET_PX : -TYRANID_BITE_OFFSET_PX}px)`;
 
     return (
-        <section aria-label="Pet feeding strip" className={styles.petStrip} data-pet-state={visibleState} ref={stripRef}>
+        <section aria-label="Pet feeding strip" className={`${styles.petStrip}${motionPaused ? ` ${styles.staticStrip}` : ''}`} data-pet-state={visibleState} ref={stripRef}>
             <span aria-hidden="true" className={styles.track} ref={trackRef}>
                 <span className={styles.grassOne}/>
                 <span className={styles.grassTwo}/>
@@ -340,6 +355,12 @@ export default function PetStrip() {
                 <span className={styles.grassFive}/>
                 <span className={styles.grassSix}/>
                 <span className={`${styles.dog}${usesTyranid ? ` ${styles.hiddenDogProjection}` : ''}`} data-pet={usesTyranid ? undefined : 'dog'} data-pet-direction={dogDirection} data-pet-state={dogState} data-pet-target={activeMealIsVisible ? activeTargetRef.current?.position : undefined} ref={dogRef} style={dogStyle}/>
+                {usesTyranid && motionPaused && (
+                    <svg className={styles.staticTyranid} data-pet="tyranid" data-pet-direction={tyranidDirection}
+                         style={{'--pet-position': staticTyranidPosition} as CSSProperties} viewBox="0 0 194 194">
+                        <image width="1161" height="1355" href="/cattasks/themes/shared/tyranid/tyranid-all-actions-v3.png"/>
+                    </svg>
+                )}
                 {visibleFoods.map((food) => usesTyranid ? <span className={styles.armoredForearm} data-pet="food" data-pet-position={food.position} data-pet-direction={activeMealIsVisible && activeTargetRef.current?.id === food.id ? tyranidDirection : undefined} key={food.id} style={{'--pet-position': `${food.position}%`} as CSSProperties}><svg aria-hidden="true" viewBox="310 160 930 720"><image height="1024" href="/cattasks/themes/shared/tyranid/armored-forearm.png" width="1536"/></svg></span> : <span className={styles.food} data-pet="food" data-pet-position={food.position} key={food.id} style={{'--pet-position': `${food.position}%`} as CSSProperties}/>)}
                 {usesTyranid && acidEffects.map((acid) => <span className={styles.acid} data-pet="acid" data-pet-position={acid.position} data-pet-phase={acid.phase} key={acid.id} style={{'--pet-position': `${acid.position}%`} as CSSProperties}><svg aria-hidden="true" viewBox="0 0 512 512"><image height="1024" href="/cattasks/themes/shared/tyranid/acid.png" width="1536" x={-(acid.phase % 3) * 512} y={-Math.floor(acid.phase / 3) * 512}/></svg></span>)}
                 {!usesTyranid && piles.map((pile) => (
@@ -349,8 +370,8 @@ export default function PetStrip() {
                 ))}
             </span>
             {rendersTyranid && <TyranidPixiCanvas eligibilityRef={stripIntersectionRef} trackRef={trackRef} position={tyranidPosition} biteTarget={tyranidBiteTarget} direction={tyranidDirection} state={tyranidState as TyranidAnimation} stateStartedAt={tyranidStateStartedAt} travel={tyranidTravel}/>}
-            <button aria-label="Feed pet" className={styles.feedButton} disabled={!isReady} onClick={handleFeedClick} type="button">Feed pet</button>
-            <span className={styles.status} role="status">{visibleStatus}</span>
+            <button aria-label="Feed pet" className={styles.feedButton} disabled={!isReady} onClick={handleFeedClick} type="button"><span className={styles.feedLabel}>Feed pet</span></button>
+            <span className={styles.status} role="status">{status}</span>
         </section>
     );
 }

@@ -1294,7 +1294,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
     const lightArtSettledRef = useRef(false);
     const syncCatbeetleAtlasesRef = useRef<(() => void) | null>(null);
     const activeElapsed = useRef(0);
-    const staticChaosGeometryKey = useRef<string | null>(null);
+    const chaosPaintGeometry = useRef<{key: string; theme: CatTasksTheme; policy: ChaosRenderPolicy} | null>(null);
     const [ready, setReady] = useState(false);
     const [beeArtVersion, setBeeArtVersion] = useState(0);
     const [butterflyArtVersion, setButterflyArtVersion] = useState(0);
@@ -1387,8 +1387,9 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
                 app.stage.addChild(scene, creatureLayer);
                 ownedFireflyArt = createFireflyArt(pixi); fireflyArtRef.current = ownedFireflyArt;
                 ownedCreatures = new CreatureMotion(pixi, creatureLayer, () => {
-                    const policy = latest.current.chaosRenderPolicy;
-                    if (disposed || !target.isConnected || appRef.current !== app || tickRef.current || !latest.current.motionEnabled || document.hidden || !policy || policy.movingActorId || !staticChaosGeometryKey.current) return;
+                    const {theme, motionEnabled, chaosRenderPolicy: policy} = latest.current;
+                    const geometry = chaosPaintGeometry.current;
+                    if (disposed || !target.isConnected || appRef.current !== app || tickRef.current || !motionEnabled || document.hidden || !policy || policy.movingActorId || geometry?.policy !== policy || geometry.theme !== theme) return;
                     app.render(); app.canvas.style.visibility = 'visible';
                 }); creaturesRef.current = ownedCreatures;
                 pixiRef.current = pixi; appRef.current = app; sceneRef.current = scene; setReady(true);
@@ -1464,7 +1465,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             if (syncCatbeetleAtlasesRef.current === syncCatbeetleAtlases) syncCatbeetleAtlasesRef.current = null;
             const app = appRef.current; if (app && tickRef.current) app.ticker.remove(tickRef.current);
             app?.ticker.stop();
-            tickRef.current = null; motifs.current = []; activeElapsed.current = 0; staticChaosGeometryKey.current = null; sceneRef.current?.destroy({children: true, context: true}); sceneRef.current = null; appRef.current = null; pixiRef.current = null;
+            tickRef.current = null; motifs.current = []; activeElapsed.current = 0; chaosPaintGeometry.current = null; sceneRef.current?.destroy({children: true, context: true}); sceneRef.current = null; appRef.current = null; pixiRef.current = null;
             if (beeArtRef.current === ownedBeeArt) beeArtRef.current = null;
             if (butterflyArtRef.current === ownedButterflyArt) butterflyArtRef.current = [];
             if (creaturesRef.current === ownedCreatures) creaturesRef.current = null;
@@ -1512,32 +1513,36 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             if (!isCurrent()) return false;
             const canvas = app.canvas;
             if (!canvas) return false;
-            const policy = chaos ? chaosPolicy(theme, root, latest.current.motionEnabled) : null;
+            const policy = chaos ? latest.current.chaosRenderPolicy : null;
             // Measure policy before a Chaos canvas can become visible. A stale
             // state update is hidden and retried with the new safe slots.
-            if (chaos && !sameChaosPolicy(latest.current.chaosRenderPolicy, policy)) {
-                staticChaosGeometryKey.current = null;
-                canvas.style.visibility = 'hidden';
-                setChaosRenderPolicy(policy);
-                return false;
+            if (chaos) {
+                const measuredPolicy = chaosPolicy(theme, root, latest.current.motionEnabled);
+                if (!sameChaosPolicy(policy, measuredPolicy)) {
+                    chaosPaintGeometry.current = null;
+                    canvas.style.visibility = 'hidden';
+                    setChaosRenderPolicy(measuredPolicy);
+                    return false;
+                }
             }
-            const staticChaos = Boolean(chaos && policy && !policy.movingActorId);
-            // Keep protected-element subscriptions current even with cached static geometry.
+            const staticChaos = Boolean(policy && !policy.movingActorId);
             const elements = protectedAmbientElements(root);
             syncProtectedObservers(elements);
-            // This key is entirely DOM-measured. If the static safe slots and
-            // logical canvas dimensions did not change, do not resize, hide,
-            // or redraw on scroll/editor mutations.
-            const staticKey = staticChaos ? `${theme}:${policy!.actorIds.join(',')}:${policy!.silhouettePx}:${policy!.slots.map(slot => `${slot.x},${slot.y},${slot.width},${slot.height}`).join('|')}:${target.clientWidth}x${target.clientHeight}` : null;
-            if (staticKey && staticChaosGeometryKey.current === staticKey) return false;
+            const width = target.clientWidth, height = target.clientHeight;
+            const resolution = policy?.movingActorId ? Math.min(window.devicePixelRatio || 1, 1.5) : 1;
+            // Policy identity covers the measured slots and actor selection.
+            // Scroll and editor mutations can reschedule an unchanged layout.
+            const geometryKey = `${width}x${height}:${resolution}`;
+            const painted = chaosPaintGeometry.current;
+            if (policy && painted?.policy === policy && painted.theme === theme && painted.key === geometryKey) return false;
             if (chaos) {
-                const resolution = policy?.movingActorId ? Math.min(window.devicePixelRatio || 1, 1.5) : 1;
-                if (app.renderer.resolution !== resolution) app.renderer.resolution = resolution;
-                app.renderer.resize(target.clientWidth, target.clientHeight);
-            } else if (app.screen.width !== target.clientWidth || app.screen.height !== target.clientHeight) {
+                if (app.screen.width !== width || app.screen.height !== height || app.renderer.resolution !== resolution) {
+                    app.renderer.resize(width, height, resolution);
+                }
+            } else if (app.screen.width !== width || app.screen.height !== height) {
                 // ResizePlugin renders immediately. Resize here so this frame
                 // measures and paints the new masks together.
-                app.renderer.resize(target.clientWidth, target.clientHeight);
+                app.renderer.resize(width, height);
             }
             const capybaraCompact = root.querySelector('[data-cattasks-header="capybara"]')?.getAttribute('data-capybara-compact') === 'true';
             const layout = measureAmbientLayout(root, canvas, app.screen.width, app.screen.height, elements);
@@ -1560,13 +1565,13 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             const geometry = deriveAmbientGeometry(layout);
             if (chaos && !policy) {
                 canvas.style.visibility = 'hidden';
-                staticChaosGeometryKey.current = null;
+                chaosPaintGeometry.current = null;
                 scene.removeChildren().forEach(child => child.destroy({children: true, context: true}));
                 creaturesRef.current?.sync(theme, geometry, false);
                 setBoundTheme(theme); setRunning(false);
                 return false;
             }
-            staticChaosGeometryKey.current = staticKey;
+            chaosPaintGeometry.current = policy ? {key: geometryKey, theme, policy} : null;
             if (chaos) canvas.style.visibility = 'hidden';
             const population = populate(pixi, scene, geometry, theme, beeArtRef.current, butterflyArtRef.current, catbeetleAtlasesRef.current, fireflyArtRef.current, capybaraCompact, motifs.current, {
                 elapsed: activeElapsed.current, workspaceLayoutPending,
@@ -1685,7 +1690,7 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             // A moving→static handoff must not expose an old animated frame;
             // a static→static pause keeps its already-measured paint visible.
             if ((hideCanvas || wasTicking) && isChaosTheme(latest.current.theme) && app.canvas) {
-                staticChaosGeometryKey.current = null;
+                chaosPaintGeometry.current = null;
                 app.canvas.style.visibility = 'hidden';
             }
             else if (!isChaosTheme(latest.current.theme)) sceneFrameRef.current?.requestPaint();
@@ -1697,16 +1702,20 @@ export default function AmbientCanvas({theme, motionEnabled}: Props) {
             if (isChaosTheme(latest.current.theme) && !policy?.movingActorId) return pause(false);
             if (tickRef.current) return;
             const tick = (ticker: {deltaMS: number}) => {
+                if (document.hidden) return;
                 const activeTheme = latest.current.theme;
-                if (!isChaosTheme(activeTheme)) {
-                    if (document.hidden) return;
-                    sceneFrameRef.current?.flushLayout();
-                }
                 const dt = Math.min(50, Math.max(0, ticker.deltaMS)) / 1000;
+                if (isChaosTheme(activeTheme)) {
+                    const activePolicy = latest.current.chaosRenderPolicy;
+                    const geometry = chaosPaintGeometry.current;
+                    if (!latest.current.motionEnabled || reduced.matches || !activePolicy?.movingActorId || geometry?.policy !== activePolicy || geometry.theme !== activeTheme || app.canvas.style.visibility !== 'visible') return;
+                    activeElapsed.current += dt;
+                    if (creaturesRef.current?.update(dt)) app.render();
+                    return;
+                }
+                sceneFrameRef.current?.flushLayout();
                 const elapsed = activeElapsed.current += dt;
                 const animationTheme: CatTasksTheme = latest.current.theme;
-                creaturesRef.current?.update(dt);
-                if (isChaosTheme(activeTheme)) { app.render(); return; }
                 for (const entry of motifs.current) {
                     if (animationTheme === 'light' && updateBee(entry, elapsed, true)) continue;
                     if (animationTheme === 'light' && updateButterfly(entry, elapsed)) continue;

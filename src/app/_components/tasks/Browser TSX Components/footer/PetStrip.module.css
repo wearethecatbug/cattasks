@@ -26,6 +26,7 @@
     opacity: 1; outline: 3px solid #164d32; outline-offset: -4px; background: rgba(255, 255, 247, .16);
     color: #123d29; font: 700 .78rem/1 system-ui, sans-serif;
 }
+.feedLabel { pointer-events: none; }
 .track {
     position: absolute;
     inset: 0 57px;
@@ -38,6 +39,19 @@
     display: block;
     pointer-events: none;
 }
+.staticTyranid {
+    position: absolute;
+    z-index: 2;
+    /* Align the idle frame's ground anchor with the animated sprite. */
+    bottom: -9px;
+    inset-inline-start: var(--pet-position);
+    inline-size: 84px;
+    block-size: 84px;
+    overflow: hidden;
+    transform: translateX(-50%);
+    image-rendering: pixelated;
+}
+.staticTyranid[data-pet-direction='left'] { transform: translateX(-50%) scaleX(-1); }
 .grassOne, .grassTwo, .grassThree, .grassFour, .grassFive, .grassSix {
     position: absolute;
     z-index: 0;
@@ -101,6 +115,55 @@
 .odor { bottom: 60%; left: 20%; inline-size: 25px; block-size: 30px; background-image: url('/cattasks/pet-strip/odor-wisps-sprite-sheet.png'); background-size: 300% 200%; animation: odor-wave 1.5s steps(1, end) infinite; }
 .fly { top: -13px; right: -8px; inline-size: 17px; block-size: 17px; background-image: url('/cattasks/pet-strip/fly-wingbeat-sprite-sheet.png'); background-size: 200% 200%; animation: fly-wingbeat 280ms steps(1, end) infinite; }
 .status { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
+.staticStrip {
+    --feed-inset: 1.25rem;
+    --feed-label-end: max(7.25rem, 38%);
+    /* Reserve a row for the track beneath the label and status. */
+    padding-block-end: 76px;
+}
+.staticStrip .feedButton {
+    display: grid;
+    justify-items: start;
+    align-content: start;
+    box-sizing: border-box;
+    padding-block-start: .625rem;
+    padding-inline: var(--feed-inset) calc(100% - var(--feed-label-end));
+    opacity: 1;
+    color: var(--cattasks-ink, #254532);
+    font: 700 .8125rem/1.25 system-ui, sans-serif;
+    text-align: start;
+}
+.staticStrip .feedLabel {
+    box-sizing: border-box;
+    max-inline-size: 100%;
+    padding: .25rem .5rem;
+    border: 1px solid currentColor;
+    border-radius: 999px;
+    overflow-wrap: anywhere;
+    background: var(--cattasks-panel, #fafbfb);
+}
+.staticStrip .feedButton:focus-visible .feedLabel {
+    /* Keep the ring inside the label and clear of the strip's rounded clip. */
+    outline: 3px solid currentColor;
+    outline-offset: -5px;
+}
+.staticStrip .status {
+    display: block;
+    position: relative;
+    inline-size: auto;
+    block-size: auto;
+    min-block-size: 1.125rem;
+    margin-inline: calc(var(--feed-label-end) + .5rem) var(--feed-inset);
+    padding-block-start: .9375rem;
+    clip: auto;
+    clip-path: none;
+    color: var(--cattasks-ink, #254532);
+    font: 600 .8125rem/1.25 system-ui, sans-serif;
+    text-align: end;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+.staticStrip :is(.dog[data-pet-state], .odor, .fly) { animation: none; transition: none; }
 @keyframes dog-run { from { background-position-x: 0; } to { background-position-x: 100%; } }
 @keyframes dog-eat { from { background-position-x: 0; } to { background-position-x: 100%; } }
 @keyframes odor-wave { 0%, 100% { background-position: 0 0; } 17% { background-position: 50% 0; } 34% { background-position: 100% 0; } 51% { background-position: 0 100%; } 68% { background-position: 50% 100%; } 85% { background-position: 100% 100%; } }

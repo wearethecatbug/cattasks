@@ -191,16 +191,16 @@ function decodeRgbaPng(png) {
   return {width, height, channels, pixels};
 }
 
-async function compositedPaintBounds(page, canvas) {
-  const box = await canvas.boundingBox();
-  assert.ok(box && box.width > 0 && box.height > 0, "canvas has a visible page clip for composited pixel observation");
+async function compositedPaintBounds(page, layer) {
+  const box = await layer.boundingBox();
+  assert.ok(box && box.width > 0 && box.height > 0, "the observed layer has a visible page clip for composited pixel observation");
   const clip = {x: box.x, y: box.y, width: box.width, height: box.height};
   const visible = decodeRgbaPng(await page.screenshot({type: "png", clip}));
-  const priorVisibility = await canvas.evaluate(element => element.style.visibility);
+  const priorVisibility = await layer.evaluate(element => element.style.visibility);
   try {
-    await canvas.evaluate(element => { element.style.visibility = "hidden"; });
+    await layer.evaluate(element => { element.style.visibility = "hidden"; });
     const hidden = decodeRgbaPng(await page.screenshot({type: "png", clip}));
-    assert.deepEqual({width: hidden.width, height: hidden.height}, {width: visible.width, height: visible.height}, "visible and hidden canvas screenshots share one compositor rectangle");
+    assert.deepEqual({width: hidden.width, height: hidden.height}, {width: visible.width, height: visible.height}, "visible and hidden layer screenshots share one compositor rectangle");
     const changedPixels = new Uint8Array(visible.width * visible.height);
     let changed = 0;
     for (let y = 0; y < visible.height; y += 1) for (let x = 0; x < visible.width; x += 1) {
@@ -237,7 +237,7 @@ async function compositedPaintBounds(page, canvas) {
     }
     return {opaque: largest.count, ...largest, changed, width: visible.width, height: visible.height};
   } finally {
-    await canvas.evaluate((element, visibility) => { element.style.visibility = visibility; }, priorVisibility);
+    await layer.evaluate((element, visibility) => { element.style.visibility = visibility; }, priorVisibility);
   }
 }
 
@@ -263,11 +263,15 @@ async function assertNoTyranidCanvas(strip, label) {
   assert.equal(await canvas.count(), 0, `${label}: no Tyranid canvas is initialized or drawable while ineligible`);
 }
 
-async function setDocumentHidden(page, hidden) {
+async function dispatchDocumentVisibility(page, hidden) {
   await page.evaluate(value => {
     Object.defineProperty(document, "hidden", {configurable: true, value});
     document.dispatchEvent(new Event("visibilitychange"));
   }, hidden);
+}
+
+async function setDocumentHidden(page, hidden) {
+  await dispatchDocumentVisibility(page, hidden);
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 }
 
@@ -728,6 +732,148 @@ async function withTyranidR1Browser(scenario) {
   }
 }
 
+async function turnOffPetMotion(page) {
+  const chooser = page.getByRole("button", {name: /Choose theme \(current:/});
+  await chooser.click();
+  const motion = page.getByRole("group", {name: "Appearance", exact: true}).getByRole("button", {name: "Motion", exact: true});
+  assert.equal(await motion.getAttribute("aria-pressed"), "true", "fresh Appearance starts with Motion enabled");
+  await motion.click();
+  assert.equal(await motion.getAttribute("aria-pressed"), "false", "Appearance reports the explicit Motion-off preference");
+  await chooser.click();
+}
+
+async function waitForStaticPosePaint(page, pose) {
+  const deadline = performance.now() + 5_000;
+  do {
+    const paint = await compositedPaintBounds(page, pose);
+    if (paint.opaque > 16) return;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  } while (performance.now() < deadline);
+  assert.fail("the visible pet layer did not paint substantial connected artwork within 5 seconds");
+}
+
+async function assertCompleteStaticPose(page, strip, pose, box, stripBox, paint) {
+  const viewport = page.viewportSize();
+  assert.ok(viewport && box.x >= 0 && box.y >= 0 && box.x + box.width <= viewport.width && box.y + box.height <= viewport.height,
+    "the viewport contains the full pose rectangle for the unclipped comparison");
+
+  // Remove only the strip's overflow clip so the pose keeps its sprite crop and placement.
+  const priorStyle = await strip.getAttribute("style");
+  try {
+    await strip.evaluate(element => element.style.setProperty("overflow", "visible", "important"));
+    assert.deepEqual(await strip.boundingBox(), stripBox, "unclipping does not move or resize the strip");
+    assert.deepEqual(await pose.boundingBox(), box, "unclipping does not move or resize the pet layer");
+    const full = await compositedPaintBounds(page, pose);
+    assert.ok(full.opaque > 16, "the unclipped reference contains substantial connected artwork");
+    assert.deepEqual(paint, full, "the strip clip preserves the full painted pet silhouette and coverage");
+    assert.ok(box.x + full.left >= stripBox.x - 1 && box.x + full.right <= stripBox.x + stripBox.width + 1 &&
+      box.y + full.top >= stripBox.y - 1 && box.y + full.bottom <= stripBox.y + stripBox.height + 1,
+    "the complete painted pet silhouette fits inside the strip even if its transparent padding extends beyond it");
+  } finally {
+    await strip.evaluate((element, style) => {
+      if (style === null) element.removeAttribute("style");
+      else element.setAttribute("style", style);
+    }, priorStyle);
+  }
+}
+
+for (const theme of [...capybaraThemes, "khorne", "tzeentch"]) {
+  for (const reducedMotion of ["no-preference", "reduce"]) {
+    const mode = reducedMotion === "reduce" ? "OS reduced motion" : "Motion off";
+    test(`Pet strip paints a settled compact pose in ${theme} with ${mode}`, {timeout: 30_000}, async () => {
+      await withTyranidR1Browser(async browser => {
+        const context = await browser.newContext({viewport: {width: 390, height: 844}, reducedMotion});
+        try {
+          const page = await context.newPage();
+          const {diagnostics, strip} = await prepare(context, page);
+          if (reducedMotion === "no-preference") await turnOffPetMotion(page);
+          await selectTheme(page, theme);
+          await strip.scrollIntoViewIfNeeded();
+          await assertNoTyranidCanvas(strip, mode);
+          const tyranidTheme = !capybaraThemes.includes(theme);
+          const pose = strip.locator(`[data-pet='${tyranidTheme ? "tyranid" : "dog"}']`);
+          await pose.waitFor({state: "visible", timeout: 3_000});
+          assert.equal(await pose.count(), 1, "the compact strip shows one stationary pet pose");
+          assert.equal(await pose.evaluate(node => Boolean(node.closest("[aria-hidden='true']"))), true, "decorative artwork does not add an accessible control");
+          await waitForStaticPosePaint(page, pose);
+          const box = await pose.boundingBox();
+          const stripBox = await strip.boundingBox();
+          assert.ok(box && stripBox, "the pet pose and strip have observable compositor rectangles");
+          await page.clock.install({time: new Date("2026-01-01T00:00:00Z")});
+          await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 500);
+          const paint = await compositedPaintBounds(page, pose);
+          assert.ok(paint.opaque > 16, "the identified pet layer contributes connected rendered artwork");
+          await assertCompleteStaticPose(page, strip, pose, box, stripBox, paint);
+          await page.clock.runFor(500);
+          assert.deepEqual(await pose.boundingBox(), box, "the pose does not travel as browser time advances");
+          const settled = await compositedPaintBounds(page, pose);
+          assert.deepEqual([settled.left, settled.top, settled.right, settled.bottom],
+            [paint.left, paint.top, paint.right, paint.bottom], "the pause preserves the painted pose's silhouette bounds");
+          assert.ok(Math.abs(settled.opaque - paint.opaque) <= paint.opaque * 0.05, "the connected painted pose retains its coverage independently of the backing");
+          await assertNoTyranidCanvas(strip, `${mode} after idle settles`);
+          assertCleanDiagnostics(diagnostics);
+        } finally {
+          await context.close();
+        }
+      });
+    });
+  }
+}
+
+test("Tyranid Motion-off queue keeps its acid and next-target deadlines through theme and visibility changes", {timeout: 45_000}, async () => {
+  await withTyranidR1Browser(async browser => {
+    const context = await browser.newContext({viewport: {width: 390, height: 844}});
+    try {
+      const page = await context.newPage();
+      const {diagnostics, strip} = await prepare(context, page);
+      await turnOffPetMotion(page);
+      await selectTheme(page, "khorne");
+      await strip.scrollIntoViewIfNeeded();
+      await assertNoTyranidCanvas(strip, "Motion-off queue start");
+      await page.clock.install({time: new Date("2026-01-01T00:00:00Z")});
+      await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 500);
+      const feed = strip.getByRole("button", {name: "Feed pet", exact: true});
+      await feed.press("Enter");
+      const active = strip.locator("[data-pet='food'][data-pet-position='50']");
+      await active.waitFor({state: "attached", timeout: 2_000});
+      const next = await dropAt(page, strip, 0.8);
+      const queued = strip.locator(`[data-pet='food'][data-pet-position='${next}']`);
+      assert.equal(await queued.count(), 1, "the second input creates a separately identified queued food");
+      assert.equal(await strip.getAttribute("data-pet-state"), "running", "the initial meal remains active after a second input");
+
+      await advanceUntil(page, () => strip.getAttribute("data-pet-state").then(state => state === "acid"), "the initial meal reaches acid", 5_000, 1);
+      const acidAt = await page.evaluate(() => Date.now());
+      const acid = strip.locator("[data-pet='acid']");
+      assert.equal(await active.count(), 0, "the initial food was consumed before the acid phase");
+      assert.equal(await queued.count(), 1, "the queued item has not been consumed during the first meal");
+      assert.equal(await acid.count(), 1, "the acid prop is projected during the active Chaos meal");
+      await dispatchDocumentVisibility(page, true);
+      assert.equal(await page.evaluate(() => document.hidden), true, "the controlled document is hidden");
+      await selectThemeDuringClock(page, "dark");
+      assert.equal(await strip.locator("[data-pet='dog']").getAttribute("data-pet-state"), "idle", "Dark does not inherit the Chaos acid state");
+      assert.equal(await acid.count(), 0, "Dark does not project an active Chaos acid prop");
+      await advanceFromObserved(page, acidAt, 600, "hidden Dark interval within the original acid deadline");
+      await selectThemeDuringClock(page, "khorne");
+      await dispatchDocumentVisibility(page, false);
+      assert.equal(await page.evaluate(() => document.hidden), false, "the controlled document is visible again");
+      assert.equal(await strip.getAttribute("data-pet-state"), "acid", "Chaos restores the still-active acid meal");
+      assert.equal(await acid.count(), 1, "the original prop is present on return");
+      assert.equal(await queued.count(), 1, "the return restores the same queued food position");
+
+      await advanceFromObserved(page, acidAt, 739, "original acid pre-deadline on return");
+      assert.equal(await strip.getAttribute("data-pet-state"), "acid", "theme and visibility cannot shorten the acid deadline");
+      await advanceUntil(page, () => strip.getAttribute("data-pet-state").then(state => state === "running"), "the original acid deadline releases the second meal", 2, 1);
+      assert.equal(await queued.count(), 1, "the second food remains present while the pet approaches");
+      await advanceUntil(page, () => queued.count().then(count => count === 0), "the next meal consumes the same queued food", 5_000);
+      assert.equal(await strip.locator("[data-pet='food']").count(), 0, "the queue drains without duplicating or replacing food");
+      await assertNoTyranidCanvas(strip, "Motion-off queue and visibility return");
+      assertCleanDiagnostics(diagnostics);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
 test("Tyranid keeps a physical 30px bite anchor after a responsive viewport change", {timeout: 75_000}, async () => {
   await withTyranidR1Browser(async browser => {
     const context = await browser.newContext({viewport: {width: 1040, height: 900}});
@@ -826,8 +972,12 @@ test("Tyranid restores the active eating framebuffer phase after a Capybara roun
     const context = await browser.newContext({viewport: {width: 1040, height: 900}});
     try {
       await context.addInitScript(() => {
-        window.__tyranidFrameRequest = false;
-        window.__tyranidFrame = null;
+        // A phase may already be painted when its DOM state becomes observable.
+        // Keep the last actual draw per canvas so a held pose needs no redraw.
+        window.__tyranidFrames = new WeakMap();
+        const canvasIds = new WeakMap();
+        let canvasCount = 0;
+        let drawCount = 0;
         for (const Constructor of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
           if (!Constructor) continue;
           for (const method of ["drawElements", "drawArrays", "drawElementsInstanced", "drawArraysInstanced"]) {
@@ -835,7 +985,10 @@ test("Tyranid restores the active eating framebuffer phase after a Capybara roun
             const nativeDraw = Constructor.prototype[method];
             Constructor.prototype[method] = function (...args) {
               const result = nativeDraw.apply(this, args);
-              if (!window.__tyranidFrameRequest || !this.canvas?.closest?.("[data-pet-renderer='tyranid']")) return result;
+              const canvas = this.canvas;
+              const host = canvas?.closest?.("[data-pet-renderer='tyranid']");
+              if (!host || !canvas.isConnected || this.getParameter(this.FRAMEBUFFER_BINDING) !== null) return result;
+              if (!canvasIds.has(canvas)) canvasIds.set(canvas, ++canvasCount);
               const pixels = new Uint8Array(this.drawingBufferWidth * this.drawingBufferHeight * 4);
               this.readPixels(0, 0, this.drawingBufferWidth, this.drawingBufferHeight, this.RGBA, this.UNSIGNED_BYTE, pixels);
               let fingerprint = 2166136261;
@@ -845,10 +998,12 @@ test("Tyranid restores the active eating framebuffer phase after a Capybara roun
                 opaque += 1;
                 fingerprint = Math.imul(fingerprint ^ index ^ pixels[index] ^ (pixels[index + 1] << 8) ^ (pixels[index + 2] << 16), 16777619);
               }
-              if (opaque) {
-                window.__tyranidFrame = {fingerprint, opaque};
-                window.__tyranidFrameRequest = false;
-              }
+              window.__tyranidFrames.set(canvas, {
+                canvasId: canvasIds.get(canvas),
+                draw: ++drawCount,
+                phase: host.closest("[data-pet-state]")?.getAttribute("data-pet-state"),
+                pixels: {fingerprint, opaque},
+              });
               return result;
             };
           }
@@ -856,39 +1011,43 @@ test("Tyranid restores the active eating framebuffer phase after a Capybara roun
       });
       const page = await context.newPage();
       const {diagnostics, strip} = await prepare(context, page);
-      const frame = async () => {
-        await page.evaluate(() => { window.__tyranidFrame = null; window.__tyranidFrameRequest = true; });
-        for (let attempt = 0; attempt < 6; attempt += 1) {
-          await page.clock.runFor(16);
-          const sample = await page.evaluate(() => window.__tyranidFrame);
-          if (sample) return sample;
+      const frame = async (canvas, phase, afterDraw = 0) => {
+        for (let elapsed = 0; elapsed <= 96; elapsed += 16) {
+          if (elapsed > 0) await page.clock.runFor(16);
+          const sample = await canvas.evaluate(node => window.__tyranidFrames.get(node));
+          if (sample?.phase === phase && sample.pixels.opaque && sample.draw > afterDraw) return sample;
         }
-        assert.fail("the local renderer did not expose an eating-frame sample");
+        assert.fail(`the current renderer did not expose a fresh ${phase} framebuffer sample`);
       };
       await selectTheme(page, "khorne");
-      await assertTyranidLayer(strip, "phase restoration before meal");
+      const {canvas: originalCanvas} = await assertTyranidLayer(strip, "phase restoration before meal");
       await page.clock.install({time: new Date("2026-01-01T00:00:00Z")});
       await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 60_000);
       await strip.getByRole("button", {name: "Feed pet", exact: true}).press("Enter");
       await advanceUntil(page, () => strip.getAttribute("data-pet-state").then(state => state === "eating"), "Tyranid enters eating before phase sample", 20_000, 8);
-      const initial = await frame();
+      const initial = await frame(originalCanvas, "eating");
       await page.clock.runFor(210);
-      const late = await frame();
-      assert.notDeepEqual(late, initial, "the original meal clock advances the displayed eating frame");
+      const late = await frame(originalCanvas, "eating", initial.draw);
+      assert.deepEqual(late.canvasId, initial.canvasId, "the original canvas displays both eating phases");
+      assert.notDeepEqual(late.pixels, initial.pixels, "the original meal clock advances the displayed eating frame");
       await selectThemeDuringClock(page, "dark");
       await selectThemeDuringClock(page, "khorne");
-      await assertTyranidLayer(strip, "phase restoration after theme remount");
-      const restored = await frame();
-      assert.deepEqual(restored, late, "returning during the same meal restores its current animation phase instead of frame zero");
+      const {canvas: eatingCanvas} = await assertTyranidLayer(strip, "phase restoration after theme remount");
+      const restored = await frame(eatingCanvas, "eating", late.draw);
+      assert.notEqual(restored.canvasId, late.canvasId, "the eating phase was drawn on the remounted canvas");
+      assert.deepEqual(restored.pixels, late.pixels, "returning during the same meal restores its current animation phase instead of frame zero");
       await advanceUntil(page, () => strip.getAttribute("data-pet-state").then(state => state === "acid"), "Tyranid reaches acid before the second phase sample", 5_000, 8);
-      const acidInitial = await frame();
+      const acidInitial = await frame(eatingCanvas, "acid", restored.draw);
       await page.clock.runFor(200);
-      const acidLate = await frame();
-      assert.notDeepEqual(acidLate, acidInitial, "the original acid clock advances the displayed acid frame");
+      const acidLate = await frame(eatingCanvas, "acid", acidInitial.draw);
+      assert.deepEqual(acidLate.canvasId, acidInitial.canvasId, "the same canvas displays both original acid phases");
+      assert.notDeepEqual(acidLate.pixels, acidInitial.pixels, "the original acid clock advances the displayed acid frame");
       await selectThemeDuringClock(page, "dark");
       await selectThemeDuringClock(page, "khorne");
-      await assertTyranidLayer(strip, "acid phase restoration after theme remount");
-      assert.deepEqual(await frame(), acidLate, "returning during the same acid effect restores its current animation phase instead of frame zero");
+      const {canvas: acidCanvas} = await assertTyranidLayer(strip, "acid phase restoration after theme remount");
+      const acidRestored = await frame(acidCanvas, "acid", acidLate.draw);
+      assert.notEqual(acidRestored.canvasId, acidLate.canvasId, "the acid phase was drawn on the remounted canvas");
+      assert.deepEqual(acidRestored.pixels, acidLate.pixels, "returning during the same acid effect restores its current animation phase instead of frame zero");
       assertCleanDiagnostics(diagnostics, {allowTyranidAbort: true});
     } finally {
       await context.close();

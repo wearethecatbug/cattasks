@@ -70,6 +70,13 @@ export class TyranidActor {
         this.controller = new TyranidProjectionController(initial);
         this.actor.addController('tyranid-projection', this.controller);
     }
-    update(snapshot: TyranidSnapshot, delta: number): void { this.controller.setSnapshot(snapshot); this.actor.update(delta); }
+    update(snapshot: TyranidSnapshot, delta: number): boolean {
+        const sprite = this.actor.view.sprite;
+        const {x, y, currentFrame} = sprite;
+        const facing = sprite.scale.x;
+        this.controller.setSnapshot(snapshot);
+        this.actor.update(delta);
+        return sprite.x !== x || sprite.y !== y || sprite.scale.x !== facing || sprite.currentFrame !== currentFrame;
+    }
     destroy(): void { this.actor.destroy(); }
 }
