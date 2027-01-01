@@ -9,7 +9,17 @@ const playwright = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 // supplied data is an inert catalogue fixture and approved idle-sheet bytes.
 const baseUrl = process.env.CATTASKS_BASE_URL || "http://127.0.0.1:44009";
 const tyranidAtlasPath = "/cattasks/themes/shared/tyranid/tyranid-all-actions-v3.png";
-const catalogue = {version: 1, tasks: [{id: "contract-fixture", title: "Contract fixture", description: "Inert fixture", entryPoint: "echo", difficulty: "easy", topic: "Strings", examples: [], starterCode: "", tests: []}]};
+const fixtureTitle = "Contract fixture";
+const echo = "function echo(value) { return value; }";
+const catalogue = {version: 1, tasks: [{
+  id: "contract-fixture",
+  title: fixtureTitle,
+  description: "Inert fixture",
+  entryPoint: "echo",
+  starterCode: echo,
+  solution: echo,
+  tests: [{args: ["fixture"], expected: "fixture"}],
+}]};
 const pairs = {Khorne: ["juggernaut", "scorpion"], Nurgle: ["puzan", "mokhovik"], Slaanesh: ["fiend", "moth"], Tzeentch: ["familiar", "screamer"]};
 const idleHashes = {
   "/cattasks/ambient/khorne/juggernaut/idle.png": "cfbe1dd2423b402f4bcce79f7ced622f8d9371ec8412bf1f9941350633b3e00a",
@@ -56,6 +66,107 @@ function installPaintProbe(page) {
   });
 }
 
+function installRenderBudgetProbe(page) {
+  return page.addInitScript(() => {
+    const observations = window.__renderBudget = {pet: [], ambient: []};
+    const contexts = new WeakMap();
+    const state = gl => {
+      if (!contexts.has(gl)) contexts.set(gl, {target: null, color: true, scissor: false, host: null, lastSample: -Infinity});
+      const context = contexts.get(gl);
+      // Keep attribution if teardown detaches a canvas before a stale callback.
+      if (gl.canvas?.closest?.("[data-pet-renderer='tyranid']")) context.host = "pet";
+      else if (gl.canvas?.closest?.("[data-cattasks-ambient]")) context.host = "ambient";
+      return context;
+    };
+    for (const prototype of [WebGLRenderingContext.prototype, WebGL2RenderingContext.prototype]) {
+      const wrap = (method, observe) => {
+        if (!Object.hasOwn(prototype, method)) return;
+        const native = prototype[method];
+        prototype[method] = function (...args) {
+          const result = native.apply(this, args);
+          observe(this, ...args);
+          return result;
+        };
+      };
+      wrap("bindFramebuffer", (gl, target, buffer) => { if (target !== gl.READ_FRAMEBUFFER) state(gl).target = buffer; });
+      wrap("colorMask", (gl, ...channels) => { state(gl).color = channels.some(Boolean); });
+      wrap("enable", (gl, capability) => { if (capability === gl.SCISSOR_TEST) state(gl).scissor = true; });
+      wrap("disable", (gl, capability) => { if (capability === gl.SCISSOR_TEST) state(gl).scissor = false; });
+      wrap("clear", (gl, mask) => {
+        const {host, target, color, scissor} = state(gl);
+        if (host && target === null && color && !scissor && (mask & gl.COLOR_BUFFER_BIT)) {
+          observations[host].push({at: performance.now(), kind: "clear"});
+        }
+      });
+      for (const method of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced"]) {
+        wrap(method, gl => {
+          const render = state(gl);
+          if (!render.host || render.target !== null || !render.color) return;
+          const at = performance.now();
+          observations[render.host].push({at, kind: "draw"});
+          const width = gl.drawingBufferWidth, height = gl.drawingBufferHeight;
+          if (!width || !height || render.pending || (width === render.sampleWidth && at - render.lastSample < 100)) return;
+          render.pending = true;
+          // Observe the completed color pass before the compositor can clear it.
+          queueMicrotask(() => {
+            render.pending = false;
+            if (render.target !== null) return;
+            const pixels = new Uint8Array(width * height * 4);
+            gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+            const sides = [{ink: 0, hash: 0}, {ink: 0, hash: 0}];
+            for (let i = 0; i < pixels.length; i += 4) {
+              const alpha = pixels[i + 3];
+              if (alpha < 4) continue;
+              const side = sides[(i / 4) % width >= width / 2 ? 1 : 0];
+              side.ink++;
+              side.hash = Math.imul(side.hash ^ i ^ pixels[i] ^ (pixels[i + 1] << 8) ^ (pixels[i + 2] << 16) ^ (alpha << 24), 16777619);
+            }
+            if (sides.every(side => side.ink <= 80)) return;
+            render.lastSample = at;
+            render.sampleWidth = width;
+            observations[render.host].push({at, kind: "paint", sides, width});
+          });
+        });
+      }
+    }
+  });
+}
+
+async function renderMark(page) {
+  return page.evaluate(() => performance.now());
+}
+
+async function waitForBudgetPaint(page, host, after, width, bothSides = false) {
+  try {
+    await page.waitForFunction(({host, after, width, bothSides}) => window.__renderBudget[host].some(event =>
+      event.kind === "paint" && event.at >= after && (width === undefined || event.width === width)
+      && (!bothSides || event.sides.every(side => side.ink > 80))),
+    {host, after, width, bothSides}, {timeout: 12_000});
+  } catch (error) {
+    const observed = await page.evaluate(({host, after}) => window.__renderBudget[host]
+      .filter(event => event.kind === "paint" && event.at >= after).slice(-5), {host, after});
+    assert.fail(`${host} ${width ?? "local"} did not paint the expected composition. ${error.message} Recent paints: ${JSON.stringify(observed)}`);
+  }
+}
+
+async function renderBudget(page, host, from, duration) {
+  return page.evaluate(async ({host, from, duration}) => {
+    const end = duration === undefined ? performance.now() : from + duration;
+    while (performance.now() < end) await new Promise(resolve => setTimeout(resolve, Math.ceil(end - performance.now())));
+    const events = window.__renderBudget[host].filter(event => event.at >= from && event.at < end);
+    const paints = events.filter(event => event.kind === "paint");
+    const signatures = paints.map(paint => paint.sides.map(side => side.hash).join("/"));
+    return {
+      elapsed: end - from,
+      clears: events.filter(event => event.kind === "clear").length,
+      colorDrawCalls: events.filter(event => event.kind === "draw").length,
+      paintSamples: paints.length,
+      poseChanges: signatures.slice(1).filter((signature, index) => signature !== signatures[index]).length,
+      distinctSidePaints: [0, 1].map(side => new Set(paints.map(paint => paint.sides[side].hash)).size),
+    };
+  }, {host, from, duration});
+}
+
 function monitor(page) {
   const seen = {responses: new Map(), requests: [], images: [], tyranidAtlas: [], errors: []};
   page.on("console", message => { if (message.type() === "error") seen.errors.push(`console: ${message.text()}`); });
@@ -72,19 +183,21 @@ function monitor(page) {
   return seen;
 }
 
-async function prepare(page, theme, motion) {
+async function prepare(page, theme, motion, {construction = "armor", probe = installPaintProbe} = {}) {
   await page.route("**/task-catalog.v1.json", route => route.fulfill({contentType: "application/json", body: JSON.stringify(catalogue)}));
-  await installPaintProbe(page);
-  await page.addInitScript(({theme, motion}) => {
+  await probe(page);
+  await page.addInitScript(({theme, motion, construction}) => {
     const seed = (key, value) => {
       if (localStorage.getItem(key) === null) localStorage.setItem(key, value);
     };
     seed("cattasks-theme", theme.toLowerCase());
     seed("cattasks-ambient-motion", String(motion));
-    seed("cattasks-header-construction", "armor");
-  }, {theme, motion});
-  await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
+    seed("cattasks-header-construction", construction);
+  }, {theme, motion, construction});
+  const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
+  assert.equal(response?.status(), 200, "the isolated dashboard responds with HTTP 200");
   await page.getByRole("button", {name: /Choose theme.*current:/i}).waitFor({state: "visible"});
+  await page.getByRole("heading", {name: fixtureTitle, exact: true}).waitFor({state: "visible", timeout: 12_000});
   await page.locator(".monaco-editor").first().waitFor({state: "visible"});
 }
 
@@ -211,4 +324,111 @@ test("themed creature action sheets are real, byte-identified, route-safe and Mo
     await assertMotionSuppressedAtWidth(browser, 1799, "reduce", true);
     await assertMotionSuppressedAtWidth(browser, 1799, "no-preference", false);
   } finally { await browser.close(); }
+});
+
+test("Khorne Tyranid paints its idle poses without redrawing offscreen", {timeout: 45_000}, async report => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 700, height: 900}, deviceScaleFactor: 1, reducedMotion: "no-preference"});
+  try {
+    const page = await context.newPage(), seen = monitor(page);
+    await prepare(page, "Khorne", true, {probe: installRenderBudgetProbe});
+    const strip = page.getByLabel("Pet feeding strip", {exact: true});
+    const canvas = strip.locator("[data-pet-renderer='tyranid'] canvas");
+    const entry = await renderMark(page);
+    await strip.getByRole("button", {name: "Feed pet", exact: true}).scrollIntoViewIfNeeded();
+    await canvas.waitFor({state: "visible"});
+    await waitForBudgetPaint(page, "pet", entry);
+    const state = () => strip.getAttribute("data-pet-state");
+    assert.equal(await state(), "idle", "the visible painted pet enters the idle measurement without a queued meal");
+    const idleStart = await renderMark(page);
+    const idle = await renderBudget(page, "pet", idleStart, 5000);
+    assert.equal(await state(), "idle", "the pet remains idle throughout the measured window");
+
+    const exit = await renderMark(page);
+    await page.evaluate(() => window.scrollTo({top: 0, behavior: "instant"}));
+    await page.waitForFunction(() => document.querySelector("[aria-label='Pet feeding strip']")?.getBoundingClientRect().top >= innerHeight);
+    await canvas.waitFor({state: "detached"});
+    const offscreenStart = await renderMark(page);
+    const offscreen = await renderBudget(page, "pet", offscreenStart, 5000);
+    const reentry = await renderMark(page);
+    await strip.getByRole("button", {name: "Feed pet", exact: true}).scrollIntoViewIfNeeded();
+    await canvas.waitFor({state: "visible"});
+    await waitForBudgetPaint(page, "pet", reentry);
+    const entryPaint = await renderBudget(page, "pet", entry, idleStart - entry);
+    const exitPaint = await renderBudget(page, "pet", exit, offscreenStart - exit);
+    const reentryPaint = await renderBudget(page, "pet", reentry);
+    report.diagnostic(JSON.stringify({host: "Tyranid", viewport: [700, 900], dpr: 1, entryPaint, idle, exitPaint, offscreen, reentryPaint}));
+    assert.ok(idle.poseChanges >= 16 && idle.poseChanges <= 21, "the 260ms idle animation changes visible pose about nineteen times in five seconds");
+    assert.equal(offscreen.clears, 0, "the detached pet canvas makes no offscreen color clears");
+    assert.equal(offscreen.colorDrawCalls, 0, "the detached pet canvas makes no offscreen draw calls");
+    assert.ok(reentryPaint.clears > 0 && reentryPaint.paintSamples > 0, "viewport re-entry makes a new clear and visible paint");
+    assert.deepEqual(seen.errors, [], "browser diagnostics remain clean");
+    assert.ok(idle.clears >= idle.poseChanges && idle.clears <= idle.poseChanges + 2, "visible pose changes explain the default-framebuffer clears, with up to two sampling-boundary poses");
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("Tzeentch Industrial paints only eligible idle frames at its three viewport widths", {timeout: 55_000}, async report => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1600, height: 900}, deviceScaleFactor: 1, reducedMotion: "no-preference"});
+  try {
+    const page = await context.newPage(), seen = monitor(page);
+    await prepare(page, "Tzeentch", true, {construction: "industrial", probe: installRenderBudgetProbe});
+    const host = page.locator("[data-cattasks-ambient]");
+    const canvas = host.locator("canvas");
+    const assertLayout = async width => {
+      assert.deepEqual(await page.evaluate(() => [innerWidth, innerHeight, devicePixelRatio]), [width, 900, 1]);
+      assert.equal(await page.locator("[data-cattasks-page]").first().getAttribute("data-cattasks-theme"), "tzeentch");
+      assert.equal(await page.locator("[data-v146-header]").getAttribute("data-v146-construction"), "industrial");
+      assert.equal(await host.count(), 1, "the observable ambient layer exists at each width");
+    };
+    await assertLayout(1600);
+    await canvas.waitFor({state: "visible"});
+    await waitForBudgetPaint(page, "ambient", 0, 1600, true);
+    await assertApprovedIdleSheets(seen, "Tzeentch");
+    const auditedSurface = await host.evaluate(() => {
+      const workspace = document.querySelector("[data-cattasks-workspace-content]").getBoundingClientRect();
+      return {gutters: [workspace.left, innerWidth - workspace.right]};
+    });
+    const auditedStart = await renderMark(page);
+    const audited = await renderBudget(page, "ambient", auditedStart, 5000);
+
+    const expand = await renderMark(page);
+    await page.setViewportSize({width: 1799, height: 900});
+    await assertLayout(1799);
+    await canvas.waitFor({state: "visible"});
+    await waitForBudgetPaint(page, "ambient", expand, 1799, true);
+    await assertApprovedIdleSheets(seen, "Tzeentch");
+    const movingStart = await renderMark(page);
+    const moving = await renderBudget(page, "ambient", movingStart, 5000);
+
+    const widen = await renderMark(page);
+    await page.setViewportSize({width: 1920, height: 900});
+    await assertLayout(1920);
+    await canvas.waitFor({state: "visible"});
+    await waitForBudgetPaint(page, "ambient", widen, 1920, true);
+    const staticStart = await renderMark(page);
+    const still = await renderBudget(page, "ambient", staticStart, 5000);
+    assert.equal(await canvas.count(), 1, "the static scene retains its painted host");
+    const expansionPaint = await renderBudget(page, "ambient", expand, movingStart - expand);
+    const wideningPaint = await renderBudget(page, "ambient", widen, staticStart - widen);
+    report.diagnostic(JSON.stringify({host: "Ambient", viewports: [[1600, 900], [1799, 900], [1920, 900]], dpr: 1, auditedSurface, audited, expansionPaint, moving, wideningPaint, still}));
+    const movingWindows = [[1600, audited], [1799, moving]];
+    for (const [width, sample] of movingWindows) {
+      assert.ok(sample.poseChanges > 10 && sample.distinctSidePaints[0] > 1, `${width}px moving actor changes actual framebuffer pixels repeatedly`);
+      assert.equal(sample.distinctSidePaints[1], 1, `${width}px sibling retains its static pose`);
+    }
+    assert.ok(wideningPaint.clears > 0 && wideningPaint.paintSamples > 0, "resizing to the static width produces a real recompose");
+    assert.equal(still.clears, 0, "the settled wide static scene makes no superfluous color clears");
+    assert.equal(still.colorDrawCalls, 0, "the settled wide static scene makes no superfluous draw calls");
+    assert.deepEqual(seen.errors, [], "browser diagnostics remain clean");
+    assert.deepEqual(movingWindows.filter(([, sample]) => sample.clears < sample.poseChanges || sample.clears > 81)
+      .map(([width, sample]) => ({width, clears: sample.clears, poseChanges: sample.poseChanges})), [],
+    "both moving idle clips use at most 81 passes per five seconds and paint their observed pose changes");
+  } finally {
+    await context.close();
+    await browser.close();
+  }
 });

@@ -191,6 +191,165 @@ test("CatTasks pet strip is a shallow accessible footer without the retired game
   }
 });
 
+async function selectCompactPetAppearance(page, theme, reduce) {
+  const trigger = page.getByRole("button", {name: /Choose theme \(current:/});
+  await trigger.click();
+  const appearance = page.getByRole("group", {name: "Appearance", exact: true});
+  const motion = appearance.getByRole("button", {name: "Motion", exact: true});
+  assert.equal(await motion.getAttribute("aria-pressed"), "true", "fresh Appearance starts with Motion enabled");
+  if (!reduce) await motion.click();
+  assert.equal(await motion.getAttribute("aria-pressed"), String(reduce), "Appearance reports the selected Motion state");
+  await appearance.getByRole("button", {name: theme, exact: true}).click();
+  await page.locator(`[data-cattasks-theme='${theme.toLowerCase()}']`).waitFor({state: "attached", timeout: 5_000});
+  assert.equal(await page.evaluate(() => matchMedia("(prefers-reduced-motion: reduce)").matches), reduce);
+}
+
+async function readableStripText(locator) {
+  return locator.evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const text = range.getBoundingClientRect();
+    const strip = element.closest("[aria-label='Pet feeding strip']").getBoundingClientRect();
+    if (text.width === 0 || text.height === 0 || text.left < Math.max(0, strip.left) - 1 ||
+      text.right > Math.min(innerWidth, strip.right) + 1 || text.top < Math.max(0, strip.top) - 1 ||
+      text.bottom > Math.min(innerHeight, strip.bottom) + 1) return false;
+    for (let node = element; node && node !== document.body; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.visibility !== "visible" || Number(style.opacity) === 0 ||
+        style.clipPath !== "none" || style.clip !== "auto" || style.fontSize === "0px") return false;
+      const box = node.getBoundingClientRect();
+      if (style.overflowX !== "visible" && (text.left < box.left - 1 || text.right > box.right + 1)) return false;
+      if (style.overflowY !== "visible" && (text.top < box.top - 1 || text.bottom > box.bottom + 1)) return false;
+    }
+    return true;
+  });
+}
+
+async function movingParts(strip) {
+  return strip.evaluate(element => element.getAnimations({subtree: true})
+    .filter(animation => animation.playState === "running")
+    .map(animation => animation.animationName || animation.transitionProperty || animation.id));
+}
+
+async function labelFocusOutline(label) {
+  return label.evaluate(element => {
+    const style = getComputedStyle(element);
+    const outline = `${style.outline} / ${style.outlineOffset}`;
+    const width = parseFloat(style.outlineWidth);
+    const offset = parseFloat(style.outlineOffset);
+    const box = element.getBoundingClientRect();
+    const outset = width + offset;
+    const ring = {left: box.left - outset, right: box.right + outset, top: box.top - outset, bottom: box.bottom + outset};
+    const fits = (start, end, clipStart, clipEnd) => start >= clipStart - 0.5 && end <= clipEnd + 0.5;
+    let visible = width > 0 && style.outlineStyle !== "none" && style.outlineStyle !== "hidden" &&
+      style.outlineColor !== "rgba(0, 0, 0, 0)" && ring.right - ring.left > 2 * width && ring.bottom - ring.top > 2 * width &&
+      fits(ring.left, ring.right, 0, innerWidth) && fits(ring.top, ring.bottom, 0, innerHeight);
+    for (let parent = element.parentElement; visible && parent; parent = parent.parentElement) {
+      const parentStyle = getComputedStyle(parent);
+      const parentBox = parent.getBoundingClientRect();
+      const left = parentBox.left + parent.clientLeft;
+      const top = parentBox.top + parent.clientTop;
+      visible = (parentStyle.overflowX === "visible" || fits(ring.left, ring.right, left, left + parent.clientWidth)) &&
+        (parentStyle.overflowY === "visible" || fits(ring.top, ring.bottom, top, top + parent.clientHeight));
+    }
+    return {outline, visible};
+  });
+}
+
+for (const reduce of [false, true]) {
+  for (const theme of ["Light", "Dark", "Khorne", "Tzeentch"]) {
+    const mode = reduce ? "OS reduced motion" : "Motion off";
+    test(`CatTasks compact static Feed in ${theme} with ${mode}`, {timeout: 35_000}, async () => {
+      const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+      try {
+        const context = await browser.newContext({
+          viewport: {width: 390, height: 844},
+          hasTouch: true,
+          reducedMotion: reduce ? "reduce" : "no-preference",
+        });
+        try {
+          const page = await context.newPage();
+          const diagnostics = await prepare(context, page);
+          await selectCompactPetAppearance(page, theme, reduce);
+          const strip = page.getByLabel(stripName, {exact: true});
+          const feed = await waitForEnabledFeed(strip);
+          const status = strip.getByRole("status");
+          await strip.scrollIntoViewIfNeeded();
+          const box = await strip.boundingBox();
+          assert.ok(box && box.x >= 0 && box.x + box.width <= 390 && box.y >= 0 && box.y + box.height <= 844,
+            "the complete compact strip is visible in the viewport");
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth === innerWidth), true, "there is no horizontal page overflow");
+          assert.equal(await page.evaluate(() => navigator.maxTouchPoints > 0), true, "the browser exposes emulated touch");
+          const labelBeforeFocus = await feed.textContent();
+          const labelReadable = await readableStripText(feed);
+          const animationsAtIdle = await movingParts(strip);
+
+          await page.clock.install({time: new Date("2026-01-01T00:00:00Z")});
+          await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1_000);
+          const firstPosition = await dropAt(page, strip, 0.29);
+          const mouseStatus = {text: await status.textContent(), readable: await readableStripText(status)};
+          const motionsDuringTravel = await movingParts(strip);
+
+          await page.touchscreen.tap(box.x + box.width * 0.73, box.y + box.height / 2);
+          await strip.locator("[data-pet='food']").nth(1).waitFor({state: "attached", timeout: 2_000});
+          const touchPositions = await foodPositions(strip);
+          assert.equal(touchPositions.length, 2, "emulated touch adds exactly one food without duplicating the mouse item");
+          assert.ok(touchPositions.includes(firstPosition) && touchPositions.some(position => position > 50), "touch uses its actual hit position");
+          const touchStatus = {text: await status.textContent(), readable: await readableStripText(status)};
+
+          await feed.focus();
+          await page.keyboard.press("Shift+Tab");
+          assert.equal(await feed.evaluate(element => document.activeElement === element), false, "keyboard navigation leaves Feed");
+          const label = feed.getByText("Feed pet", {exact: true});
+          const unfocusedOutline = await labelFocusOutline(label);
+          await page.keyboard.press("Tab");
+          assert.equal(await feed.evaluate(element => document.activeElement === element && element.matches(":focus-visible")), true,
+            "a forward Tab returns to Feed with visible-focus semantics");
+          const focusedOutline = await labelFocusOutline(label);
+          assert.ok(focusedOutline.visible && focusedOutline.outline !== unfocusedOutline.outline,
+            `Tab paints an unclipped outline around the Feed label (${unfocusedOutline.outline} → ${focusedOutline.outline})`);
+          await page.keyboard.press("Enter");
+          await strip.locator("[data-pet='food']").nth(2).waitFor({state: "attached", timeout: 2_000});
+          assert.equal((await foodPositions(strip)).length, 3, "Enter adds exactly one food after the pointer and touch actions");
+          assert.equal(await countAt(strip, "food", 50), 1, "keyboard action targets the native center");
+          const keyboardStatus = {text: await status.textContent(), readable: await readableStripText(status)};
+
+          await advanceUntil(page, () => strip.getAttribute("data-pet-state").then(state => state === "eating"), "the first queued item reaches eating");
+          const eatingStatus = {text: await status.textContent(), readable: await readableStripText(status)};
+          const motionsDuringEating = await movingParts(strip);
+          assertCleanDiagnostics(diagnostics);
+
+          assert.deepEqual({
+            labelBeforeFocus: labelBeforeFocus.trim(),
+            labelReadable,
+            mouseStatus,
+            touchStatus,
+            keyboardStatus,
+            eatingStatus,
+            animationsAtIdle,
+            motionsDuringTravel,
+            motionsDuringEating,
+          }, {
+            labelBeforeFocus: "Feed pet",
+            labelReadable: true,
+            mouseStatus: {text: "Food added", readable: true},
+            touchStatus: {text: "Food added", readable: true},
+            keyboardStatus: {text: "Food added", readable: true},
+            eatingStatus: {text: "Pet is eating", readable: true},
+            animationsAtIdle: [],
+            motionsDuringTravel: [],
+            motionsDuringEating: [],
+          }, "paused motion retains visible guidance and genuine state feedback without looping or travel animation");
+        } finally {
+          await context.close();
+        }
+      } finally {
+        await browser.close();
+      }
+    });
+  }
+}
+
 test("CatTasks pet strip processes its horizontal food queue deterministically and keeps pile clocks independent", {timeout: 45_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1440, height: 900}});

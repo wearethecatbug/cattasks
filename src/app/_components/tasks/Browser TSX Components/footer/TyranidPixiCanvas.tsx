@@ -78,25 +78,39 @@ export default function TyranidPixiCanvas({eligibilityRef, trackRef, position, b
                 const {TyranidActor} = await import('../../feature/pixi/petstrip/TyranidActor');
                 if (!isEligible() || token !== generation) return;
                 reduced = reducedQuery;
-                actor = new TyranidActor(textures, {position: 0, groundY: target.clientHeight - 7, direction: 'right', state: 'idle', reducedMotion: reduced.matches, stateStartedAt: null});
-                app.stage.addChild(actor.actor.view.sprite); app.ticker.remove(app.render, app);
+                const pet = new TyranidActor(textures, {position: 0, groundY: target.clientHeight - 7, direction: 'right', state: 'idle', reducedMotion: reduced.matches, stateStartedAt: null});
+                actor = pet;
+                app.stage.addChild(pet.actor.view.sprite); app.ticker.remove(app.render, app);
                 app.canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none'; target.appendChild(app.canvas);
                 const geometry = {trackLeft: 0, trackWidth: 1, hostWidth: 1, height: target.clientHeight};
+                let needsPaint = true;
                 const project = (deltaMS: number, now: number) => {
                     if (!isEligible()) return;
                     const current = latest.current, activeTravel = reduced?.matches ? null : current.travel;
                     const bitePosition = projectTyranidBitePosition(current.biteTarget, current.direction, geometry.trackWidth, current.position);
                     const logicalPosition = activeTravel ? activeTravel.from + (bitePosition - activeTravel.from) * Math.min(1, Math.max(0, (now - activeTravel.startedAt) / Math.max(1, activeTravel.duration))) : bitePosition;
                     const snapshot: TyranidSnapshot = {position: geometry.trackLeft + geometry.trackWidth * logicalPosition / 100, groundY: geometry.height - 7, direction: current.direction, state: current.state, reducedMotion: reduced?.matches ?? false, stateStartedAt: current.stateStartedAt};
-                    actor?.update(snapshot, deltaMS); app.render();
+                    const poseChanged = pet.update(snapshot, deltaMS);
+                    if (needsPaint || poseChanged) {
+                        app.render();
+                        needsPaint = false;
+                    }
                 };
                 const renderStatic = () => project(0, performance.now());
                 tick = (ticker: {deltaMS: number}) => project(ticker.deltaMS, performance.now());
                 const measure = () => {
                     if (!isEligible()) return;
                     const trackBounds = track.getBoundingClientRect(), hostBounds = target.getBoundingClientRect();
-                    geometry.trackLeft = trackBounds.left - hostBounds.left; geometry.trackWidth = Math.max(1, trackBounds.width); geometry.hostWidth = Math.max(1, hostBounds.width); geometry.height = Math.max(1, target.clientHeight);
-                    app.renderer.resize(geometry.hostWidth, geometry.height); renderStatic();
+                    const hostWidth = Math.max(1, hostBounds.width), height = Math.max(1, target.clientHeight);
+                    geometry.trackLeft = trackBounds.left - hostBounds.left;
+                    geometry.trackWidth = Math.max(1, trackBounds.width);
+                    if (needsPaint || geometry.hostWidth !== hostWidth || geometry.height !== height) {
+                        geometry.hostWidth = hostWidth;
+                        geometry.height = height;
+                        app.renderer.resize(hostWidth, height);
+                        needsPaint = true;
+                    }
+                    renderStatic();
                 };
                 observer = new ResizeObserver(measure); observer.observe(target); observer.observe(track);
                 app.ticker.start(); measure();
