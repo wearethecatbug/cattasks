@@ -1,5 +1,6 @@
 'use client';
 import React, {useEffect, useLayoutEffect, useRef, useState} from 'react';
+import type {ContentTab} from '@/app/_components/tasks/context/taskWorkspaceState';
 import styles from './MainTaskContentPanel.module.css';
 import {useTaskContext} from '../../context/TaskProvider';
 import MainBtnShowSolution from './MainBtnShowSolution';
@@ -22,6 +23,10 @@ export type ContinueSelectionFocus = {
 type Props = React.HTMLAttributes<HTMLDivElement> & {
     readonly continueSelectionFocus: React.RefObject<ContinueSelectionFocus | null>;
 };
+
+type RevealedHints = {taskId: string | undefined; count: number};
+type HiddenHints = {taskId: string | undefined; indexes: readonly number[]};
+type PreviousContentTab = Exclude<ContentTab, 'solution'>;
 
 function getDeclaredBuiltInExamples(
     taskId: string,
@@ -47,9 +52,9 @@ function getStarterSignature(starterCode: string | undefined): string | undefine
 
 export default function MainTaskContentPanel({className, continueSelectionFocus, ...rest}: Props) {
     const [isMinimized, setIsMinimized] = useState(false);
-    const [revealedHints, setRevealedHints] = useState<{taskId: string | undefined; count: number}>({taskId: undefined, count: 0});
-    const [hiddenHints, setHiddenHints] = useState<{taskId: string | undefined; indexes: readonly number[]}>({taskId: undefined, indexes: []});
-    const [previousContentTab, setPreviousContentTab] = useState<'description' | 'hint' | 'mySolution'>('description');
+    const [revealedHints, setRevealedHints] = useState<RevealedHints>({taskId: undefined, count: 0});
+    const [hiddenHints, setHiddenHints] = useState<HiddenHints>({taskId: undefined, indexes: []});
+    const [previousContentTab, setPreviousContentTab] = useState<PreviousContentTab>('description');
     const {theme} = useCatTasksTheme();
 
     const {

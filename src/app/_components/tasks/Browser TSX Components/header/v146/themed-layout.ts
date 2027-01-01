@@ -1,12 +1,13 @@
+import type {WarhammerTheme} from '@/app/_components/tasks/Browser TSX Components/taskDashboard/CatTasksTheme';
 import { getTaskLayout, getCatalogLayout } from './pure/industrial/src/geometry.mjs';
 import { getClassicLayout } from './pure/classic/src/modular-header.mjs';
-import {getChaosThemeOption} from './pure/industrial/src/theme-options.mjs';
+import {getChaosThemeOption, type CHAOS_THEME_OPTIONS} from './pure/industrial/src/theme-options.mjs';
 
 /**
  * Narrow, typed-at-the-boundary replacement for the kit's mixed header-kit
  * wrapper.  It deliberately contains no DOM/runtime/picker behaviour.
  */
-export type V146Theme = 'nurgle' | 'slaanesh' | 'khorne' | 'tzeentch';
+export type V146Theme = WarhammerTheme;
 export type V146Style = 'industrial' | 'gothic' | 'armor';
 export type V146Mode = 'task' | 'catalog';
 export type V146Options = {theme?: V146Theme; style?: V146Style; mode?: V146Mode; title?: string; taskTitle?: string; taskNumber?: number};
@@ -26,7 +27,7 @@ type HeaderLayout = {
 } & Record<string, unknown>;
 
 export function normalizeTheme(theme: V146Theme): string {
-  return getChaosThemeOption(theme).headerTheme;
+  return getChaosThemeOption(theme satisfies keyof typeof CHAOS_THEME_OPTIONS).headerTheme;
 }
 
 /**

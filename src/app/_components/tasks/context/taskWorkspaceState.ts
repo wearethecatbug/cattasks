@@ -91,7 +91,8 @@ export function isFullTestPass(result: IsolatedTaskResult): boolean {
 }
 
 export type ContentTab = 'description' | 'solution' | 'hint' | 'mySolution';
-export type TaskRunRecord = { readonly mode: 'run' | 'test'; readonly result: IsolatedTaskResult };
+type TaskRunMode = 'run' | 'test';
+export type TaskRunRecord = { readonly mode: TaskRunMode; readonly result: IsolatedTaskResult };
 export type TaskWorkspace = {
     readonly draft: string;
     readonly draftGeneration: number;
@@ -112,7 +113,7 @@ export type TaskRunToken = {
     readonly selectionGeneration: number;
     readonly draftGeneration: number;
     readonly runGeneration: number;
-    readonly mode: TaskRunRecord['mode'];
+    readonly mode: TaskRunMode;
 };
 
 const emptyWorkspace = (starterCode: string): TaskWorkspace => ({draft: starterCode, draftGeneration: 0, runGeneration: 0});
@@ -167,7 +168,7 @@ export function beginTaskRun(
     state: TaskWorkspaceState,
     id: string,
     starterCode: string,
-    mode: TaskRunRecord['mode'],
+    mode: TaskRunMode,
 ): {state: TaskWorkspaceState; token: TaskRunToken} | null {
     if (state.selectedId !== id) return null;
     const workspace = workspaceFor(state, id, starterCode);

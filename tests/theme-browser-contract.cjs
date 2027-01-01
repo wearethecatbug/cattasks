@@ -775,6 +775,84 @@ test("Khorne is a keyboard-accessible persisted choice with distinct Task and ca
   } finally { await context.close(); await browser.close(); }
 });
 
+test("rapid keyboard catalogue reopen keeps Search tasks focused", {timeout: 60_000}, async t => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  try {
+    for (const [theme, headerSelector] of [
+      ["Light", "[data-cattasks-header='capybara']"],
+      ["Khorne", "[data-v146-header][data-warhammer-variant='khorne']"],
+    ]) {
+      await t.test(theme, async () => {
+        const context = await browser.newContext({viewport: {width: 1200, height: 920}});
+        try {
+          const page = await context.newPage();
+          await page.clock.install();
+          const diagnostics = await prepare(page);
+          await chooseTheme(page, theme);
+          const active = page.locator(":focus");
+          const opener = page.locator(headerSelector).getByRole("button", {name: "All tasks", exact: true});
+          const back = page.getByRole("button", {name: "Back to task", exact: true});
+          const search = page.getByRole("searchbox", {name: "Search tasks", exact: true});
+          const notStarted = page.getByRole("radio", {name: "Not started", exact: true});
+          const list = page.locator("section[aria-labelledby='taskListTitle']");
+          const matching = list.getByRole("heading", {name: "Theme fixture 2", exact: true});
+          const excluded = list.getByRole("heading", {name: "Theme fixture 1", exact: true});
+          const query = "fixture 2";
+          const frameMs = 16;
+          const frameLimit = 8;
+
+          async function waitForFocus(target, message) {
+            const focused = target.and(active);
+            for (let frame = 0; frame < frameLimit; frame += 1) {
+              if (await focused.count()) return;
+              await page.clock.runFor(frameMs);
+            }
+            assert.equal(await focused.count(), 1, message);
+          }
+
+          await opener.focus();
+          assert.equal(await opener.and(active).count(), 1, "All tasks starts focused");
+          await page.keyboard.press("Enter");
+          await search.and(active).waitFor();
+          await matching.waitFor();
+          await excluded.waitFor();
+          await page.keyboard.type(query);
+          await notStarted.check();
+          await excluded.waitFor({state: "detached"});
+
+          await back.focus();
+          assert.equal(await back.and(active).count(), 1, "Back to task starts focused");
+          // Reopen as soon as focus returns to the opener, before advancing the next frame.
+          await page.clock.pauseAt(await page.evaluate(() => Date.now() + 150));
+          await page.keyboard.press("Enter");
+          await waitForFocus(opener, "Back restores focus to the All tasks opener");
+          await page.keyboard.press("Enter");
+          await waitForFocus(search, "The second open initially focuses Search tasks");
+
+          const focusLoss = [];
+          for (let frame = 1; frame <= frameLimit; frame += 1) {
+            await page.clock.runFor(frameMs);
+            if (!(await search.and(active).count())) {
+              const name = await active.evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-label") || node.tagName).join(", "));
+              focusLoss.push({elapsedMs: frame * frameMs, active: name});
+            }
+          }
+          assert.equal(await search.inputValue(), query, "The second open retains the query");
+          assert.equal(await notStarted.isChecked(), true, "The second open retains the status filter");
+          assert.equal(await matching.isVisible(), true, "The matching result stays visible");
+          assert.equal(await excluded.count(), 0, "The nonmatching result stays filtered");
+          assertDiagnostics(diagnostics);
+          assert.deepEqual(focusLoss, [], "Search tasks keeps focus through subsequent frames");
+        } finally {
+          await context.close();
+        }
+      });
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 test("fresh non-Khorne and compact Khorne boots do not transfer hidden Khorne figures", {timeout: 90_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const legacyFigurePaths = [

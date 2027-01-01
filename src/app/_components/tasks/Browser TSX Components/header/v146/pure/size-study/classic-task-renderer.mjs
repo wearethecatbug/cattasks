@@ -1,4 +1,4 @@
-/** Preview-only sizing study. Approved production sources remain untouched. */
+// Render the wider Task composition selected by compact-task at the sizing breakpoint.
 import { CLASSIC_ASSETS } from '../classic/src/assets.mjs';
 import { REGISTERED_ART } from '../classic/src/registered-art.mjs';
 import { getClassicLayout as getCompactLayout, renderClassicHeader as renderCompactHeader } from '../classic/src/registered-header.mjs';
@@ -10,8 +10,8 @@ import { addGothicApexHeadroom, renderGothicApexSkull } from '../classic/src/got
 import { renderArmorClaspEmblem } from '../classic/src/armor-clasp-emblem.mjs';
 import { renderGothicCompactReturn } from '../classic/src/gothic-compact-return.mjs';
 import { renderGothicNavigationGlyph } from '../classic/src/gothic-navigation-glyphs.mjs';
+import { clamp, fitInBox, getClassicCatalogGeometry, getClassicTaskLayout, lerp, measureFor, mixRect, rounded, smooth } from '../classic/src/shared-geometry.mjs';
 
-const THEMES={nurgle:'green',slaanesh:'violet',khorne:'ember',tzeentch:'blue',green:'green',violet:'violet',ember:'ember',blue:'blue'};
 const GOTHIC_RELIEF_ASSETS={
  blue:'gothic-catalog-relief-blue-v1.png',
  green:'gothic-catalog-relief-green-v1.png',
@@ -19,88 +19,16 @@ const GOTHIC_RELIEF_ASSETS={
  violet:'gothic-catalog-relief-v2.png'
 };
 const INK={green:'#f4ecd3',violet:'#f7e9f2',ember:'#f8e6d0',blue:'#e6eff8'};
-const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
-const lerp=(a,b,t)=>a+(b-a)*t;
-const smooth=v=>{const t=clamp(v,0,1);return t*t*(3-2*t);};
-const mixRect=(a,b,t)=>a.map((v,i)=>lerp(v,b[i],t));
-function project(v,source,dest){for(let i=0;i<source.length-1;i++)if(v<=source[i+1])return dest[i]+(v-source[i])/(source[i+1]-source[i])*(dest[i+1]-dest[i]);return dest.at(-1)+(v-source.at(-1));}
-const rounded=r=>r.map(v=>Math.round(v*1000)/1000);
 const esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-function measureFor(options){return(text,size,role)=>{let n;try{n=options.measureText?.(text,size,role);}catch{/* fallback below */}return Number.isFinite(n)&&n>=0?n:String(text).length*size*.54;};}
-function wrap(value,width,size,measure){const out=[];let line='';for(const word of String(value).trim().split(/\s+/)){const next=line?line+' '+word:word;if(measure(next,size,'title')<=width){line=next;continue;}if(measure(word,size,'title')<=width){if(line)out.push(line);line=word;continue;}for(const [i,part]of word.split(/(?<=[-‐‑–—])/u).entries()){const candidate=line+(line&&i===0?' ':'')+part;if(line&&measure(candidate,size,'title')>width){out.push(line);line=part;}else line=candidate;}}if(line)out.push(line);return out.length?out:[''];}
-function fitTitle(value,width,preferred,measure,maxLines=2){let size=preferred,lines=wrap(value,width,size,measure);while(size>18&&(lines.length>maxLines||lines.some(s=>measure(s,size,'title')>width))){size=Math.max(18,size-.5);lines=wrap(value,width,size,measure);}const omitted=lines.length>maxLines,truncated=omitted||lines.some(s=>measure(s,size,'title')>width);lines=lines.slice(0,maxLines).map((line,i,shown)=>{if(measure(line,size,'title')<=width&&!(omitted&&i===shown.length-1))return line;while(line&&measure(line.trimEnd()+'…',size,'title')>width)line=line.slice(0,-1);return line.trimEnd()+'…';});return{text:String(value),fontSize:size,lines,lineHeight:size*1.08,truncated};}
-
-/** Page content fits a width-driven envelope. The envelope never depends on
- * title length or task number; page-specific composition stays inside it.
- */
-function fitInBox(value,box,preferred,measure){
- let fitted=fitTitle(value,box[2],preferred,measure,2);
- while(fitted.lines.length*fitted.lineHeight>box[3]&&fitted.fontSize>18)fitted=fitTitle(value,box[2],Math.max(18,fitted.fontSize-.5),measure,2);
- if(fitted.lines.length*fitted.lineHeight>box[3])fitted=fitTitle(value,box[2],18,measure,Math.max(1,Math.floor(box[3]/(18*1.08))));
- return{...fitted,rect:box};
-}
 
 /** Catalogue composition shares the chassis with Task, preserving its broad
  * opening and return. Only the large Gothic finial adds space above the shell. */
 function getCatalogLayout(shell,options){
- const {width,height,style,theme}=shell;
+ const {width,height,style}=shell;
  if(shell.composition==='compact')return{...getCompactLayout(width,{...options,mode:'catalog',page:'catalog'}),version:'10.9',availableWidth:shell.availableWidth,composition:'compact'};
- const measure=measureFor(options),q=shell.decor.q,d={...shell.decor},f=d.frame,rects={},hits={},labels={};
- const side=style==='gothic'?8+d.towerW:f[0]+8;
- let field=[side,f[1],width-side*2,f[3]];
- const backW=style==='gothic'?lerp(142,278,q):lerp(132,220,q),backH=style==='gothic'?lerp(50,66,q):lerp(48,70,q),backX=field[0]+field[2]-backW-20;
- let back=[backX,field[1]+(field[3]-backH)/2,backW,backH],titleBox=[field[0]+20,field[1]+12,backX-field[0]-60,field[3]-24];
- let crown=d.crest.slice();
- if(style==='gothic'){
-  const cw=Math.min(width-d.towerW*2-24,d.crest[2]*1.45),ch=cw*345/1395;
-  crown=[width/2-cw/2,f[1]-ch+8,cw,ch];
- }
- let preferred=lerp(24,34,q),backFont=lerp(15,18,q),compactTheme=null,compactMix=1;
- if(width<622){
-  const compact=getCompactLayout(Math.min(430,width),{...options,style,theme,mode:'catalog',page:'catalog'}),t=smooth((width-430)/192),shift=Math.max(0,(width-430)/2);
-  const shifted=b=>[b[0]+shift,b[1],b[2],b[3]],cb=compact.rects.back,ct=compact.labels.title.rect;
-  compactTheme=shifted(compact.rects.theme);compactMix=t;
-  const field0=[ct[0]-12+shift,Math.min(ct[1],cb[1])-5,cb[0]+cb[2]-ct[0]+24,Math.max(ct[1]+ct[3],cb[1]+cb[3])-Math.min(ct[1],cb[1])+10];
-  field=mixRect(field0,field,t);back=mixRect(shifted(cb),back,t);titleBox=mixRect(shifted(ct),titleBox,t);
-  preferred=lerp(compact.labels.title.fontSize,preferred,t);backFont=lerp(compact.labels.back.fontSize,backFont,t);
-  if(style==='gothic'){
-   const a=compact.registeredArt,source=[285,12,1395,345],x=project(source[0],a.xSource,a.xDestination)+shift,y=project(source[1],a.ySource,a.yDestination);
-   const base=[x,y,project(source[0]+source[2],a.xSource,a.xDestination)+shift-x,project(source[1]+source[3],a.ySource,a.yDestination)-y];
-   crown=mixRect(base,crown,t);
-  }else{
-   const smallScale=Math.min(1,(width-16)/414),ch=80*smallScale,cw=ch*368/255;
-   crown=mixRect([width/2-cw/2,4,cw,ch],crown,t);
-   d.shoulderH=lerp(112*smallScale,lerp(126,182,q),t);
-   const sh=d.shoulderH,sw=sh*271/361,sx=Math.max(7,f[0]-sw+3),bw=140*smallScale;
-   back=mixRect([width-sx-sw*.56-bw,back[1],bw,back[3]],back,t);
-   const safeLeft=Math.max(titleBox[0],sx+sw*.9+4),safeRight=back[0]-6;
-   titleBox=[safeLeft,titleBox[1],Math.max(44,safeRight-safeLeft),titleBox[3]];
-   preferred=lerp(20,preferred,t);
-  }
- }
- // The slate reaches the common lower casting even while its content moves
- // out of the compact two-part arrangement.
- field[3]=Math.max(field[3],f[1]+f[3]-field[1]);
- // The catalogue heading has its own left-hand balance. Keep the safe inset
- // next to the tower/shoulder, and trim the opposite side of its fitting box
- // so longer headings still wrap inside the stone instead of sliding over it.
- const titleShift=(style==='gothic'?36:28)*smooth((width-622)/418);
- titleBox[2]=Math.max(44,titleBox[2]-titleShift*2);
- if(style==='gothic'){
-  // The lower casting covers part of catalogField. Center the return plate in
-  // the visible stone opening, not in the backing plane behind that casting.
-  // At the phone edge preserve the accepted two-part composition exactly.
-  const k=crown[2]/1395,openingTop=crown[1]+318*k;
-  const openingBottom=f[1]+f[3]+8-(22+4*q);
-  const openingCenter=(openingTop+openingBottom)/2,centering=smooth((width-430)/192);
-  const oldCenter=back[1]+back[3]/2,newCenter=lerp(oldCenter,openingCenter,centering);
-  back[1]=newCenter-back[3]/2;
-  titleBox[1]+=(openingCenter-(titleBox[1]+titleBox[3]/2))*centering;
-  d.catalogOpening=[field[0],openingTop,field[2],openingBottom-openingTop];
-  d.catalogContentCenter=newCenter;
- }
- d.catalogField=field;d.catalogCrown=style==='gothic'?crown:null;if(style==='armor')d.crest=crown;d.back=back.slice();
- d.catalogReliefOpacity=style==='gothic'?smooth((width-622)/318):0;
+ const measure=measureFor(options),rects={},hits={},labels={};
+ const {decor:d,field,back,titleBox,crown,preferred,compactTheme,compactMix,backFont:baseBackFont}=getClassicCatalogGeometry(shell,options);
+ let backFont=baseBackFont;
  rects.title=field.slice();rects.back=back.slice();
  const hitHeight=Math.max(44,back[3]),hitY=Math.max(48,back[1]+back[3]/2-hitHeight/2);
  hits.back=[back[0],hitY,back[2],Math.max(44,Math.min(hitHeight,back[1]+back[3]-hitY))];
@@ -127,86 +55,7 @@ function getCatalogLayout(shell,options){
 export function getClassicLayout(availableWidth,options={}){
  const mode=(options.mode||options.page)==='catalog'?'catalog':'task',style=options.style==='armor'?'armor':'gothic';
  if(mode==='catalog')return getCatalogLayout(getClassicLayout(availableWidth,{...options,mode:'task',page:'task'}),options);
- const width=clamp(Number(availableWidth)||288,288,1040),theme=THEMES[options.theme]||'green';
- const q=clamp((width-430)/610,0,1),rects={},hits={},labels={},measure=measureFor(options);
- const frameW=Math.min(680,lerp(334,680,q)),frameX=(width-frameW)/2,frameY=style==='gothic'?lerp(82,120,q):lerp(100,132,q);
- const frameH=lerp(92,112,q),nav=lerp(44,52,q),frameInset=nav+22,titleW=frameW-frameInset*2,navY=frameY+frameH/2;
- rects.title=[frameX,frameY,frameW,frameH];
- rects.previous=[frameX+8,navY-nav/2,nav,nav];rects.next=[frameX+frameW-nav-8,navY-nav/2,nav,nav];
- if(mode==='task'){
-  hits.previous=rects.previous.slice();hits.next=rects.next.slice();
-  rects.arrowPrevious=[rects.previous[0]+nav/2-13,navY-13,26,26];rects.arrowNext=[rects.next[0]+nav/2-13,navY-13,26,26];
-  labels.number={text:'TASK '+String(options.taskNumber??1).padStart(2,'0'),rect:[frameX+frameInset,frameY+15,titleW,16],fontSize:lerp(12,13,q)};
- }
- const titleValue=mode==='catalog'?(options.catalogTitle||'All tasks'):(options.taskTitle??options.title??'Reverse a String');
- const titleBox=[frameX+frameInset,frameY+(mode==='catalog'?14:34),titleW,frameH-(mode==='catalog'?28:48)];
- labels.title=fitInBox(titleValue,titleBox,lerp(mode==='catalog'?24:22,32,q),measure);
- const backW=lerp(132,220,q),backH=lerp(48,56,q),ventBandH=lerp(38,44,q);
- const crestClearX=style==='gothic'?width/2-lerp(210,320,q)/2-backW-14:width;
- const backX=Math.max(28,Math.min(frameX-lerp(12,30,q),crestClearX));
- const backY=style==='armor'?frameY-ventBandH+6-backH:frameY-backH+10-34*q;
- rects.back=[backX,backY,backW,backH];hits.back=rects.back.slice();
- const fullBackText=mode==='catalog'?(options.backToTaskLabel||'Back to task'):(options.allTasksLabel||'All tasks');
- labels.back={text:fullBackText,fullText:fullBackText,rect:[backX+36,backY+7,backW-48,34],fontSize:lerp(15,18,q)};
- const crestW=style==='gothic'?lerp(210,320,q):lerp(118,162,q),crestH=style==='gothic'?crestW*382/954:crestW*255/368;
- const crest=[width/2-crestW/2,Math.max(4,frameY-crestH+10),crestW,crestH];
- const themeCy=style==='gothic'?crest[1]+crestH*.73:crest[1]+crestH*.46;
- rects.theme=[width/2-22,themeCy-22,44,44];hits.theme=rects.theme.slice();rects.themeHousing=crest.slice();
- const decor={q,frame:rects.title.slice(),crest,ventBandH:style==='armor'?ventBandH:undefined,towerW:style==='gothic'?lerp(68,86,q):lerp(42,86,q),back:rects.back.slice(),outerY:frameY-56,outerBottom:frameY+frameH+18};
- let height=decor.outerBottom+(style==='gothic'?32:18);
-
- // Task grows from its registered compact painting. Catalogue has its own
- // content and painting transition inside this same outer page envelope.
- if(width<622){
-  const compact=getCompactLayout(Math.min(430,width),{...options,style,mode,theme}),t=smooth((width-430)/192),shift=Math.max(0,(width-430)/2),smallScale=Math.min(1,(width-16)/414);
-  const shifted=b=>[b[0]+shift,b[1],b[2],b[3]],a=compact.registeredArt;
-  const source=style==='gothic'?[292,333,1514,331]:[268,273,1637,367];
-  const x=project(source[0],a.xSource,a.xDestination)+shift,y=project(source[1],a.ySource,a.yDestination);
-  const baseFrame=[x,y,project(source[0]+source[2],a.xSource,a.xDestination)+shift-x,project(source[1]+source[3],a.ySource,a.yDestination)-y];
-  const h=(style==='gothic'?70:60)*smallScale,w=style==='gothic'?h*954/382:h*368/255;
-  const baseCrest=[width/2-w/2,Math.max(4,compact.rects.theme[1]+22-h*(style==='gothic'?.73:.46)),w,h];
-  for(const name of['previous','next']){
-   rects[name]=mixRect(shifted(compact.rects[name]),rects[name],t);
-   if(mode==='task'){
-    hits[name]=rects[name].slice();const size=lerp(18,26,t),cy=hits[name][1]+hits[name][3]/2;
-    rects[name==='previous'?'arrowPrevious':'arrowNext']=[hits[name][0]+hits[name][2]/2-size/2,cy-size/2,size,size];
-   }
-  }
-  if(labels.number){labels.number.rect=mixRect(shifted(compact.labels.number.rect),labels.number.rect,t);labels.number.fontSize=lerp(compact.labels.number.fontSize,labels.number.fontSize,t);}
-  const bw=(style==='gothic'?304:280)*Math.min(414,width-16)/(style==='gothic'?2088:2137);
-  decor.towerW=lerp(bw,decor.towerW,t);decor.shoulderH=lerp(84*smallScale,lerp(126,182,q),t);decor.ornamentW=lerp(70*smallScale,108,t);
-  rects.title=mixRect(baseFrame,rects.title,t);decor.crest=mixRect(baseCrest,decor.crest,t);rects.themeHousing=decor.crest.slice();
-  rects.theme=mixRect(shifted(compact.rects.theme),rects.theme,t);hits.theme=rects.theme.slice();
-  const originalBack=compact.registeredArt.backReplacement?.destination||compact.rects.back;
-  rects.back=mixRect(shifted(originalBack),rects.back,t);hits.back=mixRect(shifted(compact.hits.back),hits.back,t);
-  labels.back.fontSize=lerp(compact.labels.back.fontSize,labels.back.fontSize,t);
-  const box=mixRect(shifted(compact.labels.title.rect),labels.title.rect,t),preferred=lerp(compact.labels.title.fontSize,labels.title.fontSize,t);
-  labels.title=fitInBox(titleValue,box,preferred,measure);
-  height=lerp(compact.height,height,t);
- }
- // The stem is artwork, not part of the text area. On narrow Armor headers
- // reserve its bottom before placing the task number and two live title lines.
- if(style==='armor'&&labels.number){
-  const n=labels.number.rect,c=decor.crest,numberY=Math.max(n[1],c[1]+c[3]+2);
-  labels.number.rect=[n[0],numberY,n[2],n[3]];
-  const titleY=Math.max(labels.title.rect[1],numberY+n[3]+2);
-  const titleBottom=rects.title[1]+rects.title[3]-4;
-  labels.title=fitInBox(titleValue,[labels.title.rect[0],titleY,labels.title.rect[2],titleBottom-titleY],labels.title.fontSize,measure);
- }
- // Full destination labels appear only when their icon+label group fits. The
- // return housing itself has identical geometry in both modes.
- const back=rects.back,icon=16,gap=8,pad=12,customLabel=mode==='task'?options.allTasksLabel:options.backToTaskLabel;
- const backText=!customLabel&&(width<480||measure(fullBackText,labels.back.fontSize,'back')+icon+gap+pad*2>back[2])?'Back':fullBackText;
- let backFont=labels.back.fontSize;while(backFont>12&&measure(backText,backFont,'back')>back[2]-pad*2)backFont-=.25;
- const useIcon=back[2]>=measure(backText,backFont,'back')+icon+gap+pad*2;
- const labelW=Math.min(measure(backText,backFont,'back'),back[2]-pad*2),groupW=labelW+(useIcon?icon+gap:0),gx=back[0]+(back[2]-groupW)/2,cy=back[1]+back[3]/2;
- if(useIcon)rects.backArrow=[gx,cy-icon/2,icon,icon];
- labels.back={...labels.back,text:backText,fullText:fullBackText,fontSize:backFont,rect:[gx+(useIcon?icon+gap:0),cy-18,labelW,36]};
- decor.frame=rects.title.slice();decor.back=rects.back.slice();decor.outerY=rects.title[1]-56;decor.outerBottom=rects.title[1]+rects.title[3]+18;
- for(const [key,r]of Object.entries(rects))rects[key]=rounded(r);for(const [key,r]of Object.entries(hits))hits[key]=rounded(r);for(const l of Object.values(labels))l.rect=rounded(l.rect);
- const anchor={width,height,baseline:decor.frame[1]+decor.frame[3],centerX:width/2,frame:rects.title.slice(),crest:rects.themeHousing.slice(),back:rects.back.slice(),theme:rects.theme.slice(),outerY:decor.outerY,outerBottom:decor.outerBottom};
- delete hits.theme;
- return{version:'10.9',width,height,availableWidth:Number(availableWidth),style,mode,theme,rects,hits,labels,text:labels,decor,anchor,artScale:1,composition:'modular',showTheme:false,appearanceLocation:'external'};
+ return getClassicTaskLayout(availableWidth,options,style);
 }
 
 export function renderClassicHeader(layout,options={}){

@@ -2,17 +2,20 @@
 
 import {createContext, useContext} from 'react';
 
-export const catTasksThemes = ['light', 'dark', 'khorne', 'nurgle', 'slaanesh', 'tzeentch'] as const;
+const warhammerThemes = ['khorne', 'nurgle', 'slaanesh', 'tzeentch'] as const;
+export const catTasksThemes = ['light', 'dark', ...warhammerThemes] as const;
 
 export type CatTasksTheme = (typeof catTasksThemes)[number];
-export type WarhammerTheme = Exclude<CatTasksTheme, 'light' | 'dark'>;
+export type WarhammerTheme = (typeof warhammerThemes)[number];
+
+const warhammerThemeSet = new Set<CatTasksTheme>(warhammerThemes);
 
 export function getCatTasksTheme(value: string | null): CatTasksTheme {
     return catTasksThemes.find(theme => theme === value) ?? 'light';
 }
 
 export function isWarhammerTheme(theme: CatTasksTheme): theme is WarhammerTheme {
-    return theme === 'khorne' || theme === 'nurgle' || theme === 'slaanesh' || theme === 'tzeentch';
+    return warhammerThemeSet.has(theme);
 }
 
 export type CatTasksThemeContextValue = {

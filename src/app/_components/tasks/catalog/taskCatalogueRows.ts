@@ -1,9 +1,8 @@
 import type {CatalogTask, TaskDifficulty} from './taskCatalog';
 import {hasMeaningfulTaskDraft, type TaskWorkspace, type TaskWorkspaceState} from '../context/taskWorkspaceState';
-import type {CustomTaskTopic} from '../customTasks/customTaskTypes';
+import type {AuthoredTaskTopic, TaskTopic} from './taskTopics';
 
-export const TASK_TOPICS = ['Arrays', 'Strings', 'Numbers', 'Logic'] as const;
-export type TaskTopic = (typeof TASK_TOPICS)[number] | 'Uncategorized';
+export {TASK_TOPICS, type TaskTopic} from './taskTopics';
 export type TaskProgressStatus = 'Not started' | 'In progress' | 'Completed';
 
 // Built-in topics stay in this projection layer so imported records retain their own topic ownership.
@@ -53,7 +52,7 @@ export function getTaskProgressStatus(
         ? 'In progress' : 'Not started';
 }
 
-export function getTaskCatalogueRow(task: CatalogTask, customTopics: ReadonlyMap<string, CustomTaskTopic | undefined>,
+export function getTaskCatalogueRow(task: CatalogTask, customTopics: ReadonlyMap<string, AuthoredTaskTopic | undefined>,
                                     status: TaskProgressStatus, isCurrent: boolean): TaskCatalogueRow {
     return {
         id: task.id,
@@ -70,7 +69,7 @@ export function getTaskCatalogueRow(task: CatalogTask, customTopics: ReadonlyMap
 export function getTaskCatalogueRows(
     tasks: readonly CatalogTask[],
     state: TaskWorkspaceState,
-    customTopics: ReadonlyMap<string, CustomTaskTopic | undefined> = new Map(),
+    customTopics: ReadonlyMap<string, AuthoredTaskTopic | undefined> = new Map(),
     savedDraftProgress: ReadonlySet<string> = new Set(),
     durableStatus: ReadonlyMap<string, TaskProgressStatus> = new Map(),
 ): readonly TaskCatalogueRow[] {

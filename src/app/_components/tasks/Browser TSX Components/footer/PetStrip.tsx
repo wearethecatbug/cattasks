@@ -3,7 +3,7 @@
 import {useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent} from 'react';
 import styles from './PetStrip.module.css';
 import {isWarhammerTheme, useCatTasksTheme} from '../taskDashboard/CatTasksTheme';
-import TyranidPixiCanvas, {projectTyranidBitePosition, TYRANID_BITE_OFFSET_PX} from './TyranidPixiCanvas';
+import TyranidPixiCanvas, {projectTyranidBitePosition, TYRANID_BITE_OFFSET_PX, type PetDirection, type TyranidTravel} from './TyranidPixiCanvas';
 import type {TyranidAnimation} from '../../feature/pixi/petstrip/TyranidActor';
 
 const INITIAL_DOG_POSITION = 6;
@@ -19,12 +19,10 @@ const TYRANID_ACID_DURATION_MS = 740;
 const TYRANID_ACID_PHASE_DURATIONS = [100, 110, 150, 120, 120, 140];
 
 type PetState = 'idle' | 'running' | 'eating' | 'acid' | 'sleeping';
-type DogDirection = 'left' | 'right';
 
 type Food = { id: number; position: number };
-type Pile = { id: number; anchor: number; direction: DogDirection; offset: number };
+type Pile = { id: number; anchor: number; direction: PetDirection; offset: number };
 type Acid = {id: number; position: number; phase: number};
-type TyranidTravel = {from: number; startedAt: number; duration: number} | null;
 
 function clampPosition(position: number): number {
     return Math.min(100, Math.max(0, position));
@@ -49,18 +47,18 @@ export default function PetStrip() {
     const usesTyranid = isWarhammerTheme(theme);
     const [isReady, setIsReady] = useState(false);
     const [dogPosition, setDogPosition] = useState(INITIAL_DOG_POSITION);
-    const [dogDirection, setDogDirection] = useState<DogDirection>('right');
+    const [dogDirection, setDogDirection] = useState<PetDirection>('right');
     const [dogState, setDogState] = useState<PetState>('idle');
     const [tyranidPosition, setTyranidPosition] = useState(INITIAL_DOG_POSITION);
-    const [tyranidDirection, setTyranidDirection] = useState<DogDirection>('right');
-    const [tyranidState, setTyranidState] = useState<PetState>('idle');
+    const [tyranidDirection, setTyranidDirection] = useState<PetDirection>('right');
+    const [tyranidState, setTyranidState] = useState<TyranidAnimation>('idle');
     const [tyranidBiteTarget, setTyranidBiteTarget] = useState<number | null>(null);
     const [tyranidStateStartedAt, setTyranidStateStartedAt] = useState<number | null>(null);
     const [travelDuration, setTravelDuration] = useState(320);
     const [foods, setFoods] = useState<Food[]>([]);
     const [piles, setPiles] = useState<Pile[]>([]);
     const [acidEffects, setAcidEffects] = useState<Acid[]>([]);
-    const [tyranidTravel, setTyranidTravel] = useState<TyranidTravel>(null);
+    const [tyranidTravel, setTyranidTravel] = useState<TyranidTravel | null>(null);
     const [dogStatus, setDogStatus] = useState('Pet is waiting for food');
     const [tyranidStatus, setTyranidStatus] = useState('Pet is waiting for food');
     const [isStripVisible, setIsStripVisible] = useState(false);
@@ -71,9 +69,9 @@ export default function PetStrip() {
     const trackRef = useRef<HTMLSpanElement | null>(null);
     const dogRef = useRef<HTMLSpanElement | null>(null);
     const dogPositionRef = useRef(INITIAL_DOG_POSITION);
-    const dogDirectionRef = useRef<DogDirection>('right');
+    const dogDirectionRef = useRef<PetDirection>('right');
     const tyranidPositionRef = useRef(INITIAL_DOG_POSITION);
-    const tyranidDirectionRef = useRef<DogDirection>('right');
+    const tyranidDirectionRef = useRef<PetDirection>('right');
     const tyranidBiteTargetRef = useRef<number | null>(null);
     const foodsRef = useRef<Food[]>([]);
     const activeTargetRef = useRef<Food | null>(null);
@@ -369,7 +367,7 @@ export default function PetStrip() {
                     </span>
                 ))}
             </span>
-            {rendersTyranid && <TyranidPixiCanvas eligibilityRef={stripIntersectionRef} trackRef={trackRef} position={tyranidPosition} biteTarget={tyranidBiteTarget} direction={tyranidDirection} state={tyranidState as TyranidAnimation} stateStartedAt={tyranidStateStartedAt} travel={tyranidTravel}/>}
+            {rendersTyranid && <TyranidPixiCanvas eligibilityRef={stripIntersectionRef} trackRef={trackRef} position={tyranidPosition} biteTarget={tyranidBiteTarget} direction={tyranidDirection} state={tyranidState} stateStartedAt={tyranidStateStartedAt} travel={tyranidTravel}/>}
             <button aria-label="Feed pet" className={styles.feedButton} disabled={!isReady} onClick={handleFeedClick} type="button"><span className={styles.feedLabel}>Feed pet</span></button>
             <span className={styles.status} role="status">{status}</span>
         </section>
