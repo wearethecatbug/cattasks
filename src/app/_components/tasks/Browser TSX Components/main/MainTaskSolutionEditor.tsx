@@ -223,11 +223,10 @@ type EditorTouchGesture = {
     identifier: number;
     startX: number;
     startY: number;
+    lastX: number;
     lastY: number;
-    scrollTop: number;
-    maxScrollTop: number;
-    outerScroller?: Element | null;
-    deltaY: number;
+    axis: 'horizontal' | 'vertical' | null;
+    move: { x: number; y: number } | null;
     forwarded: boolean;
 };
 
@@ -259,10 +258,10 @@ function enableTouchScrollHandoff(instance: editor.IStandaloneCodeEditor) {
             identifier: touch.identifier,
             startX: touch.clientX,
             startY: touch.clientY,
+            lastX: touch.clientX,
             lastY: touch.clientY,
-            scrollTop: instance.getScrollTop(),
-            maxScrollTop: instance.getScrollHeight() - instance.getLayoutInfo().height,
-            deltaY: 0,
+            axis: null,
+            move: null,
             forwarded: false,
         };
     }, observe);
@@ -273,30 +272,45 @@ function enableTouchScrollHandoff(instance: editor.IStandaloneCodeEditor) {
         }
         const touch = event.changedTouches.item(0);
         if (!gesture || touch?.identifier !== gesture.identifier) return;
-        gesture.deltaY = gesture.lastY - touch.clientY;
+        gesture.move = {x: gesture.lastX - touch.clientX, y: gesture.lastY - touch.clientY};
+        gesture.lastX = touch.clientX;
         gesture.lastY = touch.clientY;
-        const totalY = gesture.startY - touch.clientY;
-        const totalX = gesture.startX - touch.clientX;
-        if (gesture.outerScroller !== undefined || Math.max(Math.abs(totalY), Math.abs(totalX)) < TOUCH_SCROLL_THRESHOLD) return;
-
-        const atEdge = totalY < 0 ? gesture.scrollTop <= 0 : gesture.scrollTop >= gesture.maxScrollTop;
-        gesture.outerScroller = atEdge && Math.abs(totalY) > Math.abs(totalX) ? findOuterScroller(node, totalY) : null;
+        if (gesture.axis === null) {
+            const distanceX = Math.abs(gesture.startX - touch.clientX);
+            const distanceY = Math.abs(gesture.startY - touch.clientY);
+            if (Math.max(distanceX, distanceY) >= TOUCH_SCROLL_THRESHOLD) {
+                gesture.axis = distanceY > distanceX ? 'vertical' : 'horizontal';
+            }
+        }
     }, observe);
     node.addEventListener('touchend', () => {
-        if (gesture) gesture.deltaY = 0;
+        if (gesture) gesture.move = null;
     }, observe);
     node.addEventListener('touchcancel', () => { gesture = null; }, observe);
 
-    // Monaco 0.52 cancels native touch scrolling. For page-owned gestures, use viewport
-    // deltas and suppress Monaco's scroll updates, including its inertia after touchend.
     const isCodeGesture = (event: Event) => event.target instanceof HTMLElement && event.target.classList.contains('lines-content');
     node.addEventListener('-monaco-gesturechange', event => {
-        if (!gesture?.outerScroller || !isCodeGesture(event)) return;
-        event.stopPropagation();
-        if (gesture.deltaY !== 0) {
-            gesture.outerScroller.scrollBy({top: gesture.deltaY, behavior: 'instant'});
-            gesture.deltaY = 0;
+        if (gesture?.axis !== 'vertical' || !isCodeGesture(event)) return;
+
+        const move = gesture.move;
+        gesture.move = null;
+        if (!move) {
+            if (gesture.forwarded) event.stopPropagation();
+            return;
+        }
+
+        const scrollTop = instance.getScrollTop();
+        const maxScrollTop = instance.getScrollHeight() - instance.getLayoutInfo().height;
+        const atEdge = (move.y < 0 && scrollTop <= 0) || (move.y > 0 && scrollTop >= maxScrollTop);
+        const outerScroller = atEdge ? findOuterScroller(node, move.y) : null;
+        if (outerScroller) {
+            event.stopPropagation();
             gesture.forwarded = true;
+            outerScroller.scrollBy({top: move.y, behavior: 'instant'});
+        } else if (gesture.forwarded) {
+            // After handoff, Monaco's page-coordinate deltas include page movement.
+            event.stopPropagation();
+            instance.setScrollPosition({scrollTop: scrollTop + move.y, scrollLeft: instance.getScrollLeft() + move.x});
         }
     }, observe);
     const suppressTapAfterScroll = (event: Event) => {
@@ -304,6 +318,7 @@ function enableTouchScrollHandoff(instance: editor.IStandaloneCodeEditor) {
     };
     node.addEventListener('-monaco-gesturetap', suppressTapAfterScroll, observe);
     node.addEventListener('-monaco-gesturecontextmenu', suppressTapAfterScroll, observe);
+    instance.onDidChangeModel(() => { gesture = null; });
     instance.onDidDispose(() => listeners.abort());
 }
 

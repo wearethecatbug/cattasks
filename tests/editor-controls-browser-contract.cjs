@@ -341,6 +341,26 @@ async function sendOverEditor(page, cdp, input, kind, before, direction, scenari
   return {after, events};
 }
 
+async function observeContinuousTouch(page, cdp, input, before, direction, output) {
+  const send = (type, distance) => cdp.send("Input.dispatchTouchEvent", {
+    type,
+    touchPoints: type === "touchEnd" ? [] : [{id: 0, x: before.point.x, y: before.point.y - direction * distance}],
+  });
+  const snapshot = async () => ({...await settledEditorScroll(page, input), feedback: await output.textContent()});
+  const steps = [];
+  await send("touchStart", 0);
+  try {
+    for (const distance of [28, 66, 88, 110, 76]) {
+      await send("touchMove", distance);
+      steps.push(await snapshot());
+    }
+  } finally {
+    await send("touchEnd");
+  }
+  return {steps, released: await snapshot(),
+    events: await page.evaluate(start => window.__editorScrollEvents.slice(start), before.events)};
+}
+
 test("CatTasks hands off wheel and touch scrolling at both real Monaco panes", {timeout: 120_000}, async t => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   try {
@@ -432,6 +452,45 @@ test("CatTasks hands off wheel and touch scrolling at both real Monaco panes", {
                   check(inner === 0 && outer > 0 && outer <= travel + 2,
                     "outward input moves only the page with no duplicate jump", label, name);
                   if (name === "short") check(after.output, "short-document input over Monaco reaches Output", label, name);
+                }
+              }
+              if (index === 1 && kind === "touch") {
+                const output = page.getByRole("region", {name: "Output", exact: true});
+                const innerMax = (await editorScrollState(input)).innerMax;
+                for (const direction of [-1, 1]) {
+                  const name = `continuous touch across ${direction < 0 ? "top" : "bottom"}`;
+                  const edge = direction < 0 ? 0 : innerMax;
+                  const before = await positionMonacoScroll(page, input, (edge - direction * 50) / innerMax, false);
+                  assert.ok(before.hitsText && before.focus === "editor", `${label} ${name} starts on visible code with editor focus`);
+                  assert.ok(Math.abs(Math.abs(before.inner - edge) - 50) <= 1, `${label} ${name} starts 50 pixels inside the editor edge`);
+                  const room = direction < 0 ? before.outer : before.outerMax - before.outer;
+                  assert.ok(room >= 90 && before.point.y - direction * 110 > 0 && before.point.y - direction * 110 < before.viewport.height,
+                    `${label} ${name} has room for page motion and the full touch path`);
+                  const feedback = await output.textContent();
+                  assert.match(feedback, /Run code or tests to see output\./, "the idle Output feedback is present before touching");
+                  const {steps, released, events} = await observeContinuousTouch(page, cdp, input, before, direction, output);
+                  const [interior, boundary, outward, further, reverse] = steps;
+                  t.diagnostic(JSON.stringify({label, name, before, interior, boundary, outward, further, reverse, released, events}));
+                  const starts = events.filter(event => event.type === "touchstart");
+                  assert.equal(starts.length, 1, `${label} ${name} sends one contact`);
+                  assert.ok(starts[0].trusted && starts[0].pane === label
+                    && events.some(event => event.type === "touchmove" && event.trusted && event.pane === label),
+                  `${label} ${name} delivers trusted touch input to live Monaco`);
+                  check((interior.inner - before.inner) * direction > 0 && interior.inner !== edge && interior.outer === before.outer,
+                    "the first move scrolls only Monaco before the edge", label, name);
+                  check(Math.abs(boundary.inner - edge) <= 1 && (boundary.outer - interior.outer) * direction >= 0
+                    && (boundary.outer - interior.outer) * direction <= 40, "the next move reaches the editor edge without a page jump", label, name);
+                  for (const [previous, next] of [[boundary, outward], [outward, further]]) {
+                    const pageTravel = (next.outer - previous.outer) * direction;
+                    check(next.inner === previous.inner && pageTravel > 0 && pageTravel <= 24,
+                      "each further outward move scrolls only the page within the movement distance", label, name);
+                  }
+                  check((reverse.inner - further.inner) * -direction > 0 && reverse.outer === further.outer,
+                    "reversing in the same contact scrolls only Monaco", label, name);
+                  check(released.inner === reverse.inner && released.outer === reverse.outer,
+                    "lifting the finger leaves both offsets fixed", label, name);
+                  check([...steps, released].every(state => state.focus === before.focus && state.feedback === feedback),
+                    "the full contact preserves editor focus and idle Output feedback", label, name);
                 }
               }
             }
