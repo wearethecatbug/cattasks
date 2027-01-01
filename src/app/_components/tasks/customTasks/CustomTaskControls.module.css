@@ -8,6 +8,16 @@
 .actions > button:first-child::before { left: 15px; width: 14px; height: 14px; transform: translateY(-50%); background: linear-gradient(currentColor, currentColor) center / 14px 2px no-repeat, linear-gradient(currentColor, currentColor) center / 2px 14px no-repeat; }
 .actions > button:first-child::after { right: 0; width: min(47%, 138px); height: 100%; transform: translateY(-50%); background: url('/cattasks/new-task-honeycomb.png') right center / 144px 80px no-repeat; opacity: .42; mask-image: linear-gradient(to right, transparent, #000); }
 .actions > button:first-child:focus-visible { outline: 2px solid #284b31; outline-offset: 3px; }
+
+@media (hover: hover) and (pointer: fine) and (forced-colors: none) {
+    :global(:is([data-cattasks-theme='light'], [data-cattasks-theme='dark'])) .actions > button:first-child:enabled:hover:not(:active) {
+        filter: brightness(1.12);
+    }
+}
+
+@media (forced-colors: none) {
+    .actions > button:first-child:enabled:active { filter: brightness(.88); }
+}
 .form button[type='submit'], .retry { background: #24743f; color: #fff; }
 .fileInput { position: relative; display: grid; gap: 6px; padding: 7px 10px; border-color: #68746c; background: #fffdf8; }
 .fileInput input { position: absolute; width: 1px; height: 1px; padding: 0; clip-path: inset(50%); }
@@ -253,6 +263,7 @@
 }
 
 :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial'])) .actions > button:first-child { min-width: 123px; }
+:global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial'])) .actions > button:first-child:enabled:active { transform: none; }
 :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial'])) .actions > button:last-child { min-width: 91px; }
 
 :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial'])) .fileSelection {

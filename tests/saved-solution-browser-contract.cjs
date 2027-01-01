@@ -154,7 +154,7 @@ test("CatTasks keeps one saved solution per task, restores only after confirmati
     assert.ok(materials.every(item => /painted-wood-grain\.png/.test(item.texture)), "Save and Restore each render the approved wood texture");
 
     const firstSaved = "function echo(value) { return `saved:${value}`; }";
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await replaceDraft(page, catalog.tasks[0].starterCode, firstSaved);
     await openSavedSolution(page);
     await save.click();
@@ -171,7 +171,7 @@ test("CatTasks keeps one saved solution per task, restores only after confirmati
     assert.equal(await repeatedSaveStatus.evaluate(node => node === window.__savedSolutionStatusNode), true, "repeating Save updates the existing public status region rather than replacing it");
 
     const replacementSaved = "function echo(value) { return `replacement:${value}`; }";
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await replaceDraft(page, firstSaved, replacementSaved);
     await openSavedSolution(page);
     page.once("dialog", dialog => dialog.accept());
@@ -180,7 +180,7 @@ test("CatTasks keeps one saved solution per task, restores only after confirmati
     assert.equal(await page.locator("pre").filter({hasText: firstSaved}).count(), 0, "a later Save replaces this task's sole earlier snapshot");
 
     const currentDraft = "function echo(value) { return `current:${value}`; }";
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await replaceDraft(page, replacementSaved, currentDraft);
     await page.waitForFunction(({taskId, draft}) => {
       const stored = JSON.parse(localStorage.getItem(`cattasks:task-draft:v2:${encodeURIComponent(taskId)}`));
@@ -255,12 +255,12 @@ test("CatTasks keeps starter Restore separate from per-task saved-copy Restore",
     await openSavedSolution(page);
     const savedRestore = page.getByRole("button", {name: "Restore to editor", exact: true});
     assert.equal(await savedRestore.isDisabled(), true, "saved-copy Restore remains unavailable without a snapshot");
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await replaceDraft(page, catalog.tasks[0].starterCode, divergent);
     assert.equal(await starterRestore.isDisabled(), false, "an edited selected-task draft enables starter Restore without a manual snapshot");
     await openSavedSolution(page);
     assert.equal(await savedRestore.isDisabled(), true, "editing alone does not create a saved-copy Restore target");
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     const decisions = ["dismiss", "accept", "accept"];
     let dialogs = 0;
     page.on("dialog", async dialog => {
@@ -288,7 +288,7 @@ test("CatTasks keeps starter Restore separate from per-task saved-copy Restore",
     await openSavedSolution(page);
     await savedCodeVisible(page, secondSaved);
     assert.equal(await savedRestore.isDisabled(), false, "the second task has its own saved-copy Restore target");
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await secondStarterRestore.click();
     await editorHas(page, catalog.tasks[1].starterCode);
     assert.equal(dialogs, 3, "the second edited task receives its own Restore confirmation response");
@@ -331,7 +331,7 @@ test("CatTasks toolbar Save announces its outcome without duplicating saved-solu
     await openSavedSolution(page);
     const panelSave = page.getByRole("button", {name: "Save current code", exact: true});
     const panelVisibleDraft = "function echo(value) { return `panel-visible:${value}`; }";
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await replaceDraft(page, firstDraft, panelVisibleDraft);
     await openSavedSolution(page);
     page.once("dialog", dialog => dialog.accept());
@@ -353,7 +353,7 @@ test("CatTasks toolbar Save announces its outcome without duplicating saved-solu
 
     await page.evaluate(() => { window.__toolbarSaveFailWrite = true; });
     const rejectedDraft = "function echo(value) { return `rejected:${value}`; }";
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await replaceDraft(page, panelVisibleDraft, rejectedDraft);
     page.once("dialog", dialog => dialog.accept());
     await toolbarSave.click();
@@ -390,7 +390,7 @@ test("CatTasks reports saved-solution storage errors and keeps the previous snap
     await openSavedSolution(page);
     const save = page.getByRole("button", {name: "Save current code", exact: true});
     const baseline = "function echo(value) { return `baseline:${value}`; }";
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await replaceDraft(page, catalog.tasks[0].starterCode, baseline);
     await openSavedSolution(page);
     await save.click();
@@ -414,7 +414,7 @@ test("CatTasks reports saved-solution storage errors and keeps the previous snap
     assert.equal(await page.locator("pre").filter({hasText: attempted}).count(), 0, "a failed Save never reports the attempted draft as saved");
 
     await page.evaluate(() => { window.__savedSolutionFailWrite = false; window.__savedSolutionFailRead = true; });
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await openSavedSolution(page);
     await page.locator("[role='alert'], [role='status']").filter({hasText: /storage|read|unavailable|error/i}).waitFor();
     assert.deepEqual(diagnostics, {console: [], page: [], requests: [], responses: []}, "controlled storage failures are visible without browser diagnostics");
@@ -436,7 +436,7 @@ test("CatTasks confirms distinct manual saved-copy replacements from My solution
     const toolbarCancel = "function echo(value) { return `toolbar-cancel:${value}`; }";
     const panelAccept = "function echo(value) { return `panel-accept:${value}`; }";
 
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await replaceDraft(page, catalog.tasks[0].starterCode, original);
     await openSavedSolution(page);
     const panelSave = page.getByRole("button", {name: "Save current code", exact: true});
@@ -444,7 +444,7 @@ test("CatTasks confirms distinct manual saved-copy replacements from My solution
     await savedCodeVisible(page, original);
     await assertSavedStatus(page);
 
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await replaceDraft(page, original, panelAttempt);
     let panelCancelDialog;
     page.once("dialog", async dialog => {
@@ -456,7 +456,7 @@ test("CatTasks confirms distinct manual saved-copy replacements from My solution
     assert.equal(panelCancelDialog?.type, "confirm", "My solution requires an explicit confirmation before replacing a distinct saved copy");
     assert.ok(panelCancelDialog?.message, "the My solution replacement confirmation exposes user-facing text");
     await savedCodeVisible(page, original);
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await editorHas(page, panelAttempt);
 
     let toolbarAcceptDialog;
@@ -470,13 +470,13 @@ test("CatTasks confirms distinct manual saved-copy replacements from My solution
     await openSavedSolution(page);
     await savedCodeVisible(page, panelAttempt);
 
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await replaceDraft(page, panelAttempt, toolbarCancel);
     page.once("dialog", dialog => dialog.dismiss());
     await toolbarSave.click();
     await openSavedSolution(page);
     await savedCodeVisible(page, panelAttempt);
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await editorHas(page, toolbarCancel);
 
     await replaceDraft(page, toolbarCancel, panelAccept);
@@ -490,7 +490,7 @@ test("CatTasks confirms distinct manual saved-copy replacements from My solution
     assert.equal(panelAcceptDialog?.type, "confirm", "My solution confirms its own accepted replacement as well as cancellation");
     assert.ok(panelAcceptDialog?.message, "the accepted My solution replacement remains an explicit user decision");
     await savedCodeVisible(page, panelAccept);
-    await page.getByLabel(/Task:/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await editorHas(page, panelAccept);
     assert.deepEqual(diagnostics, {console: [], page: [], requests: [], responses: []}, "manual replacement decisions use only the inert local fixture");
   } finally {

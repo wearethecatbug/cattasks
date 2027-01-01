@@ -488,6 +488,224 @@ test("v146 foundation turns sub-820px Task work into one usable reader/editor co
   } finally { await context.close(); await browser.close(); }
 });
 
+async function measureEditorPane(page, allowsVisuallyHiddenHeading) {
+  await settle(page);
+  await page.waitForFunction(expected => {
+    const input = document.querySelector('.monaco-editor textarea[aria-label="User JavaScript code"]');
+    const editor = window.monaco?.editor.getEditors().find(candidate => candidate.getDomNode()?.contains(input));
+    const model = editor?.getModel();
+    const width = editor?.getDomNode()?.getBoundingClientRect().width;
+    return model?.getValue() === expected && model?.getLanguageId() === "javascript" && width > 0
+      && Math.abs(editor.getLayoutInfo().width - width) <= 1;
+  }, catalog.tasks[0].starterCode, {timeout: 5_000});
+
+  return page.evaluate(allowsVisuallyHiddenHeading => {
+    const workspace = document.querySelector("[data-cattasks-workspace]");
+    const content = workspace?.querySelector("[data-cattasks-workspace-content]");
+    const heading = content?.querySelector("#taskSolutionHeading");
+    const card = heading?.closest("section");
+    const pane = card?.parentElement;
+    const header = heading?.closest("header");
+    if (!workspace || !content || !card || !pane || !header) throw new Error("Task editor pane is not mounted");
+    const read = node => {
+      const {left, right, top, bottom, width, height} = node.getBoundingClientRect();
+      return {left, right, top, bottom, width, height, spill: node.scrollWidth - node.clientWidth};
+    };
+    const objects = {workspace, content, pane, card, header};
+    const status = card.querySelector('[role="status"][aria-label="Draft autosave status"]');
+    const argumentsLabel = card.querySelector('label[for="task-run-arguments"]');
+    const run = card.querySelector('button[aria-label="Run Code"]');
+    const testSolution = card.querySelector('button[aria-label="Test solution"]');
+    const labels = [
+      ["Your solution", heading],
+      ["solution.js", card.querySelector('[aria-label="Editor context"] span:first-child')],
+      ["JavaScript", card.querySelector('[aria-label="Editor context"] span:last-child')],
+      ["Restore", card.querySelector('[aria-label="Saved solution controls"] button[title="Restore starter code"]')],
+      ["Save", card.querySelector('[aria-label="Saved solution controls"] button[title="Save current code"]')],
+      ["No saved draft yet", status],
+      ["Ln 1, Col 1", status?.nextElementSibling],
+      ["Ctrl/Cmd + Enter to run", status?.nextElementSibling?.nextElementSibling],
+      ["Arguments JSON array", argumentsLabel],
+      ["Run", run],
+      ["Test solution", testSolution],
+    ];
+    const issues = [];
+    const outside = (rect, bounds, checkX = true, checkY = true) => Math.max(0,
+      checkX ? Math.max(bounds.left - rect.left, rect.right - bounds.right) : 0,
+      checkY ? Math.max(bounds.top - rect.top, rect.bottom - bounds.bottom) : 0,
+    );
+    for (const [expected, node] of labels) {
+      const text = node?.innerText.trim().replace(/\s+/g, " ");
+      if (text !== expected) {
+        issues.push(`${expected}: expected full visible text, got ${JSON.stringify(text)}`);
+        continue;
+      }
+      // Industrial and Armor retain the same accessible heading in a semantic-only slot.
+      if (node === heading && allowsVisuallyHiddenHeading) {
+        const style = getComputedStyle(node);
+        const box = read(node);
+        if (box.width <= 1.5 && box.height <= 1.5 && style.position === "absolute"
+            && style.overflow === "hidden" && (style.clip !== "auto" || style.clipPath !== "none")) continue;
+      }
+      const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+      let fragments = 0;
+      for (let part = walker.nextNode(); part; part = walker.nextNode()) {
+        if (!part.data.trim() || part.parentElement.closest('[aria-hidden="true"]')) continue;
+        const range = document.createRange();
+        range.setStart(part, part.data.length - part.data.trimStart().length);
+        range.setEnd(part, part.data.trimEnd().length);
+        const rects = [...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0);
+        fragments += rects.length;
+        for (const rect of rects) {
+          let clipped = outside(rect, read(node));
+          for (let owner = part.parentElement; owner && owner !== workspace.parentElement; owner = owner.parentElement) {
+            const style = getComputedStyle(owner);
+            if (style.visibility !== "visible" || Number(style.opacity) === 0) {
+              issues.push(`${expected}: hidden text`);
+              break;
+            }
+            if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+            const box = owner.getBoundingClientRect();
+            const left = box.left + owner.clientLeft;
+            const top = box.top + owner.clientTop;
+            clipped = Math.max(clipped, outside(rect, {left, top, right: left + owner.clientWidth, bottom: top + owner.clientHeight},
+              style.overflowX !== "visible", style.overflowY !== "visible"));
+          }
+          clipped = Math.max(clipped, outside(rect, read(card)), outside(rect, read(workspace), true, false));
+          if (clipped > 1) issues.push(`${expected}: text exceeds visible bounds by ${clipped.toFixed(1)}px`);
+        }
+      }
+      if (fragments === 0) issues.push(`${expected}: no visible text fragments`);
+      if (outside(read(node), read(card)) > 1) issues.push(`${expected}: label/control escapes solution card`);
+    }
+    const argumentsInput = card.querySelector("#task-run-arguments");
+    if (!argumentsInput || read(argumentsInput).width <= 0 || outside(read(argumentsInput), read(card)) > 1) {
+      issues.push("Arguments input is missing or spills outside the solution card");
+    }
+    if ([argumentsLabel, argumentsInput, run, testSolution].every(node => node && read(node).width > 0 && read(node).height > 0)) {
+      const bodyScroll = {left: window.scrollX, top: window.scrollY, behavior: "instant"};
+      const ancestorScroll = [];
+      for (let owner = argumentsInput.parentElement; owner; owner = owner.parentElement) {
+        ancestorScroll.push([owner, {left: owner.scrollLeft, top: owner.scrollTop, behavior: "instant"}]);
+      }
+      try {
+        argumentsInput.scrollIntoView({block: "center", inline: "nearest", behavior: "instant"});
+        const labelText = document.createRange();
+        labelText.selectNodeContents(argumentsLabel);
+        const labelLines = [...labelText.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0);
+        if (!labelLines.length) issues.push("Arguments label has no rendered lines to hit-test");
+        const targets = [
+          ["Arguments label", argumentsLabel, labelLines],
+          ["Arguments input", argumentsInput, [argumentsInput.getBoundingClientRect()]],
+        ];
+        for (const [name, target, rects] of targets) {
+          for (const rect of rects) {
+            for (const action of [run, testSolution]) {
+              const actionRect = action.getBoundingClientRect();
+              const overlapX = Math.min(rect.right, actionRect.right) - Math.max(rect.left, actionRect.left);
+              const overlapY = Math.min(rect.bottom, actionRect.bottom) - Math.max(rect.top, actionRect.top);
+              if (overlapX > 0 && overlapY > 0) {
+                issues.push(`${action.getAttribute("aria-label")} overlaps ${name} by ${overlapX.toFixed(1)}×${overlapY.toFixed(1)}px`);
+              }
+            }
+            for (const fraction of [0.2, 0.5, 0.8]) {
+              const x = rect.left + rect.width * fraction;
+              const y = rect.top + rect.height / 2;
+              const hit = document.elementFromPoint(x, y);
+              if (!target.contains(hit)) {
+                const recipient = hit?.closest("button")?.getAttribute("aria-label") || hit?.tagName || "no viewport target";
+                issues.push(`${name} at ${Math.round(fraction * 100)}% hit ${recipient}`);
+              }
+            }
+          }
+        }
+      } finally {
+        for (const [owner, position] of ancestorScroll) owner.scrollTo(position);
+        window.scrollTo(bodyScroll);
+      }
+    } else {
+      issues.push("Arguments label/input and Run/Test must have non-empty bounds for occlusion checks");
+    }
+    return {
+      viewport: [innerWidth, innerHeight],
+      documentSpill: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      boxes: Object.fromEntries(Object.entries(objects).map(([name, node]) => [name, read(node)])),
+      issues: [...new Set(issues)],
+    };
+  }, allowsVisuallyHiddenHeading);
+}
+
+test("v146 editor pane keeps complete labels inside the real measured workspace", {timeout: 180_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1800, height: 1100}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  const failures = [];
+  try {
+    const diagnostics = await prepare(page);
+    await page.getByRole("heading", {name: catalog.tasks[0].title, exact: true}).waitFor({state: "visible", timeout: 5_000});
+    await page.getByRole("heading", {name: "Your solution", exact: true}).waitFor({state: "visible", timeout: 5_000});
+    await page.getByRole("region", {name: "Output", exact: true}).getByRole("heading").waitFor({state: "visible", timeout: 5_000});
+    const sample = async (palette, viewport, imposedWidth, construction) => {
+      const {viewport: actual, documentSpill, boxes, issues} = await measureEditorPane(page, ["Industrial", "Armor"].includes(construction));
+      assert.deepEqual(actual, viewport, `${palette} reports the requested actual viewport`);
+      const scenario = `${palette} ${actual.join("×")} workspace ${boxes.workspace.width.toFixed(1)}px, editor pane ${boxes.pane.width.toFixed(1)}px`;
+      if (imposedWidth) near(boxes.workspace.width, imposedWidth, scenario, 0.5);
+      else assert.ok(boxes.workspace.width > 0 && boxes.workspace.width <= viewport[0], `${scenario} is naturally sized`);
+      if (imposedWidth === 834) {
+        assert.ok(boxes.pane.width < boxes.workspace.width && boxes.pane.left > boxes.content.left + 1, `${scenario} exercises the smaller split editor pane`);
+      }
+      for (const [name, box] of Object.entries(boxes)) {
+        assert.ok(box.width > 0 && box.height > 0, `${scenario} mounts visible ${name}`);
+        if (box.spill > 1) issues.push(`${name} scroll overflow ${box.spill}px`);
+      }
+      for (const [child, parent] of [["content", "workspace"], ["pane", "content"], ["card", "pane"], ["header", "card"]]) {
+        const a = boxes[child], b = boxes[parent];
+        if (a.left < b.left - 1 || a.right > b.right + 1) issues.push(`${child} extends beyond ${parent}`);
+      }
+      if (documentSpill > 1) issues.push(`document scroll overflow ${documentSpill}px`);
+      if (issues.length) failures.push(`${scenario}: ${issues.join(", ")}`);
+    };
+
+    const cases = ["Khorne", "Nurgle", "Slaanesh", "Light", "Dark"].map(theme => ({theme}));
+    for (const construction of ["Gothic", "Industrial", "Armor"]) cases.push({theme: "Tzeentch", construction});
+    for (const {theme, construction} of cases) {
+      await page.setViewportSize({width: 1800, height: 1100});
+      const selectedTheme = page.locator(`[data-cattasks-theme="${theme.toLowerCase()}"]`);
+      if (!await selectedTheme.isVisible()) await chooseTheme(page, theme);
+      const appearance = page.getByRole("group", {name: "Appearance", exact: true});
+      const activeConstruction = construction && page.locator(`[data-v146-header][data-v146-construction="${construction.toLowerCase()}"][data-v146-mode="task"]`);
+      if (construction) {
+        await page.getByRole("button", {name: /Choose theme.*current:/i}).click();
+        const option = appearance.getByRole("group", {name: "Header construction", exact: true}).getByRole("button", {name: construction, exact: true});
+        await option.click();
+        assert.equal(await option.getAttribute("aria-pressed"), "true");
+        await page.keyboard.press("Escape");
+      }
+      await appearance.waitFor({state: "hidden", timeout: 5_000});
+      const palette = construction ? `${theme} ${construction}` : theme;
+      const sampleSelectedPalette = async (viewport, width) => {
+        await selectedTheme.waitFor({state: "visible", timeout: 5_000});
+        await activeConstruction?.waitFor({state: "visible", timeout: 5_000});
+        assert.equal(await page.getByRole("heading", {name: "Your solution", exact: true}).count(), 1, `${palette} retains one accessible solution heading`);
+        await sample(palette, viewport, width, construction);
+      };
+      for (const width of [320, 360, 390, 430, 622, 623, 700, 820, 834]) {
+        await setOwningContainerWidth(page, width);
+        await sampleSelectedPalette([1800, 1100], width);
+      }
+
+      await page.locator("[data-v146-test-split-owner]").evaluate(owner => {
+        for (const property of ["inline-size", "max-inline-size", "min-inline-size", "margin-inline"]) owner.style.removeProperty(property);
+        owner.removeAttribute("data-v146-test-split-owner");
+      });
+      await page.setViewportSize({width: 320, height: 1100});
+      await sampleSelectedPalette([320, 1100]);
+    }
+    assertDiagnostics(diagnostics);
+    assert.equal(failures.length, 0, `Editor pane reflow failures:\n${failures.join("\n")}`);
+  } finally { await context.close(); await browser.close(); }
+});
+
 test("v146 foundation fits measured titles before shortening and preserves pathological-title metadata", {timeout: 90_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1800, height: 1100}});
@@ -752,22 +970,21 @@ test("v146 foundation presents the genuine unavailable-catalogue fallback for an
   } finally { await context.close(); await browser.close(); }
 });
 
+const readerFactsTask = {
+  id: "reader-facts",
+  title: "Reader facts fixture",
+  description: "An inert reader fixture with one finite JSON example.",
+  entryPoint: "collect",
+  starterCode: "function collect(values, options) { return values; }",
+  solution: "function collect(values, options) { return values; }",
+  hints: ["Inspect the array first.", "Keep the result finite."],
+  tests: [{args: [[2, 7, 11, 15], {label: "a deliberately long finite JSON value that must wrap without disappearing", flags: [true, false, null]}], expected: [0, 1]}],
+};
+
 test("v146 reader projects finite task facts, counted hints, and a long first example without inventing metadata", {timeout: 90_000}, async () => {
   const publishedTwoSum = publishedCatalog.tasks.find(task => task.id === "ct-js-07");
   assert.ok(publishedTwoSum, "the checked-in public catalogue contains the published Two Sum task");
-  const readerFixture = {
-    version: 1,
-    tasks: [...publishedCatalog.tasks, {
-      id: "reader-facts",
-      title: "Reader facts fixture",
-      description: "An inert reader fixture with one finite JSON example.",
-      entryPoint: "collect",
-      starterCode: "function collect(values, options) { return values; }",
-      solution: "function collect(values, options) { return values; }",
-      hints: ["Inspect the array first.", "Keep the result finite."],
-      tests: [{args: [[2, 7, 11, 15], {label: "a deliberately long finite JSON value that must wrap without disappearing", flags: [true, false, null]}], expected: [0, 1]}],
-    }],
-  };
+  const readerFixture = {version: 1, tasks: [...publishedCatalog.tasks, readerFactsTask]};
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1440, height: 1000}, reducedMotion: "reduce"});
   const page = await context.newPage();
@@ -795,9 +1012,9 @@ test("v146 reader projects finite task facts, counted hints, and a long first ex
     await search.fill("Reader facts fixture");
     await page.getByRole("button", {name: "Open Reader facts fixture", exact: true}).click();
     await page.getByRole("heading", {name: "Reader facts fixture", exact: true}).waitFor({state: "visible"});
-    const genericHint = page.getByRole("button", {name: "Hints (2): Показать подсказки", exact: true});
+    const genericHint = page.getByRole("button", {name: "Hints (2): Task guidance", exact: true});
     await genericHint.waitFor({state: "visible"});
-    assert.equal(await genericHint.getAttribute("aria-label"), "Hints (2): Показать подсказки", "generic reader names the real two-hint count before activation");
+    assert.equal(await genericHint.getAttribute("aria-label"), "Hints (2): Task guidance", "generic reader names the real two-hint count before activation");
     assert.equal(await metadataValue("Topic").getByText("Uncategorized", {exact: true}).count(), 1, "reader keeps the explicit Uncategorized projection for a fixture without a taxonomy row");
     assert.equal(await metadataValue("Difficulty").count(), 0, "reader does not fabricate a Difficulty value when the selected task has none");
     const longExample = page.getByRole("region", {name: "Examples", exact: true});
@@ -806,7 +1023,7 @@ test("v146 reader projects finite task facts, counted hints, and a long first ex
     assert.equal(await longExample.getByText("Output", {exact: true}).count(), 1, "reader labels the first expected value as Output inside Examples");
     assert.equal(await longExample.getByText(/^\[0,\s*1\]$/, {exact: true}).count(), 1, "reader renders the real expected finite JSON value without a sample substitute");
     await genericHint.click();
-    assert.equal(await page.getByRole("button", {name: "Hints (2): Показаны подсказки", exact: true}).count(), 1, "generic reader retains its current-state marker while keeping the actual hint count");
+    assert.equal(await genericHint.getAttribute("aria-pressed"), "true", "generic reader exposes its active state separately from the exact counted name");
 
     await chooseTheme(page, "Tzeentch");
     const nativeHint = page.getByRole("tab", {name: "Hints (2)", exact: true});
@@ -829,6 +1046,144 @@ test("v146 reader projects finite task facts, counted hints, and a long first ex
     assertDiagnostics(diagnostics);
   } finally { await context.close(); await browser.close(); }
 });
+
+for (const theme of ["Light", "Khorne"]) {
+  test(`${theme} task reader exposes exact English names and preserves keyboard and accessibility states`, {timeout: 60_000}, async () => {
+    const viewport = {width: 430, height: 900};
+    const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+    try {
+      const context = await browser.newContext({viewport, reducedMotion: "reduce", serviceWorkers: "block"});
+      try {
+        const page = await context.newPage();
+        const cdp = await context.newCDPSession(page);
+        const diagnostics = await prepare(page, {payload: {version: 1, tasks: [readerFactsTask]}});
+        const tabbed = theme === "Khorne";
+        if (tabbed) {
+          await chooseTheme(page, theme);
+          await page.reload({waitUntil: "domcontentloaded"});
+        }
+        await page.locator(`[data-cattasks-theme='${theme.toLowerCase()}']`).waitFor();
+        await page.getByRole("heading", {name: readerFactsTask.title, exact: true, level: 1}).waitFor();
+        await page.getByText(readerFactsTask.description, {exact: true}).waitFor();
+        assert.equal(await page.locator("html").getAttribute("lang"), "en", "the task document declares English");
+
+        async function snapshot() {
+          const {nodes} = await cdp.send("Accessibility.getFullAXTree");
+          return nodes.filter(node => !node.ignored);
+        }
+        function find(nodes, role, name) {
+          return nodes.filter(node => node.role?.value === role && node.name?.value === name);
+        }
+        function axNode(nodes, role, name) {
+          const matches = find(nodes, role, name);
+          const names = nodes.filter(node => node.role?.value === role).map(node => node.name?.value);
+          assert.equal(matches.length, 1, `${theme} AX exposes one ${role} named "${name}"; observed ${JSON.stringify(names)}`);
+          return matches[0];
+        }
+        function axState(node, state, value) {
+          assert.equal(String(node.properties?.find(property => property.name === state)?.value?.value), value, `${theme} AX ${node.name.value} exposes ${state}=${value}`);
+        }
+        async function keyFocus(locator, message) {
+          await waitForFocus(page, locator, message);
+          assert.equal(await locator.evaluate(node => node.matches(":focus-visible")), true, message + " with visible keyboard focus");
+        }
+        const initialTree = await snapshot();
+        const switcherRole = tabbed ? "tablist" : "group";
+        const switcherName = tabbed ? "Task panel" : "Task panel controls";
+        const controlRole = tabbed ? "tab" : "button";
+        const state = tabbed ? "selected" : "pressed";
+        const hintName = tabbed ? "Hints (2)" : "Hints (2): Task guidance";
+        axNode(initialTree, "StaticText", readerFactsTask.description);
+        axNode(initialTree, switcherRole, switcherName);
+        axState(axNode(initialTree, controlRole, "Task"), state, "true");
+        axState(axNode(initialTree, controlRole, hintName), state, "false");
+        axState(axNode(initialTree, "button", "Hide task"), "expanded", "true");
+        assert.equal(find(initialTree, "button", "Show task").length, 0);
+
+        const description = page.locator("pre").filter({hasText: readerFactsTask.description});
+        await waitForFocus(page, description, "initial load focuses the opening task description");
+        assert.equal(await description.getAttribute("aria-label"), "Task description", "the reached opening description has its exact English name");
+        const switcher = page.getByRole(switcherRole, {name: switcherName, exact: true});
+        const task = switcher.getByRole(controlRole, {name: "Task", exact: true});
+        const hints = switcher.getByRole(controlRole, {name: hintName, exact: true});
+        const solution = switcher.getByRole(controlRole, {name: "My solution", exact: true});
+        const hide = page.getByRole("button", {name: "Hide task", exact: true});
+        const show = page.getByRole("button", {name: "Show task", exact: true});
+        const readerId = await hide.getAttribute("aria-controls");
+        assert.ok(readerId, "Hide task identifies its controlled reader");
+        const reader = page.locator(`[id="${readerId}"]`);
+        assert.equal(await reader.count(), 1, "Hide task controls one existing reader");
+        assert.equal(await reader.isVisible(), true, "the controlled reader begins visible");
+
+        await clickWithKeyboard(page, task, "Enter", {theme, width: viewport.width, target: "Task", activate: false});
+        if (tabbed) {
+          for (const [key, target, title] of [["End", solution, "My solution"], ["Home", task, "Task"], ["ArrowRight", hints, hintName], ["ArrowLeft", task, "Task"], ["ArrowRight", hints, hintName]]) {
+            await page.keyboard.press(key);
+            await keyFocus(target, `${key} reaches ${title}`);
+            assert.equal(await target.getAttribute("aria-selected"), "true", `${key} selects ${title}`);
+          }
+          const hintPanelId = await hints.getAttribute("aria-controls");
+          assert.ok(hintPanelId, "Hints tab links to its content panel");
+          const hintPanel = page.getByRole("tabpanel", {name: hintName, exact: true});
+          assert.equal(await hintPanel.getAttribute("id"), hintPanelId, "the selected Hints tab exposes its named tabpanel");
+        } else {
+          await page.keyboard.press("Tab");
+          await keyFocus(hints, "Tab moves from Task to Hints");
+          await page.keyboard.press("Shift+Tab");
+          await keyFocus(task, "Shift+Tab returns from Hints to Task");
+          await page.keyboard.press("Tab");
+          await page.keyboard.press("Enter");
+          await keyFocus(hints, "Enter activates Hints and retains focus");
+        }
+
+        const reveal = page.getByRole("button", {name: /Reveal next hint/i});
+        const progress = page.getByRole("status", {name: "Hint progress", exact: true});
+        await progress.waitFor();
+        assert.match(await progress.innerText(), /0\s*(?:\/|of)\s*2/i, "the status starts at zero of two hints");
+        await clickWithKeyboard(page, reveal, "Space", {theme, width: viewport.width, target: "Reveal next hint"});
+        const firstHint = page.getByText(readerFactsTask.hints[0], {exact: true});
+        await firstHint.waitFor();
+        assert.match(await progress.innerText(), /1\s*(?:\/|of)\s*2/i, "a keyboard reveal advances the status to one of two");
+        const hintsTree = await snapshot();
+        axState(axNode(hintsTree, controlRole, "Task"), state, "false");
+        axState(axNode(hintsTree, controlRole, hintName), state, "true");
+        axNode(hintsTree, "status", "Hint progress");
+        axNode(hintsTree, "StaticText", readerFactsTask.hints[0]);
+        assert.equal(find(hintsTree, "StaticText", readerFactsTask.hints[1]).length, 0, "the next hint stays unexposed");
+
+        await clickWithKeyboard(page, hide, "Enter", {theme, width: viewport.width, target: "Hide task"});
+        await keyFocus(show, "collapse gives focus to Show task");
+        assert.equal(await show.getAttribute("aria-controls"), readerId, "Show task preserves the controlled reader identity");
+        assert.equal(await reader.isVisible(), false, "the controlled reader is hidden");
+        const collapsedTree = await snapshot();
+        axState(axNode(collapsedTree, "button", "Show task"), "expanded", "false");
+        assert.equal(find(collapsedTree, "button", "Hide task").length, 0);
+        assert.equal(find(collapsedTree, controlRole, hintName).length, 0);
+        assert.equal(find(collapsedTree, "StaticText", readerFactsTask.hints[0]).length, 0);
+        await page.keyboard.press("Space");
+        await keyFocus(hide, "reopening returns focus to Hide task");
+        await firstHint.waitFor();
+        const restoredTree = await snapshot();
+        axState(axNode(restoredTree, "button", "Hide task"), "expanded", "true");
+        axState(axNode(restoredTree, controlRole, hintName), state, "true");
+        axNode(restoredTree, "StaticText", readerFactsTask.hints[0]);
+        assert.match(await progress.innerText(), /1\s*(?:\/|of)\s*2/i, "reopening preserves the revealed hint and progress");
+
+        // Verify the one catalogue read per navigation, with no other expected diagnostics.
+        const expectedReads = tabbed ? 2 : 1;
+        assert.deepEqual(diagnostics.catalogRequests, Array(expectedReads).fill(`GET ${new URL("/task-catalog.v1.json", baseUrl).href}`));
+        assert.deepEqual(diagnostics.console, []);
+        assert.deepEqual(diagnostics.page, []);
+        assert.deepEqual(diagnostics.failed, []);
+        assert.deepEqual(diagnostics.responses, []);
+      } finally {
+        await context.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+}
 
 test("Tzeentch Industrial integrates Appearance into each live header rail without narrowing navigation", {timeout: 180_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
@@ -926,19 +1281,422 @@ test("Tzeentch Industrial integrates Appearance into each live header rail witho
     const armorHeader = page.locator("[data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='armor'][data-v146-mode='task']");
     await allTasks.click();
     await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor();
+    await chooser.waitFor({state: "hidden"});
     const armorCatalogueHeader = page.locator("[data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='armor'][data-v146-mode='catalogue']");
     await armorCatalogueHeader.waitFor({state: "visible"});
     assert.equal(await page.getByRole("button", {name: /Choose theme.*current:/i}).count(), 1, "Tzeentch Armor All tasks retains one accessible standalone Appearance control after construction rehosting");
     assert.equal(await armorCatalogueHeader.getByRole("button", {name: /Choose theme.*current:/i}).count(), 0, "Tzeentch Armor All tasks retains its standalone Appearance placement after construction rehosting");
     await page.getByRole("button", {name: "Back to task", exact: true}).click();
     await armorHeader.waitFor({state: "visible"});
+    await appearance.click();
+    await chooser.waitFor({state: "visible"});
     const motion = chooser.getByRole("button", {name: "Motion", exact: true});
     const beforeMotion = await motion.getAttribute("aria-pressed");
     await motion.click();
-    assert.notEqual(await motion.getAttribute("aria-pressed"), beforeMotion, "Appearance keeps a live Motion choice while integrated in the header");
+    assert.notEqual(await motion.getAttribute("aria-pressed"), beforeMotion, "reopened standalone Appearance keeps a live Motion choice");
     await page.keyboard.press("Escape");
-    await waitForFocus(page, appearance, "Tzeentch Industrial restores Appearance focus after Motion selection closes with Escape");
+    await waitForFocus(page, appearance, "Tzeentch Armor restores Appearance focus after Motion selection closes with Escape");
     assertDiagnostics(diagnostics);
+  } finally { await context.close(); await browser.close(); }
+});
+
+for (const {construction, input} of [
+  {construction: "Industrial", input: "mouse"},
+  {construction: "Armor", input: "touch"},
+]) {
+  test(`Tzeentch ${construction} Appearance dismisses on outside ${input} without redirecting focus`, {timeout: 60_000, concurrency: false}, async t => {
+    const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+    const viewport = {width: 1440, height: 1000};
+    const context = await browser.newContext({viewport, hasTouch: input === "touch", reducedMotion: "reduce"});
+    const page = await context.newPage();
+    page.setDefaultTimeout(5_000);
+    try {
+      const diagnostics = await prepare(page);
+      await chooseTheme(page, "Tzeentch");
+      assert.deepEqual(await page.evaluate(() => ({width: innerWidth, height: innerHeight})), viewport);
+      const appearance = page.getByRole("button", {name: /Choose theme.*current: Tzeentch/i});
+      const chooser = page.getByRole("group", {name: "Appearance", exact: true});
+      const themes = chooser.getByRole("group", {name: "Themes", exact: true});
+      const light = themes.getByRole("button", {name: "Light", exact: true});
+      const dark = themes.getByRole("button", {name: "Dark", exact: true});
+      const motion = chooser.getByRole("button", {name: "Motion", exact: true});
+      const activate = target => input === "touch" ? target.tap() : target.click();
+      const openWithKeyboard = async () => {
+        await appearance.focus();
+        await page.keyboard.press("Enter");
+        await chooser.waitFor({state: "visible"});
+        await waitForFocus(page, light, "opening Appearance reaches the native first choice");
+      };
+
+      if (construction === "Armor") {
+        await openWithKeyboard();
+        const armor = chooser.getByRole("button", {name: "Armor", exact: true});
+        await armor.focus();
+        await page.keyboard.press("Enter");
+        await waitForFocus(page, armor, "switching construction keeps the chooser and its selected button focused");
+        assert.equal(await armor.getAttribute("aria-pressed"), "true", "Armor is selected inside the still-open chooser");
+        await page.keyboard.press("Escape");
+        await chooser.waitFor({state: "hidden"});
+      }
+      const header = page.locator(`[data-v146-header][data-v146-mode="task"][data-v146-construction="${construction.toLowerCase()}"]`);
+      await header.waitFor({state: "visible"});
+      assert.equal(await appearance.count(), 1, "the current construction has one accessible Appearance control");
+      assert.equal(await header.getByRole("button", {name: /Choose theme.*current: Tzeentch/i}).count(),
+        construction === "Industrial" ? 1 : 0, "the construction uses its respective hosted or standalone placement");
+
+      await openWithKeyboard();
+      await page.keyboard.press("Tab");
+      await waitForFocus(page, dark, "Tab advances from Light to Dark");
+      await page.keyboard.press("Shift+Tab");
+      await waitForFocus(page, light, "Shift+Tab returns from Dark to Light");
+      await motion.focus();
+      const panel = await chooser.elementHandle();
+      await page.keyboard.press("Tab");
+      assert.equal(await panel.evaluate(node => node.contains(document.activeElement)), false, "Tab can move focus outside the chooser");
+      await panel.dispose();
+      if (await chooser.isVisible()) await motion.focus();
+      else await openWithKeyboard();
+      await page.keyboard.press("Escape");
+      await chooser.waitFor({state: "hidden"});
+      await waitForFocus(page, appearance, "Escape from a focused chooser control restores the current trigger");
+
+      const heading = page.getByRole("heading", {name: "Your solution", exact: true});
+      const editorHeaderLabel = page.getByRole("group", {name: "Editor context", exact: true})
+        .getByText("solution.js", {exact: true});
+      const task = page.getByRole("tab", {name: "Task", exact: true});
+      const solution = page.getByRole("tab", {name: "My solution", exact: true});
+      const saved = page.getByRole("heading", {name: "Saved solution", exact: true});
+      await activate(solution);
+      await saved.waitFor({state: "visible"});
+      await waitForFocus(page, solution, `the closed-chooser ${input} action focuses My solution`);
+      await activate(task);
+      assert.equal(await solution.getAttribute("aria-selected"), "false", "the outside action starts unselected");
+      await saved.waitFor({state: "hidden"});
+
+      const failures = [];
+      await openWithKeyboard();
+      await editorHeaderLabel.waitFor({state: "visible"});
+      assert.equal(await heading.evaluate((node, label) => node.closest("header")?.contains(label), await editorHeaderLabel.elementHandle()),
+        true, "the visible filename belongs to the real Your solution header");
+      assert.equal(await editorHeaderLabel.evaluate(node => node.tabIndex), -1, "the visible editor header label is nonfocusable");
+      await activate(editorHeaderLabel);
+      await settle(page);
+      if (await chooser.isVisible()) failures.push("the outside editor heading leaves Appearance open");
+      assert.equal(await appearance.evaluate(button => button === document.activeElement), false, "the heading interaction does not restore trigger focus");
+      await task.focus();
+      await waitForFocus(page, task, "focus is outside the chooser before the next Escape");
+      await page.keyboard.press("Escape");
+      await waitForFocus(page, task, "Escape with outside focus does not redirect it to Appearance");
+      if (await chooser.isVisible()) {
+        await light.focus();
+        await page.keyboard.press("Escape");
+        await chooser.waitFor({state: "hidden"});
+      }
+
+      await openWithKeyboard();
+      const clicks = await solution.evaluateHandle(target => {
+        const observed = [];
+        document.addEventListener("click", event => {
+          if (event.composedPath().includes(target)) {
+            observed.push({trusted: event.isTrusted, pointerType: event.pointerType});
+          }
+        }, {capture: true});
+        return observed;
+      });
+      await activate(solution);
+      await saved.waitFor({state: "visible"});
+      await settle(page);
+      assert.deepEqual(await clicks.jsonValue(), [{trusted: true, pointerType: input}],
+        "one native input produces exactly one trusted click of the expected type on My solution");
+      await clicks.dispose();
+      assert.equal(await solution.getAttribute("aria-selected"), "true", "the native outside action selects My solution");
+      await waitForFocus(page, solution, "outside dismissal preserves the same target focus as the closed chooser");
+      if (await chooser.isVisible()) failures.push("the outside action leaves Appearance open");
+      assertDiagnostics(diagnostics);
+      t.diagnostic(`Reached ${construction} native tab order, Escape, editor heading and counted outside ${input} action`);
+      assert.deepEqual(failures, []);
+    } finally { await context.close(); await browser.close(); }
+  });
+}
+
+async function catalogueTitleClearance(heading, appearance, back) {
+  return heading.evaluate((node, {appearance, back}) => {
+    const viewport = document.documentElement;
+    const rect = element => element.getBoundingClientRect().toJSON();
+    const hit = (x, y) => document.elementFromPoint(x, y)?.closest("button");
+    const buttonAt = (x, y) => {
+      const button = hit(x, y);
+      return button?.getAttribute("aria-label") ?? button?.textContent ?? null;
+    };
+    const canvas = document.createElement("canvas").getContext("2d");
+    const glyphs = [];
+    const range = document.createRange();
+    const text = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    while (text.nextNode()) {
+      const part = text.currentNode;
+      const style = getComputedStyle(part.parentElement);
+      canvas.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+      for (let index = 0; index < part.length; index += 1) {
+        const letter = part.data[index];
+        if (letter.trim() === "") continue;
+        range.setStart(part, index);
+        range.setEnd(part, index + 1);
+        const advance = range.getBoundingClientRect();
+        const ink = canvas.measureText(letter);
+        // The live Range positions each glyph after layout, including wrapping and
+        // letter spacing. Ink bearings avoid treating empty space as painted text.
+        const baseline = advance.top + canvas.measureText("M").fontBoundingBoxAscent;
+        const x = advance.left - ink.actualBoundingBoxLeft;
+        const y = baseline - ink.actualBoundingBoxAscent;
+        const width = ink.actualBoundingBoxLeft + ink.actualBoundingBoxRight;
+        const height = ink.actualBoundingBoxAscent + ink.actualBoundingBoxDescent;
+        let clipped = x < 0 || x + width > viewport.clientWidth || y < 0 || y + height > viewport.clientHeight;
+        for (let ancestor = part.parentElement; ancestor && ancestor !== viewport; ancestor = ancestor.parentElement) {
+          const clip = ancestor.getBoundingClientRect();
+          const {overflowX, overflowY, visibility, opacity} = getComputedStyle(ancestor);
+          clipped ||= visibility !== "visible" || Number(opacity) === 0
+            || (overflowX !== "visible" && (x < clip.left - 1 || x + width > clip.right + 1))
+            || (overflowY !== "visible" && (y < clip.top - 1 || y + height > clip.bottom + 1));
+        }
+        glyphs.push({letter, x, y, width, height, clipped});
+      }
+    }
+    const first = glyphs[0];
+    const leading = {x: first.x + first.width / 2, y: first.y + first.height / 2};
+    const target = button => {
+      const box = rect(button);
+      const edgeY = box.top + box.height / 2;
+      return {
+        box,
+        leadingEdgeHits: hit(box.left + 3, edgeY) === button,
+        trailingEdgeHits: hit(box.right - 3, edgeY) === button,
+        tap: {x: box.right - 3, y: edgeY},
+      };
+    };
+    return {
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      visualScale: window.visualViewport.scale,
+      touchPoints: navigator.maxTouchPoints,
+      fontsReady: document.fonts.status === "loaded",
+      glyphs, leading,
+      leadingHits: [0.15, 0.5, 0.85].map(fraction => buttonAt(first.x + first.width * fraction, leading.y)),
+      appearance: target(appearance),
+      back: target(back),
+    };
+  }, {appearance: await appearance.elementHandle(), back: await back.elementHandle()});
+}
+
+test("Tzeentch Industrial catalogue keeps All tasks glyphs clear and both compact controls operable", {timeout: 180_000}, async t => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 390, height: 900}, hasTouch: true, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  try {
+    const diagnostics = await prepare(page);
+    await chooseTheme(page, "Tzeentch");
+    const short = page.getByRole("heading", {name: "Short", exact: true});
+    await short.waitFor();
+    const opener = page.getByRole("button", {name: "All tasks", exact: true});
+    const header = page.locator("[data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial'][data-v146-mode='catalogue']");
+    const title = header.getByRole("heading", {name: "All tasks", exact: true});
+    const appearance = header.getByRole("button", {name: "Choose theme (current: Tzeentch)", exact: true});
+    const back = header.getByRole("button", {name: "Back to task", exact: true});
+    const chooser = page.getByRole("group", {name: "Appearance", exact: true});
+    const failures = [];
+    const viewports = [320, 325, 330, 335, 340, 345, 350, 355, 390, 622].map(width => ({width, height: 900}));
+    // Halving a 642×900 viewport exercises the corresponding 200% CSS reflow
+    // dimensions. Chrome's own page zoom stays at its default setting.
+    viewports.push({width: 321, height: 450});
+
+    for (const {width, height} of viewports) {
+      const label = `${width}×${height} CSS px`;
+      await page.setViewportSize({width, height});
+      await opener.tap();
+      await title.waitFor({state: "visible"});
+      await page.waitForFunction(() => {
+        const workspace = document.querySelector("[data-cattasks-workspace]");
+        return workspace && Math.abs(Number(workspace.getAttribute("data-cattasks-workspace"))
+          - workspace.getBoundingClientRect().width) <= 1;
+      });
+      await settle(page);
+      const frame = await assertViewportFrame(page, width, "Tzeentch Industrial All tasks");
+      const result = await catalogueTitleClearance(title, appearance, back);
+      assert.deepEqual([result.viewportWidth, result.viewportHeight], [width, height], label);
+      assert.equal(result.visualScale, 1, `${label} uses unscaled CSS viewport coordinates`);
+      assert.ok(result.fontsReady && result.touchPoints > 0, `${label} has settled fonts and emulated touch`);
+      assert.equal(result.glyphs.map(({letter}) => letter).join(""), "Alltasks", `${label} measures every catalogue title glyph`);
+      assert.ok(result.glyphs.every(({width, height}) => width > 0 && height > 0), `${label} measures nonempty ink extents`);
+      const controls = [result.back, result.appearance];
+      for (const {box, leadingEdgeHits, trailingEdgeHits} of controls) {
+        assert.ok(box.width >= 44 && box.height >= 44, `${label} keeps both targets at least 44×44 CSS px`);
+        assert.ok(box.left >= frame.header.left && box.right <= frame.header.right
+          && box.top >= frame.header.top && box.bottom <= frame.header.bottom, `${label} keeps both targets inside the header`);
+        assert.ok(leadingEdgeHits && trailingEdgeHits, `${label} both target edges hit the intended buttons`);
+      }
+      assert.ok(!intersects(result.back.box, result.appearance.box), `${label} Back and Appearance stay separate`);
+      const obscured = result.glyphs.filter(glyph => glyph.clipped || controls.some(({box}) => intersects(glyph, box)));
+      if (obscured.length || result.leadingHits.some(Boolean)) {
+        failures.push(`${label} has clipped or overlapping glyphs [${obscured.map(({letter}) => letter).join("")}] and leading hits ${JSON.stringify(result.leadingHits)}`);
+      }
+
+      await page.touchscreen.tap(result.leading.x, result.leading.y);
+      await settle(page);
+      if (await chooser.isVisible()) {
+        failures.push(`${label} tapping the leading glyph opened Appearance`);
+        await page.keyboard.press("Escape");
+        await chooser.waitFor({state: "hidden"});
+      }
+      await title.waitFor({state: "visible"});
+      await page.touchscreen.tap(result.appearance.tap.x, result.appearance.tap.y);
+      await chooser.waitFor({state: "visible"});
+      await page.keyboard.press("Escape");
+      await chooser.waitFor({state: "hidden"});
+      await waitForFocus(page, appearance, `${label} restores focus after touch and Escape`);
+      await clickWithKeyboard(page, appearance, "Enter", {theme: "Tzeentch Industrial All tasks", width, target: "Appearance"});
+      await chooser.waitFor({state: "visible"});
+      await page.keyboard.press("Escape");
+      await chooser.waitFor({state: "hidden"});
+      await waitForFocus(page, appearance, `${label} restores focus after keyboard activation and Escape`);
+
+      const backEdge = await back.boundingBox();
+      await page.touchscreen.tap(backEdge.x + backEdge.width - 3, backEdge.y + backEdge.height / 2);
+      await short.waitFor({state: "visible"});
+      await opener.tap();
+      await title.waitFor({state: "visible"});
+      await clickWithKeyboard(page, back, "Enter", {theme: "Tzeentch Industrial All tasks", width, target: "Back"});
+      await short.waitFor({state: "visible"});
+      t.diagnostic(`${label} reached glyph, touch, keyboard, and return-to-Short checks`);
+    }
+    assertDiagnostics(diagnostics);
+    assert.deepEqual(failures, [], "All tasks text must be readable and its leading glyph must stay outside the controls");
+  } finally { await context.close(); await browser.close(); }
+});
+
+async function taskControlGeometry(page, tabs, hide) {
+  const controls = [...tabs, hide];
+  const handles = await Promise.all(controls.map(control => control.elementHandle()));
+  try {
+    return await page.evaluate(buttons => {
+      const targets = buttons.map(button => {
+        const box = button.getBoundingClientRect();
+        const y = box.top + box.height / 2;
+        const points = [box.left + 2, box.right - 2].map(x => ({x, y}));
+        const hits = points.map(point => button.contains(document.elementFromPoint(point.x, point.y)));
+        const text = document.createRange();
+        text.selectNodeContents(button);
+        const ink = text.getBoundingClientRect();
+        return {box: box.toJSON(), points, hits, ink: ink.toJSON()};
+      });
+      return {
+        width: innerWidth,
+        height: innerHeight,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        targets,
+      };
+    }, handles);
+  } finally {
+    await Promise.all(handles.map(handle => handle.dispose()));
+  }
+}
+
+test("Tzeentch Industrial task tabs and Hide task stay separate through reader reflow", {timeout: 90_000}, async t => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 930, height: 740}, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  page.setDefaultTimeout(8_000);
+  try {
+    const shortTask = {...catalog.tasks[0], hints: ["Inspect the input.", "Return the input."]};
+    const diagnostics = await prepare(page, {payload: {version: 1, tasks: [shortTask]}});
+    await chooseTheme(page, "Tzeentch");
+    const header = page.locator("[data-v146-header][data-warhammer-variant='tzeentch'][data-v146-construction='industrial'][data-v146-mode='task']");
+    await header.getByRole("heading", {name: shortTask.title, exact: true}).waitFor();
+    const tablist = page.getByRole("tablist").filter({has: page.getByRole("tab", {name: "My solution", exact: true})});
+    const names = ["Task", "Hints (2)", "My solution"];
+    const [task, hints, solution] = names.map(name => tablist.getByRole("tab", {name, exact: true}));
+    const hide = page.getByRole("button", {name: "Hide task", exact: true});
+    const show = page.getByRole("button", {name: "Show task", exact: true});
+    const saved = page.getByRole("heading", {name: "Saved solution", exact: true});
+    const failures = [];
+
+    const inspect = async (width, height, description) => {
+      await page.setViewportSize({width, height});
+      await settle(page);
+      const measured = await taskControlGeometry(page, [task, hints, solution], hide);
+      assert.deepEqual([measured.width, measured.height], [width, height], description);
+      assert.equal(measured.overflow, 0, `${description} has no horizontal document overflow`);
+      assert.equal(measured.targets.length, 4, `${description} measures all four named targets`);
+      const labels = [...names, "Hide task"];
+      for (const [index, {box, hits, ink}] of measured.targets.entries()) {
+        const label = labels[index];
+        assert.ok(box.width > 4 && box.height > 0 && box.left >= 0 && box.right <= width
+          && box.top >= 0 && box.bottom <= height, `${description} ${label} is entirely inside the first fold: ${JSON.stringify(box)}`);
+        if (!hits.every(Boolean)) failures.push(`${description} ${label} edge hits ${JSON.stringify(hits)}`);
+        if (index < names.length && !(ink.width > 0 && ink.left >= box.left - 0.5 && ink.right <= box.right + 0.5
+          && ink.top >= box.top - 0.5 && ink.bottom <= box.bottom + 0.5)) {
+          failures.push(`${description} ${label} label extends past its target`);
+        }
+        for (const [previous, other] of measured.targets.slice(0, index).entries()) {
+          if (intersects(box, other.box)) {
+            const overlap = Math.min(box.right, other.box.right) - Math.max(box.left, other.box.left);
+            failures.push(`${description} ${label} overlaps ${labels[previous]} by ${overlap.toFixed(2)} CSS px`);
+          }
+        }
+      }
+      return measured.targets.at(-1).points[0];
+    };
+
+    await hints.click();
+    assert.equal(await hints.getAttribute("aria-selected"), "true", "the counted Hints tab selects its own pane");
+    const firstHint = page.getByText(shortTask.hints[0], {exact: true});
+    await page.getByRole("button", {name: /Reveal next hint/i}).click();
+    await firstHint.waitFor();
+    await task.click();
+    assert.equal(await task.getAttribute("aria-selected"), "true", "Task is selected before the Hide task edge click");
+
+    const edge = await inspect(930, 740, "930×740 with Task selected");
+    await page.mouse.click(edge.x, edge.y);
+    await settle(page);
+    if (await show.isVisible()) {
+      assert.equal(await tablist.isVisible(), false, "the raw click at the left edge collapses the reader");
+      await show.click();
+      assert.equal(await task.getAttribute("aria-selected"), "true", "the pointer round trip retains the Task tab");
+    } else {
+      failures.push(`930×740 raw left-edge click did not collapse the reader (My solution visible: ${await saved.isVisible()})`);
+    }
+
+    await solution.click();
+    await saved.waitFor();
+    for (let width = 920; width <= 960; width += 1) {
+      await inspect(width, 740, `${width}×740`);
+      assert.equal(await solution.getAttribute("aria-selected"), "true", `${width}×740 preserves My solution selection`);
+    }
+    t.diagnostic("Reached all 41 viewport widths from 920 through 960 with My solution selected");
+
+    await page.setViewportSize({width: 930, height: 740});
+    await settle(page);
+    await clickWithKeyboard(page, hide, "Enter", {theme: "Tzeentch Industrial", width: 930, target: "Hide task"});
+    await show.waitFor();
+    assert.equal(await tablist.isVisible(), false, "keyboard collapse hides the reader");
+    await waitForFocus(page, show, "keyboard collapse gives focus to Show task");
+    await page.keyboard.press("Enter");
+    await saved.waitFor();
+    await waitForFocus(page, hide, "keyboard reopen returns focus to the Hide task control");
+    assert.equal(await hide.getAttribute("aria-expanded"), "true", "the reopened control reports the expanded reader");
+    assert.equal(await solution.getAttribute("aria-selected"), "true", "keyboard reopen retains My solution");
+
+    await inspect(430, 740, "compact 430×740");
+    await inspect(1440, 900, "wide 1440×900");
+    // Halve both CSS dimensions to exercise 200% zoom-equivalent layout reflow.
+    await inspect(1880, 1480, "1880×1480 before zoom-equivalent reflow");
+    await inspect(940, 740, "940×740 after zoom-equivalent reflow");
+    assert.equal(await solution.getAttribute("aria-selected"), "true", "reflow retains My solution selection");
+    assert.equal(await saved.isVisible(), true, "the solution pane stays visible through compact, wide and reflow states");
+    await hints.click();
+    assert.equal(await firstHint.isVisible(), true, "the revealed hint survives the reader transitions");
+    assert.equal(await page.getByText(shortTask.hints[1], {exact: true}).isVisible(), false, "reader transitions keep the next hint undisclosed");
+    assert.equal(await header.getByRole("heading", {name: shortTask.title, exact: true}).isVisible(), true, "the selected task stays unchanged");
+    assertDiagnostics(diagnostics);
+    assert.deepEqual(failures, [], "the measured control bounds and real left-edge click must keep Hide task distinct from the tabs");
   } finally { await context.close(); await browser.close(); }
 });
 

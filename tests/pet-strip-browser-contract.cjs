@@ -837,7 +837,7 @@ test("CatTasks lets a tall 1305px catalogue paginate to its final inert row abov
     assert.equal(hit, true, "the final catalogue action is hit-testable rather than masked by the PetStrip");
     await lastOpen.click();
     await page.getByRole("button", {name: "All tasks", exact: true}).waitFor({state: "visible", timeout: 10_000});
-    const activeDescription = page.getByLabel("Описание задачи", {exact: true});
+    const activeDescription = page.getByLabel("Task description", {exact: true});
     await activeDescription.waitFor({state: "visible"});
     assert.equal((await activeDescription.textContent()).trim(), "Safe inert row 18 exists only to exercise paginated catalogue navigation.");
     assertCleanDiagnostics(diagnostics);

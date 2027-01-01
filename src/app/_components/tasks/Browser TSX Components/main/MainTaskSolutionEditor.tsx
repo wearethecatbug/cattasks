@@ -217,6 +217,96 @@ async function checkJavaScriptWorker(monaco: Monaco, retry = false) {
     if (startup === attempt) publishStartup({...attempt, worker});
 }
 
+const TOUCH_SCROLL_THRESHOLD = 8;
+
+type EditorTouchGesture = {
+    identifier: number;
+    startX: number;
+    startY: number;
+    lastY: number;
+    scrollTop: number;
+    maxScrollTop: number;
+    outerScroller?: Element | null;
+    deltaY: number;
+    forwarded: boolean;
+};
+
+function findOuterScroller(node: HTMLElement, deltaY: number): Element | null {
+    const root = node.ownerDocument.scrollingElement;
+    const canScroll = (element: Element) => deltaY < 0
+        ? element.scrollTop > 0
+        : element.scrollTop < element.scrollHeight - element.clientHeight;
+
+    for (let ancestor = node.parentElement; ancestor && ancestor !== root; ancestor = ancestor.parentElement) {
+        const {overflowY, overscrollBehaviorY} = getComputedStyle(ancestor);
+        if (overflowY !== 'auto' && overflowY !== 'scroll') continue;
+        if (canScroll(ancestor)) return ancestor;
+        if (overscrollBehaviorY === 'contain' || overscrollBehaviorY === 'none') return null;
+    }
+    return root && canScroll(root) ? root : null;
+}
+
+function enableTouchScrollHandoff(instance: editor.IStandaloneCodeEditor) {
+    // Monaco replaces the view DOM when a different task model is attached.
+    const node = instance.getContainerDomNode();
+    const listeners = new AbortController();
+    const observe = {capture: true, passive: true, signal: listeners.signal};
+    let gesture: EditorTouchGesture | null = null;
+
+    node.addEventListener('touchstart', event => {
+        const touch = event.touches.length === 1 ? event.touches.item(0) : null;
+        gesture = touch && {
+            identifier: touch.identifier,
+            startX: touch.clientX,
+            startY: touch.clientY,
+            lastY: touch.clientY,
+            scrollTop: instance.getScrollTop(),
+            maxScrollTop: instance.getScrollHeight() - instance.getLayoutInfo().height,
+            deltaY: 0,
+            forwarded: false,
+        };
+    }, observe);
+    node.addEventListener('touchmove', event => {
+        if (event.touches.length !== 1) {
+            gesture = null;
+            return;
+        }
+        const touch = event.changedTouches.item(0);
+        if (!gesture || touch?.identifier !== gesture.identifier) return;
+        gesture.deltaY = gesture.lastY - touch.clientY;
+        gesture.lastY = touch.clientY;
+        const totalY = gesture.startY - touch.clientY;
+        const totalX = gesture.startX - touch.clientX;
+        if (gesture.outerScroller !== undefined || Math.max(Math.abs(totalY), Math.abs(totalX)) < TOUCH_SCROLL_THRESHOLD) return;
+
+        const atEdge = totalY < 0 ? gesture.scrollTop <= 0 : gesture.scrollTop >= gesture.maxScrollTop;
+        gesture.outerScroller = atEdge && Math.abs(totalY) > Math.abs(totalX) ? findOuterScroller(node, totalY) : null;
+    }, observe);
+    node.addEventListener('touchend', () => {
+        if (gesture) gesture.deltaY = 0;
+    }, observe);
+    node.addEventListener('touchcancel', () => { gesture = null; }, observe);
+
+    // Monaco 0.52 cancels native touch scrolling. For page-owned gestures, use viewport
+    // deltas and suppress Monaco's scroll updates, including its inertia after touchend.
+    const isCodeGesture = (event: Event) => event.target instanceof HTMLElement && event.target.classList.contains('lines-content');
+    node.addEventListener('-monaco-gesturechange', event => {
+        if (!gesture?.outerScroller || !isCodeGesture(event)) return;
+        event.stopPropagation();
+        if (gesture.deltaY !== 0) {
+            gesture.outerScroller.scrollBy({top: gesture.deltaY, behavior: 'instant'});
+            gesture.deltaY = 0;
+            gesture.forwarded = true;
+        }
+    }, observe);
+    const suppressTapAfterScroll = (event: Event) => {
+        if (gesture?.forwarded && isCodeGesture(event)) event.stopPropagation();
+    };
+    node.addEventListener('-monaco-gesturetap', suppressTapAfterScroll, observe);
+    node.addEventListener('-monaco-gesturecontextmenu', suppressTapAfterScroll, observe);
+    instance.onDidDispose(() => listeners.abort());
+}
+
 type RecoverableMonacoProps = {
     readonly editorProps: EditorProps;
     readonly value: string;
@@ -240,6 +330,7 @@ export function RecoverableMonaco({editorProps, value, label, onFallbackChange, 
         restoreFocus.current = fallback.current !== null && document.activeElement === fallback.current;
         activeEditor.current = instance;
         monacoRef.current = monaco;
+        enableTouchScrollHandoff(instance);
         setEditorMounted(true);
         editorProps.onMount?.(instance, monaco);
         void checkJavaScriptWorker(monaco);
@@ -407,6 +498,7 @@ export default function MainTaskSolutionEditor({
                             occurrencesHighlight: 'off',
                             scrollBeyondLastLine: false,
                             scrollbar: {
+                                alwaysConsumeMouseWheel: false,
                                 vertical: 'visible',
                                 horizontal: 'hidden',
                                 useShadows: false,

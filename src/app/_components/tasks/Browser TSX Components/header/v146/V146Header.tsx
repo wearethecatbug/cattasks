@@ -98,9 +98,20 @@ export default function V146Header(props: Props) {
     const backAccessibleLabel = props.mode === 'task'
         ? (useCompactArmorTaskBack ? 'Back to all tasks' : 'All tasks')
         : 'Back to task';
-    const appearance = props.mode === 'catalogue' && back
-        ? [Math.min(layout.width - 56, back[0] + back[2] + 8), back[1], 44, 44] as Rect
-        : [layout.width - 56, props.construction === 'industrial' && layout.width <= 680 ? 6 : 10, 44, 44] as Rect;
+    const titleRect = industrialTaskText?.title.rect ?? labels.title?.rect ?? rects.title;
+    const appearanceSize = 44;
+    const appearanceGap = 8;
+    const upperAppearanceLeft = layout.width - appearanceSize - 12;
+    const upperAppearanceTop = props.construction === 'industrial' && layout.width <= 680 ? 6 : 10;
+    const upperAppearance: Rect = [upperAppearanceLeft, upperAppearanceTop, appearanceSize, appearanceSize];
+    const catalogueAppearance: Rect | undefined = props.mode === 'catalogue' && back
+        ? [Math.min(upperAppearanceLeft, back[0] + back[2] + appearanceGap), back[1], appearanceSize, appearanceSize]
+        : undefined;
+    // Use the upper rail when the full target and gap cannot fit beside Back
+    // without intruding into the catalogue inscription.
+    const catalogueAppearanceCrowdsTitle = props.appearanceHostRef && props.theme === 'tzeentch' && props.construction === 'industrial'
+        && catalogueAppearance && titleRect && catalogueAppearance[0] + catalogueAppearance[2] + appearanceGap > titleRect[0];
+    const appearance = catalogueAppearance && !catalogueAppearanceCrowdsTitle ? catalogueAppearance : upperAppearance;
     const decor = (layout as typeof layout & {decor?: {crest?: Rect; catalogCrown?: Rect}; rects: Record<string, Rect | undefined>}).decor;
     const crest = decor?.crest ?? rects.crest;
     const ambientPaints: readonly AmbientPaint[] = (() => {
@@ -129,7 +140,6 @@ export default function V146Header(props: Props) {
         }
         return [{kind: 'gem', rect: [crest[0] + crest[2] * .43, crest[1] + crest[3] * .39, crest[2] * .14, crest[3] * .14]}];
     })();
-    const titleRect = industrialTaskText?.title.rect ?? labels.title?.rect ?? rects.title;
     const armorGlyphSizes = {
         back: rects.backArrow?.[2] ?? 16,
         previous: rects.arrowPrevious?.[2] ?? 18,

@@ -71,6 +71,17 @@
     outline-offset: 2px;
 }
 
+@media (hover: hover) and (pointer: fine) {
+    .consoleTab:hover { background-color: var(--cattasks-hover); }
+}
+
+.consoleTab:active {
+    background-color: var(--cattasks-hover);
+    box-shadow: inset 0 2px 4px rgb(0 0 0 / .28);
+}
+
+.consoleTab:focus-visible { outline-color: var(--cattasks-focus-ring, var(--cattasks-accent)); }
+
 .panel {
     min-height: 0;
 }

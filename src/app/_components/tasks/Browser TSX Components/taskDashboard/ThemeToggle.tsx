@@ -26,6 +26,7 @@ export default function ThemeToggle({construction, onConstructionChange, motionE
     const {theme, setTheme} = useCatTasksTheme();
     const [isOpen, setIsOpen] = useState(false);
     const shouldRestoreFocusRef = useRef(false);
+    const chooserRef = useRef<HTMLDivElement>(null);
     const triggerRef = useRef<HTMLButtonElement>(null);
     const firstOptionRef = useRef<HTMLButtonElement>(null);
     const constructionOptionRef = useRef<HTMLButtonElement>(null);
@@ -57,6 +58,27 @@ export default function ThemeToggle({construction, onConstructionChange, motionE
         return () => cancelAnimationFrame(frame);
     }, [construction, host, isOpen]);
 
+    useLayoutEffect(() => {
+        const ownerDocument = chooserRef.current?.ownerDocument;
+        if (!isOpen || !ownerDocument) return;
+
+        const dismissOutside = (event: Event) => {
+            const chooser = chooserRef.current;
+            if (!chooser || event.composedPath().includes(chooser)) return;
+
+            pendingConstructionFocusRef.current = null;
+            shouldRestoreFocusRef.current = false;
+            setIsOpen(false);
+        };
+
+        ownerDocument.addEventListener('click', dismissOutside, true);
+        ownerDocument.addEventListener('focusin', dismissOutside, true);
+        return () => {
+            ownerDocument.removeEventListener('click', dismissOutside, true);
+            ownerDocument.removeEventListener('focusin', dismissOutside, true);
+        };
+    }, [isOpen]);
+
     const chooseTheme = (nextTheme: CatTasksTheme) => {
         const changesHost = construction === 'industrial' && (theme === 'tzeentch') !== (nextTheme === 'tzeentch');
         pendingConstructionFocusRef.current = null;
@@ -87,7 +109,7 @@ export default function ThemeToggle({construction, onConstructionChange, motionE
     };
 
     const chooser: ReactNode = (
-        <div className={styles.themeChooser} data-theme={theme} data-embedded={host ? 'true' : undefined} onKeyDown={closeChooser}>
+        <div ref={chooserRef} className={styles.themeChooser} data-theme={theme} data-embedded={host ? 'true' : undefined} onKeyDown={closeChooser}>
             <button
                 ref={triggerRef}
                 type="button"

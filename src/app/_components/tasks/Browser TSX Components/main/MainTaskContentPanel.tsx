@@ -123,6 +123,9 @@ export default function MainTaskContentPanel({className, continueSelectionFocus,
             if (fromContinue && (!document.hasFocus() || document.activeElement !== activeElement ||
                 !fromContinue.isCurrent())) return;
 
+            // Appearance dismisses on outside focus, so leave its active keyboard interaction alone.
+            if (document.activeElement?.closest('#cattasks-theme-options, [aria-controls="cattasks-theme-options"]')) return;
+
             const description = taskDescriptionPreElementRef.current;
             if (description && !description.closest('[inert]') && description.getClientRects().length) {
                 description.focus();
@@ -313,7 +316,8 @@ export default function MainTaskContentPanel({className, continueSelectionFocus,
 
                 {!isMinimized && (
                     <div className={combineClassNames(styles.mainButtonsRow, styles.btnContainer, useKhorneTabs && styles.khorneTabBar)}
-                         role={useKhorneTabs ? undefined : 'group'} aria-label="Режим содержимого">
+                         role={useKhorneTabs ? undefined : 'group'}
+                         aria-label={useKhorneTabs ? undefined : 'Task panel controls'}>
                         {useKhorneTabs ? (
                             <div className={styles.khorneTabs} role="tablist" aria-label="Task panel">
                                 <button id="task-tab-description" role="tab" type="button" data-content-tab="description" tabIndex={khorneSelectedTab === 'description' ? 0 : -1} aria-selected={khorneSelectedTab === 'description'} aria-controls="taskPanelContent" className={styles.khorneTab} onClick={handleShowDescription} onKeyDown={handleTabKeyDown}>Task</button>
@@ -324,14 +328,13 @@ export default function MainTaskContentPanel({className, continueSelectionFocus,
                         <MainBtnShowDescription
                             isActive={activeContentTab === 'description'}
                             onClick={handleShowDescription}
-                            ariaLabel={activeContentTab === 'description' ? 'Показано описание' : 'Показать описание'}
                             className={styles.mainBtnTask}
                         />
                         <MainBtnInfo
                             isActive={activeContentTab === 'hint'}
                             isDisabled={!isTaskSelected}
                             onClick={handleShowInfo}
-                            ariaLabel={activeContentTab === 'hint' ? 'Показаны подсказки' : 'Показать подсказки'}
+                            ariaLabel="Task guidance"
                             hintCount={hints.length}
                             className={styles.mainBtnInfo}
                         />
@@ -353,7 +356,7 @@ export default function MainTaskContentPanel({className, continueSelectionFocus,
                             aria-expanded={true}
                             aria-controls="taskPanelContent"
                             className={styles.buttonMinimizeBase}
-                            aria-label={useKhorneTabs ? 'Hide task' : 'Hide task: Свернуть панель'}
+                            aria-label="Hide task"
                         >
                             <span>Hide task</span>
                             <span className={styles.collapseIcon} aria-hidden="true"/>
@@ -413,7 +416,7 @@ export default function MainTaskContentPanel({className, continueSelectionFocus,
                                     ref={taskDescriptionPreElementRef}
                                     tabIndex={-1}
                                     className={styles.taskDescriptionPre}
-                                    aria-label={isTaskSelected ? 'Описание задачи' : 'Нет выбранной задачи'}
+                                    aria-label={isTaskSelected ? 'Task description' : 'No task selected'}
                                 >
                                     {visibleDescriptionText}
                                 </pre>

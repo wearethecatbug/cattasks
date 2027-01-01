@@ -34,6 +34,10 @@
 .dashboardShell :global([data-v146-header]) [data-v146-back]:hover:not(:disabled),
 .dashboardShell :global([data-v146-header]) [data-v146-nav]:hover:not(:disabled) { filter: brightness(1.16); }
 
+.dashboardShell :global([data-v146-header][data-v146-mode='task']:not([data-warhammer-variant='tzeentch']:is([data-v146-construction='industrial'], [data-v146-construction='armor']))) [data-v146-back]:enabled:active {
+    filter: brightness(.87);
+}
+
 @container khorne-dashboard-header (max-width: 520px) {
     .dashboardShell :global([data-v146-header]) [data-v146-back] { font-size: 14px; }
     .dashboardShell :global([data-v146-header]) [data-v146-nav] { font-size: 29px; }

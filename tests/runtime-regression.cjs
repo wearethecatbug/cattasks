@@ -85,19 +85,19 @@ async function observe(name, width, height) {
     page.on("requestfailed", request => { if (request.url().startsWith(baseUrl)) localRequestFailures.push({ url: request.url(), failure: request.failure() }); });
     page.on("response", response => { if (!response.url().startsWith(baseUrl) || response.status() < 400) return; const failure = { url: response.url(), status: response.status() }; if (new URL(response.url()).pathname === "/favicon.ico") faviconExceptions.push(failure); else localHttpFailures.push(failure); });
     const response = await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
-    const description = page.locator("pre[aria-label]").first(); const editor = page.locator(".monaco-editor").first(); const previous = page.locator("button[aria-label='Task: Показано описание']"); const next = page.locator("button[aria-label='Test solution']");
+    const description = page.getByLabel("Task description", {exact: true}); const editor = page.locator(".monaco-editor").first(); const previous = page.getByRole("button", {name: "Task", exact: true}); const next = page.locator("button[aria-label='Test solution']");
     await description.waitFor({ state: "visible", timeout: 10000 }); await editor.waitFor({ state: "visible", timeout: 10000 }); await previous.waitFor({ state: "visible", timeout: 10000 }); await next.waitFor({ state: "visible", timeout: 10000 });
     const controls = [
       ["static task ordinal", "[data-cattasks-header='capybara'] [data-v146-task-number]", page.locator("[data-cattasks-header='capybara']:visible [data-v146-task-number]")],
       ["static task title", "h1", page.getByRole("heading", {name: initialTask.title, level: 1, exact: true})],
-      ["minimize", "button[aria-label='Hide task: Свернуть панель']", page.locator("button[aria-label='Hide task: Свернуть панель']")],
-      ["description tab", "button[aria-label='Task: Показано описание']", previous],
+      ["minimize", "Hide task", page.getByRole("button", {name: "Hide task", exact: true})],
+      ["description tab", "Task", previous],
       ["solution tab", "button[aria-label='Reveal solution']", page.locator("button[aria-label='Reveal solution']")],
-      ["hint", "button[aria-label^='Hints ('][aria-label$=': Показать подсказки']", page.locator("button[aria-label^='Hints ('][aria-label$=': Показать подсказки']")],
+      ["hint", "Hints (2): Task guidance", page.getByRole("button", {name: "Hints (2): Task guidance", exact: true})],
       ["Test solution", "button[aria-label='Test solution']", next],
       ["Run Code", "button[aria-label='Run Code']", page.locator("button[aria-label='Run Code']")]
     ];
-    const hideTask = page.locator("button[aria-label='Hide task: Свернуть панель']");
+    const hideTask = page.getByRole("button", {name: "Hide task", exact: true});
     const headerArrows = {
       previous: page.getByRole("button", {name: "Select previous task", includeHidden: true}),
       next: page.getByRole("button", {name: "Select next task", includeHidden: true}),
@@ -164,7 +164,7 @@ async function observe(name, width, height) {
       titleCount: await page.getByRole("heading", {name: initialTask.title, level: 1, exact: true}).count(),
       retiredComboboxCount: await page.getByRole("combobox").count(),
     };
-    const observation = { app: "cattasks", viewport: { name, width, height }, status: response && response.status(), scrollWidth: await page.evaluate(() => document.documentElement.scrollWidth), clientWidth: await page.evaluate(() => document.documentElement.clientWidth), requiredContent: { descriptionLength: descriptionCount ? (await description.innerText()).trim().length : 0, editorVisible: await editor.isVisible(), previousVisible: await previous.isVisible(), nextVisible: await next.isVisible(), staticIdentity, arrowInventory, productControlInventory: controlInventory, restoreControl, mouseExpansion, enterExpansion, spaceCollapse, spaceExpansion }, reachability: { description: await observeReachability(page, "pre[aria-label]", description), editor: await observeReachability(page, ".monaco-editor", editor), arrows: arrowReachability, controls: controlReachability }, editorUsability: await observeEditorUsability(editor), consoleErrors, pageErrors, localRequestFailures, localHttpFailures, faviconExceptions };
+    const observation = { app: "cattasks", viewport: { name, width, height }, status: response && response.status(), scrollWidth: await page.evaluate(() => document.documentElement.scrollWidth), clientWidth: await page.evaluate(() => document.documentElement.clientWidth), requiredContent: { descriptionLength: descriptionCount ? (await description.innerText()).trim().length : 0, editorVisible: await editor.isVisible(), previousVisible: await previous.isVisible(), nextVisible: await next.isVisible(), staticIdentity, arrowInventory, productControlInventory: controlInventory, restoreControl, mouseExpansion, enterExpansion, spaceCollapse, spaceExpansion }, reachability: { description: await observeReachability(page, "Task description", description), editor: await observeReachability(page, ".monaco-editor", editor), arrows: arrowReachability, controls: controlReachability }, editorUsability: await observeEditorUsability(editor), consoleErrors, pageErrors, localRequestFailures, localHttpFailures, faviconExceptions };
     const screenshot = artifactPath(name, "png"); const json = artifactPath(name, "json");
     if (screenshot && json) { await page.screenshot({ path: screenshot, fullPage: true }); fs.writeFileSync(json, `${JSON.stringify(observation, null, 2)}\n`, { flag: "wx" }); }
     return observation;
