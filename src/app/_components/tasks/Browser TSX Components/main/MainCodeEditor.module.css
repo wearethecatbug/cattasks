@@ -15,6 +15,7 @@
 }
 
 .solutionCard {
+    container: cattasks-editor / inline-size;
     width: 100%;
     overflow: visible;
     border: 1px solid var(--workspace-panel-border, var(--cattasks-border));
@@ -206,6 +207,10 @@
 .argumentsField input:focus-visible { outline: 3px solid var(--cattasks-accent); outline-offset: 1px; }
 .argumentsField input[aria-invalid='true'] { border-color: var(--cattasks-danger, #b53935); }
 .argumentsError { margin: 0; color: var(--cattasks-danger, #b53935); }
+
+@media (any-pointer: coarse) {
+    .argumentsField input { min-block-size: 44px; min-inline-size: 44px; }
+}
 
 .codeEditorFrame {
     display: flex; /* чтобы .editor растягивался */
@@ -724,5 +729,57 @@
         width: 100%;
         min-width: 0;
         flex-basis: auto;
+    }
+}
+
+/* The reader can leave a narrow editor pane inside a wide workspace. */
+@container cattasks-editor (inline-size < 400px) {
+    .solutionHeader > div:first-child {
+        min-width: 0;
+        flex-wrap: wrap;
+        gap: 4px 8px;
+    }
+
+    .editorMetadata {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 4px 14px;
+        padding: 4px 12px;
+    }
+
+    .editorMetadata .languageLabel { flex: 1 1 10rem; }
+
+    .cursorStatus,
+    .runShortcut {
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+
+    .runBar,
+    :global([data-cattasks-theme='tzeentch']:has([data-v146-header]:is([data-v146-construction='industrial'], [data-v146-construction='armor']))) .runBar {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 8px;
+    }
+
+    .runBar .buttonsRow,
+    :global([data-cattasks-theme='tzeentch']:has([data-v146-header]:is([data-v146-construction='industrial'], [data-v146-construction='armor']))) .runBar .buttonsRow {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        width: 100%;
+        min-height: 0;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+    }
+
+    :global([data-cattasks-theme]) .runBar .buttonsRow > button[data-variant],
+    :global([data-cattasks-theme='tzeentch']:has([data-v146-header]:is([data-v146-construction='industrial'], [data-v146-construction='armor']))) .runBar .buttonsRow > button[data-variant] {
+        width: 100%;
+        min-width: 0;
+        flex-basis: auto;
+        padding-inline: 8px;
     }
 }

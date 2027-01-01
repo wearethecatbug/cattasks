@@ -18,7 +18,7 @@ const filterBracketAssets = [
     height: 1254,
   },
 ];
-const taskDescription = (page, text) => page.getByLabel("Описание задачи", {exact: true}).filter({hasText: text});
+const taskDescription = (page, text) => page.getByLabel("Task description", {exact: true}).filter({hasText: text});
 const catalog = {
   version: 1,
   tasks: [
@@ -329,7 +329,7 @@ test("All tasks uses real catalogue rows, combined filters, and preserves the Pr
     await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
     await page.waitForFunction(() => Boolean(window.monaco?.editor.getModels().length));
     await setDraft(page, catalog.tasks[0].starterCode, "function echo(value) { return value + '!'; }");
-    await page.getByLabel(/Hints \(\d+\): Показать подсказки|Hints \(\d+\): Показаны подсказки/).click();
+    await page.getByRole("button", {name: "Hints (0): Task guidance", exact: true}).click();
     await page.getByRole("button", {name: "All tasks"}).click();
 
     await page.getByRole("heading", {name: "All tasks"}).waitFor({state: "visible"});
@@ -355,7 +355,7 @@ test("All tasks uses real catalogue rows, combined filters, and preserves the Pr
     assert.equal(await currentRow.getByText("In progress", {exact: true}).count(), 1, "the current task status is derived from its edited real workspace");
     await catalogueRowAction(currentRow).click();
     await page.getByRole("button", {name: "All tasks"}).waitFor({state: "visible"});
-    assert.equal(await page.getByLabel("Hints (0): Показаны подсказки").getAttribute("aria-label"), "Hints (0): Показаны подсказки", "Back preserves the active tab");
+    assert.equal(await page.getByRole("button", {name: "Hints (0): Task guidance", exact: true}).getAttribute("aria-pressed"), "true", "Back preserves the active tab");
     await revealSolution(page);
     await assertActiveEditorDraft(page, "function echo(value) { return value + '!'; }", "Open restores the Tortoise draft in the rendered active editor");
 
@@ -534,6 +534,86 @@ test("All tasks difficulty is an accessible multi-select applied before eight-ro
     assert.deepEqual(diagnostics.pageErrors, []);
     assert.deepEqual(diagnostics.failedRequests, []);
     assert.deepEqual(diagnostics.failedResponses, []);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
+test("The widest compact Task pages window fits coarse hit targets and preserves pagination focus", {timeout: 45_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 320, height: 844}, hasTouch: true, reducedMotion: "reduce"});
+  const page = await context.newPage();
+  const longCatalog = {version: 1, tasks: Array.from({length: 81}, (_, index) =>
+    fixtureTask(`page-fixture-${index + 1}`, `Page fixture ${index + 1}`, "Inert pagination fixture", "Easy"))};
+  let catalogueRequests = 0;
+  const diagnostics = await prepare(page, route => {
+    catalogueRequests++;
+    return route.fulfill({contentType: "application/json", body: JSON.stringify(longCatalog)});
+  });
+  try {
+    assert.equal((await page.goto(baseUrl, {waitUntil: "domcontentloaded"})).status(), 200);
+    assert.equal(await page.evaluate(() => innerWidth === 320 && matchMedia("(pointer: coarse)").matches), true, "the 320px context exposes a coarse primary pointer");
+    await page.getByRole("button", {name: "All tasks", exact: true}).tap();
+    const taskList = page.getByRole("region", {name: "Task list", exact: true});
+    const pager = page.getByRole("navigation", {name: "Task pages", exact: true});
+    const buttons = pager.getByRole("button");
+    const prev = pager.getByRole("button", {name: "Previous page", exact: true});
+    const next = pager.getByRole("button", {name: "Next page", exact: true});
+    const pageNumber = number => pager.getByRole("button", {name: String(number), exact: true});
+    const pages = [];
+
+    async function inspectWindow(current, numbers) {
+      await pageNumber(current).and(pager.locator('[aria-current="page"]')).waitFor();
+      await pager.scrollIntoViewIfNeeded();
+      assert.equal(await buttons.count(), 7, "the maximum window exposes both arrows and five numbered buttons");
+      assert.deepEqual(await buttons.allTextContents().then(labels => labels.filter(label => /^\d+$/.test(label.trim())).map(Number)), numbers);
+      assert.equal(await pager.locator('[aria-current="page"]').count(), 1, "exactly one number is semantically current");
+      assert.equal(await prev.isDisabled(), current === 1, "Previous is disabled only at the beginning");
+      assert.equal(await next.isDisabled(), current === 11, "Next is disabled only at the end");
+      const geometry = await buttons.evaluateAll(nodes => {
+        const owner = nodes[0].closest("nav");
+        const rect = owner.getBoundingClientRect();
+        const boxes = nodes.map(node => {
+          const {left, right, top, bottom, width, height} = node.getBoundingClientRect();
+          const x = (left + right) / 2, y = (top + bottom) / 2;
+          const points = [[x, y], [left + 1, y], [right - 1, y], [x, top + 1], [x, bottom - 1]];
+          const hit = node.disabled || points.every(([x, y]) => node.contains(document.elementFromPoint(x, y)));
+          return {label: node.ariaLabel || node.textContent, left, right, top, bottom, width, height, disabled: node.disabled, hit};
+        });
+        return {left: Math.max(0, rect.left), right: Math.min(innerWidth, rect.right), overflow: document.documentElement.scrollWidth - innerWidth, boxes};
+      });
+      assert.equal(geometry.overflow, 0, `page ${current} has no document horizontal overflow`);
+      for (const [index, box] of geometry.boxes.entries()) {
+        assert.ok(box.left >= geometry.left && box.right <= geometry.right && box.hit, `page ${current} ${box.label} stays inside its pager and is reachable: ${JSON.stringify(box)}`);
+        for (const peer of geometry.boxes.slice(index + 1)) {
+          assert.ok(box.right <= peer.left || peer.right <= box.left || box.bottom <= peer.top || peer.bottom <= box.top, `page ${current} ${box.label} and ${peer.label} targets do not overlap`);
+        }
+      }
+      pages.push(...geometry.boxes.filter(box => !box.disabled));
+    }
+
+    await inspectWindow(1, [1, 2, 3, 4, 5]);
+    await pageNumber(5).tap();
+    await taskList.and(page.locator(":focus")).waitFor();
+    await inspectWindow(5, [3, 4, 5, 6, 7]);
+    await next.tap();
+    await taskList.and(page.locator(":focus")).waitFor();
+    await inspectWindow(6, [4, 5, 6, 7, 8]);
+    await pageNumber(8).tap();
+    await taskList.and(page.locator(":focus")).waitFor();
+    await pageNumber(10).tap();
+    await taskList.and(page.locator(":focus")).waitFor();
+    await next.tap();
+    await taskList.and(page.locator(":focus")).waitFor();
+    await inspectWindow(11, [7, 8, 9, 10, 11]);
+    await prev.tap();
+    await taskList.and(page.locator(":focus")).waitFor();
+    assert.equal(await pageNumber(10).getAttribute("aria-current"), "page", "Previous moves back to page ten");
+    assert.deepEqual(diagnostics, {consoleErrors: [], pageErrors: [], failedRequests: [], failedResponses: []});
+    assert.equal(catalogueRequests, 1, "pagination uses one inert catalogue load across the full navigation");
+    const undersized = pages.filter(({width, height}) => width < 44 || height < 44);
+    assert.deepEqual(undersized.map(({label, width, height}) => [label, width, height]), [], "each available coarse pagination target is at least 44 × 44 CSS px");
   } finally {
     await context.close();
     await browser.close();
@@ -848,7 +928,7 @@ test("All tasks remains a left header link through compact resizing and returns 
     await next.waitFor({state: "visible"});
     await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
     await page.waitForFunction(() => Boolean(window.monaco?.editor.getModels().length));
-    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Описание задачи");
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Task description");
 
     const desktop = await page.evaluate(() => {
       const link = document.querySelector("button[aria-label='All tasks']");

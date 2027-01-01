@@ -440,6 +440,16 @@
 .pageControls button:disabled { color: #bcb1a1; cursor: not-allowed; }
 .pageControls .currentPage { border-color: #f2cf9d; background: #ffdb9e; color: #6e411d; }
 
+@media (any-pointer: coarse) {
+    .pageControls { flex-wrap: wrap; min-inline-size: 0; }
+    .pageControls button {
+        box-sizing: border-box;
+        flex: 0 0 44px;
+        min-inline-size: 44px;
+        min-block-size: 44px;
+    }
+}
+
 @media (max-width: 1120px) {
     .catalogueMain { width: min(100% - 48px, 960px); }
     .catalogueHeader { width: var(--catalogue-shelf-width); }
@@ -1209,6 +1219,8 @@
     align-self: center;
     text-align: center;
 }
+
+:global([data-cattasks-theme='dark']) .taskNumberContext { color: var(--cattasks-muted-ink); }
 
 :global([data-cattasks-theme='khorne']) .taskNumberContext,
 :global([data-cattasks-theme='nurgle']) .taskNumberContext,

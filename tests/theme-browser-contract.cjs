@@ -45,6 +45,138 @@ function assertDiagnostics(diagnostics, expectedCatalogRequests = 1) {
   assert.deepEqual(diagnostics.responses, []);
   assert.deepEqual(diagnostics.catalogRequests, Array.from({length: expectedCatalogRequests}, () => `GET ${new URL("/task-catalog.v1.json", baseUrl).href}`));
 }
+
+async function actionPaint(action) {
+  return action.evaluate(node => {
+    const paint = (element, pseudo) => {
+      const style = getComputedStyle(element, pseudo);
+      if (pseudo && ["none", "normal"].includes(style.content)) return null;
+      return [
+        style.color, style.backgroundColor, style.backgroundImage, style.boxShadow,
+        style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor,
+        style.outlineStyle === "none" ? null : [style.outlineColor, style.outlineWidth],
+        style.filter, style.opacity, style.textDecorationLine, style.textShadow, style.fill, style.stroke,
+      ];
+    };
+    return {
+      hovered: node.matches(":hover"),
+      pressed: node.matches(":active"),
+      focused: document.activeElement === node && node.matches(":focus-visible"),
+      paint: [node, ...node.querySelectorAll("span, svg")].filter(element => element.getClientRects().length)
+        .flatMap(element => [paint(element), paint(element, "::before"), paint(element, "::after")]),
+    };
+  });
+}
+
+async function actionGeometry(controls) {
+  return Promise.all(controls.map(control => control.evaluate(node => {
+    const {left, top, width, height} = node.getBoundingClientRect();
+    return [left + scrollX, top + scrollY, width, height];
+  })));
+}
+
+async function assertActionFeedback(page, action, neighbors, label, consoleTabs) {
+  assert.equal(await action.count(), 1, `${label} has one accessible action`);
+  assert.equal(await action.isEnabled(), true, `${label} is enabled for the feedback probe`);
+  await action.scrollIntoViewIfNeeded();
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => document.activeElement?.blur());
+  const controls = [action, ...neighbors];
+  const bounds = await actionGeometry(controls);
+  assert.ok(bounds.every(([, , width, height]) => width > 0 && height > 0), `${label} and its neighbors have measurable bounds`);
+  const idle = await actionPaint(action);
+  assert.deepEqual([idle.hovered, idle.pressed, idle.focused], [false, false, false], `${label} reaches its resting state`);
+
+  await action.hover();
+  const hover = await actionPaint(action);
+  assert.equal(hover.hovered, true, `${label} reaches real mouse hover`);
+  assert.notDeepEqual(hover.paint, idle.paint, `${label} has distinct hover paint`);
+  assert.deepEqual(await actionGeometry(controls), bounds, `${label} hover leaves its bounds and neighbors in place`);
+  try {
+    await page.mouse.down();
+    const press = await actionPaint(action);
+    assert.equal(press.pressed, true, `${label} reaches held mouse press`);
+    assert.notDeepEqual(press.paint, hover.paint, `${label} pressed paint differs from hover`);
+    assert.deepEqual(await actionGeometry(controls), bounds, `${label} press leaves its bounds and neighbors in place`);
+  } finally {
+    // Releasing outside the target observes :active without invoking its action.
+    await page.mouse.move(0, 0);
+    await page.mouse.up();
+  }
+
+  let restingPaint = idle.paint;
+  if (consoleTabs) {
+    await consoleTabs.focus();
+    await page.keyboard.press("End");
+    assert.equal(await action.getAttribute("aria-selected"), "true", `${label} retains roving selection`);
+    await action.evaluate(node => node.blur());
+    restingPaint = (await actionPaint(action)).paint;
+    await consoleTabs.focus();
+    await page.keyboard.press("End");
+  } else {
+    await action.focus();
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Tab");
+  }
+  const focus = await actionPaint(action);
+  assert.equal(focus.focused, true, `${label} receives real keyboard-visible focus`);
+  assert.notDeepEqual(focus.paint, restingPaint, `${label} has visible focus paint in its current selection state`);
+  assert.deepEqual(await actionGeometry(controls), bounds, `${label} focus leaves its bounds and neighbors in place`);
+}
+
+test("Frequent actions paint distinct hover, press, and keyboard focus without shifting neighbors", {timeout: 60_000}, async t => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  try {
+    for (const [theme, construction] of [["light", "industrial"], ["tzeentch", "armor"]]) {
+      await t.test(`${theme} ${construction}`, async () => {
+        const context = await browser.newContext({viewport: {width: 1366, height: 900}, reducedMotion: "reduce"});
+        try {
+          const page = await context.newPage();
+          await page.addInitScript(({theme, construction, themeStorageKey, constructionStorageKey}) => {
+            if (window.top !== window) return;
+            localStorage.setItem(themeStorageKey, theme);
+            localStorage.setItem(constructionStorageKey, construction);
+          }, {theme, construction, themeStorageKey, constructionStorageKey});
+          const diagnostics = await prepare(page);
+          assert.equal(await page.evaluate(() => matchMedia("(pointer: fine)").matches && matchMedia("(prefers-reduced-motion: reduce)").matches), true);
+          await page.locator(`[data-cattasks-theme="${theme}"]`).waitFor({state: "visible"});
+          if (theme === "tzeentch") await page.locator('[data-v146-header][data-v146-construction="armor"]').waitFor();
+          const allTasks = page.getByRole("button", {name: "All tasks", exact: true});
+          const title = page.getByRole("heading", {name: catalog.tasks[0].title, exact: true});
+          const appearance = await themeTrigger(page);
+          const saveGroup = page.getByLabel("Saved solution controls", {exact: true});
+          const save = saveGroup.getByRole("button", {name: "Save", exact: true});
+          const restore = saveGroup.getByRole("button", {name: "Restore", exact: true});
+          const args = page.getByLabel("Arguments JSON array", {exact: true});
+          const run = page.getByRole("button", {name: "Run Code", exact: true});
+          const testSolution = page.getByRole("button", {name: "Test solution", exact: true});
+          const consoleTab = page.getByRole("tab", {name: "Console", exact: true});
+          const tests = page.getByRole("tab", {name: "Tests", exact: true});
+
+          await assertActionFeedback(page, allTasks, [title, appearance], "All tasks");
+          await assertActionFeedback(page, appearance, [allTasks, title], "Appearance");
+          assert.equal(await appearance.getAttribute("aria-expanded"), "false", "held Appearance press does not open its menu");
+          await assertActionFeedback(page, save, [restore], "toolbar Save");
+          await assertActionFeedback(page, run, [args, testSolution], "Run Code");
+          await assertActionFeedback(page, testSolution, [args, run], "Test solution");
+          await assertActionFeedback(page, consoleTab, [tests], "Console", tests);
+          assert.equal(await tests.getAttribute("aria-selected"), "false", "Console selection clears Tests selection");
+          await allTasks.click();
+          await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor();
+          const newTask = page.getByRole("button", {name: "New task", exact: true});
+          const search = page.getByRole("searchbox", {name: "Search tasks", exact: true});
+          const exportTasks = page.getByRole("button", {name: "Export tasks", exact: true});
+          await assertActionFeedback(page, newTask, [search, exportTasks], "New task");
+          assertDiagnostics(diagnostics);
+        } finally {
+          await context.close();
+        }
+      });
+    }
+  } finally {
+    await browser.close();
+  }
+});
 async function surface(page) {
   return page.evaluate(() => {
     const find = selector => {
@@ -317,6 +449,152 @@ async function opaqueTextPaint(locator, label) {
   }, label);
 }
 
+const searchContextWidths = [[320, 568], [390, 844], [622, 740], [834, 844], [945, 740], [1366, 768], [1440, 900]];
+
+async function sampleSearchContextPaint(page, contextLine) {
+  await contextLine.scrollIntoViewIfNeeded();
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
+  await nextPaint(page);
+  const {foreground, lines} = await contextLine.evaluate(node => {
+    node.setAttribute("data-contrast-sample", "");
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const box = node.getBoundingClientRect();
+    return {
+      foreground: getComputedStyle(node).webkitTextFillColor,
+      lines: [...range.getClientRects()].map(line => ({
+        left: line.left - box.left,
+        top: line.top - box.top,
+        right: line.right - box.left,
+        bottom: line.bottom - box.top,
+      })),
+    };
+  });
+  const target = "[data-contrast-sample]";
+  const paint = (color, extra = "") => contextLine.screenshot({
+    animations: "disabled",
+    scale: "css",
+    style: `${target} { position: relative; -webkit-text-fill-color: ${color} !important; text-shadow: none !important; } ${extra}`,
+  });
+  try {
+    // Isolate rasterized glyphs with contrasting test ink. The backdrop and a
+    // full-coverage foreground swatch use the same real browser stacking context.
+    const darkGlyphs = await paint("black");
+    const lightGlyphs = await paint("white");
+    const backdrop = await paint("transparent");
+    const ink = await paint("transparent",
+      `${target}::after { content: ''; position: absolute; inset: 0; background: ${foreground}; pointer-events: none; }`);
+    const [darkPixels, lightPixels, backgroundPixels, inkPixels] = await page.evaluate(async encoded => {
+      return Promise.all(encoded.map(async value => {
+        const image = new Image();
+        image.src = "data:image/png;base64," + value;
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const pixels = canvas.getContext("2d", {willReadFrequently: true});
+        pixels.drawImage(image, 0, 0);
+        return {width: image.width, height: image.height, data: [...pixels.getImageData(0, 0, image.width, image.height).data]};
+      }));
+    }, [darkGlyphs, lightGlyphs, backdrop, ink].map(image => image.toString("base64")));
+    for (const frame of [lightPixels, backgroundPixels, inkPixels]) {
+      assert.equal(frame.width, darkPixels.width, "sampling keeps the rendered text width");
+      assert.equal(frame.height, darkPixels.height, "sampling keeps the rendered text height");
+    }
+    const rgb = (frame, index) => "rgb(" + frame.data.slice(index, index + 3).join(", ") + ")";
+    const colors = new Map();
+    let glyphPixels = 0;
+    for (let pixel = 0; pixel < darkPixels.data.length / 4; pixel += 1) {
+      const x = pixel % darkPixels.width + .5;
+      const y = Math.floor(pixel / darkPixels.width) + .5;
+      if (!lines.some(line => x >= line.left && x < line.right && y >= line.top && y < line.bottom)) continue;
+      const index = pixel * 4;
+      const coverage = [0, 1, 2].map(channel => lightPixels.data[index + channel] - darkPixels.data[index + channel]);
+      // Exclude near-transparent antialias fringes and colored backdrop changes
+      // between captures. Full-coverage ink is evaluated on the remaining glyphs.
+      if (Math.min(...coverage) < 16 || Math.max(...coverage) - Math.min(...coverage) > 4) continue;
+      glyphPixels += 1;
+      const background = rgb(backgroundPixels, index);
+      const paintedInk = rgb(inkPixels, index);
+      const pair = paintedInk + " " + background;
+      if (colors.has(pair)) continue;
+      const backgroundLuminance = luminance(background);
+      const inkLuminance = luminance(paintedInk);
+      const contrast = (Math.max(inkLuminance, backgroundLuminance) + .05) / (Math.min(inkLuminance, backgroundLuminance) + .05);
+      colors.set(pair, {paintedInk, background, backgroundLuminance, contrast});
+    }
+    assert.ok(glyphPixels > 0, "the search-context text rasterizes inside its actual line boxes");
+    const samples = [...colors.values()];
+    return {
+      foreground,
+      glyphPixels,
+      darkest: samples.reduce((least, item) => item.backgroundLuminance < least.backgroundLuminance ? item : least),
+      lightest: samples.reduce((most, item) => item.backgroundLuminance > most.backgroundLuminance ? item : most),
+      worst: samples.reduce((least, item) => item.contrast < least.contrast ? item : least),
+    };
+  } finally {
+    await contextLine.evaluate(node => node.removeAttribute("data-contrast-sample"));
+  }
+}
+
+async function openSearchContext(page) {
+  const diagnostics = await prepare(page);
+  await page.getByRole("button", {name: "All tasks", exact: true}).click();
+  await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor({state: "visible"});
+  const search = page.getByRole("searchbox", {name: "Search tasks", exact: true});
+  await search.waitFor({state: "visible"});
+  const contextLine = page.getByText("Task number, title, topic, description", {exact: true});
+  assert.equal(await contextLine.evaluate(node => node.tagName), "P", "contrast applies to the visible search context paragraph");
+  await contextLine.waitFor({state: "visible"});
+  return {diagnostics, contextLine, filters: page.getByRole("button", {name: "Filters", exact: true})};
+}
+
+async function measureSearchContextStates(page, controls, inspect) {
+  const {contextLine, filters} = controls;
+  const compact = await filters.isVisible();
+  if (compact && await filters.getAttribute("aria-expanded") === "true") await filters.press("Enter");
+  if (compact) assert.equal(await filters.getAttribute("aria-expanded"), "false");
+  await inspect(compact ? "closed" : "inline", await sampleSearchContextPaint(page, contextLine));
+  if (compact) {
+    await filters.press("Enter");
+    assert.equal(await filters.getAttribute("aria-expanded"), "true");
+    await inspect("open", await sampleSearchContextPaint(page, contextLine));
+  }
+}
+
+test("Dark catalogue Search tasks context has normal-text contrast across responsive filter states", {timeout: 60_000}, async t => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1440, height: 900}, deviceScaleFactor: 1, reducedMotion: "reduce"});
+  try {
+    await context.addInitScript(([themeKey, motionKey]) => {
+      localStorage.setItem(themeKey, "dark");
+      localStorage.setItem(motionKey, "false");
+    }, [themeStorageKey, motionStorageKey]);
+    const page = await context.newPage();
+    const controls = await openSearchContext(page);
+    assert.equal(await page.locator("[data-cattasks-theme]").getAttribute("data-cattasks-theme"), "dark");
+    for (const [width, height] of searchContextWidths) {
+      await t.test(width + "x" + height, async () => {
+        await page.setViewportSize({width, height});
+        await nextPaint(page);
+        assert.deepEqual(await page.evaluate(() => [innerWidth, innerHeight]), [width, height]);
+        if (width === 320) assert.equal(await controls.filters.isVisible(), true, "the compact Filters toggle is exercised");
+        const measurements = [];
+        await measureSearchContextStates(page, controls, (state, paint) => measurements.push({state, ...paint}));
+        for (const {state, darkest, lightest, worst} of measurements) {
+          for (const {paintedInk, background} of [worst, darkest, lightest]) {
+            assertNormalTextContrast(paintedInk, [background], width + "px " + state + " Search tasks context");
+          }
+        }
+      });
+    }
+    assertDiagnostics(controls.diagnostics);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+});
+
 test("Light baseline and one pointer/keyboard switch preserve state and Monaco models", {timeout: 60_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1440, height: 900}, reducedMotion: "reduce"});
@@ -587,7 +865,7 @@ test("Slaanesh v146 body keeps its violet workspace materials across the three r
             const rect = element.getBoundingClientRect();
             return {top: rect.top, bottom: rect.bottom};
           };
-          const readerControls = required("[aria-label='Режим содержимого']", "real reader controls");
+          const readerControls = required(":has(> [role='tablist'][aria-label='Task panel'])", "real reader controls");
           const reader = readerControls.closest("[class*='taskDetailsContainer']");
           if (!reader) throw new Error("reader controls have no real reader panel");
           const editor = required("section[aria-labelledby='taskSolutionHeading']", "real editor section");
@@ -619,7 +897,7 @@ test("Slaanesh v146 body keeps its violet workspace materials across the three r
         assert.ok(materials.outputBox.top >= Math.max(materials.run.bottom, materials.test.bottom), `${construction} keeps Output after the real action strip`);
       });
     }
-    const tabs = page.locator("[aria-label='Режим содержимого']");
+    const tabs = page.getByRole("tablist", {name: "Task panel", exact: true});
     const saved = tabs.getByRole("tab", {name: "My solution", exact: true});
     await saved.click();
     assert.equal(await saved.getAttribute("aria-selected"), "true", "Slaanesh retains the actual My solution tab state after construction changes");
@@ -1901,6 +2179,90 @@ test("appearance portal restores independent Theme, construction, and Motion pre
   } finally { await restored.close(); await malformed.close(); await browser.close(); }
 });
 
+test("Armor Appearance keeps deliberate keyboard focus through initial catalogue loading", {timeout: 45_000, concurrency: false}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  try {
+    for (const openAppearance of [false, true]) {
+      const context = await browser.newContext({viewport: {width: 1440, height: 900}, reducedMotion: "reduce"});
+      const catalogueResponse = Promise.withResolvers();
+      try {
+        await context.addInitScript(([themeKey, constructionKey]) => {
+          localStorage.setItem(themeKey, "tzeentch");
+          localStorage.setItem(constructionKey, "armor");
+        }, [themeStorageKey, constructionStorageKey]);
+        const page = await context.newPage();
+        page.setDefaultTimeout(5_000);
+        const diagnostics = diagnosticsFor(page);
+        const catalogueUrl = new URL("/task-catalog.v1.json", baseUrl).href;
+        await page.route(catalogueUrl, async route => {
+          const request = route.request();
+          diagnostics.catalogRequests.push(`${request.method()} ${request.url()}`);
+          if (request.method() !== "GET") return route.abort();
+          await catalogueResponse.promise;
+          return route.fulfill({contentType: "application/json", body: JSON.stringify(catalog)});
+        });
+        const [request, navigation] = await Promise.all([
+          page.waitForRequest(catalogueUrl),
+          page.goto(baseUrl, {waitUntil: "domcontentloaded"}),
+        ]);
+        assert.equal(navigation?.status(), 200, "the isolated task workspace loads");
+        assert.equal(request.method(), "GET", "initial loading requests the local catalogue");
+
+        const task = page.getByRole("heading", {name: catalog.tasks[0].title, exact: true});
+        const description = page.getByLabel("Task description", {exact: true}).filter({hasText: catalog.tasks[0].description});
+        assert.equal(await task.count(), 0, "the fixture task is absent while its catalogue response is held");
+        await page.locator("header[data-warhammer-variant='tzeentch'][data-v146-construction='armor']").waitFor();
+
+        const trigger = await themeTrigger(page);
+        const focused = page.locator(":focus");
+        const chooser = page.getByRole("group", {name: "Appearance", exact: true});
+        const lightChoice = chooser.getByRole("button", {name: "Light", exact: true});
+        if (openAppearance) {
+          for (let step = 0; step < 20 && await trigger.and(focused).count() === 0; step++) {
+            await page.keyboard.press("Tab");
+          }
+          assert.equal(await trigger.and(focused).count(), 1, "Tab reaches the Armor Appearance trigger while the catalogue is pending");
+          await page.keyboard.press("Enter");
+          await lightChoice.and(focused).waitFor({state: "visible"});
+          assert.equal(await chooser.isVisible(), true, "keyboard opening reaches Appearance before catalogue completion");
+          assert.equal(await task.count(), 0, "the initial task has not rendered before the user's menu action");
+        }
+
+        catalogueResponse.resolve();
+        await task.waitFor({state: "visible"});
+        await description.waitFor({state: "visible"});
+        await nextPaint(page);
+        assertDiagnostics(diagnostics);
+        if (!openAppearance) {
+          await description.and(focused).waitFor({state: "visible"});
+          continue;
+        }
+
+        assert.deepEqual({
+          chooserVisible: await chooser.isVisible(),
+          lightFocused: await lightChoice.and(focused).count() === 1,
+          descriptionFocused: await description.and(focused).count() === 1,
+        }, {chooserVisible: true, lightFocused: true, descriptionFocused: false},
+        "catalogue completion preserves the already-open Appearance chooser and its focused option");
+
+        await page.keyboard.press("Escape");
+        await chooser.waitFor({state: "hidden"});
+        await trigger.and(focused).waitFor({state: "visible"});
+        await page.keyboard.press("Enter");
+        await lightChoice.and(focused).waitFor({state: "visible"});
+        await page.getByRole("group", {name: "Editor context", exact: true}).getByText("solution.js", {exact: true}).click();
+        await chooser.waitFor({state: "hidden"});
+        assertDiagnostics(diagnostics);
+      } finally {
+        catalogueResponse.resolve();
+        await context.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 test("v146 body separates the live reader, editor and output while retaining tabs and catalogue state", {timeout: 120_000, concurrency: false}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const themes = [
@@ -1928,7 +2290,7 @@ test("v146 body separates the live reader, editor and output while retaining tab
             const style = getComputedStyle(element);
             return {background: style.backgroundColor, image: style.backgroundImage, radius: style.borderTopLeftRadius, divider: style.borderBottomColor};
           };
-          const readerControls = required("[aria-label='Режим содержимого']", "real Task controls");
+          const readerControls = required("[role='group'][aria-label='Task panel controls'], :has(> [role='tablist'][aria-label='Task panel'])", "real Task controls");
           const reader = readerControls.closest("[class*='taskDetailsContainer']");
           if (!reader) throw new Error("the real Task controls have no reader panel");
           const editor = required("section[aria-labelledby='taskSolutionHeading']", "real editor section");
@@ -1960,10 +2322,12 @@ test("v146 body separates the live reader, editor and output while retaining tab
           };
         });
 
-        const readerControls = page.locator("[aria-label='Режим содержимого']");
+        const readerControls = theme.kind === "god"
+          ? page.getByRole("tablist", {name: "Task panel", exact: true})
+          : page.getByRole("group", {name: "Task panel controls", exact: true});
         const selectedControl = theme.kind === "god"
           ? readerControls.getByRole("tab", {name: "Task", exact: true})
-          : readerControls.getByRole("button", {name: /^Task:/});
+          : readerControls.getByRole("button", {name: "Task", exact: true});
         const selectionAttribute = theme.kind === "god" ? "aria-selected" : "aria-pressed";
         assert.equal(await selectedControl.getAttribute(selectionAttribute), "true", `${theme.name} starts on its actual Task selection control`);
         const savedControl = theme.kind === "god"
@@ -2078,7 +2442,7 @@ test("Tzeentch is the sixth native theme with real v146 Task and catalogue surfa
             const {top, right, bottom, left, width, height} = element.getBoundingClientRect();
             return {top, right, bottom, left, width, height};
           };
-          const reader = required("[aria-label='Режим содержимого']", "live reader controls").closest("[class*='taskDetailsContainer']");
+          const reader = required(":has(> [role='tablist'][aria-label='Task panel'])", "live reader controls").closest("[class*='taskDetailsContainer']");
           const editor = required("section[aria-labelledby='taskSolutionHeading']", "live editor");
           const output = required("section[aria-labelledby='taskOutputHeading']", "live Output");
           const monaco = required(".monaco-editor", "live Monaco editor");
@@ -2343,4 +2707,85 @@ test("Tzeentch collapsed Task keeps the blue recessed controls, keyboard restora
     assert.equal(colors.outlineWidth, "3px", "forced-colors retains the approved 3px keyboard ring");
     assertDiagnostics(diagnostics);
   } finally { await page.emulateMedia({forcedColors: "none"}); await context.close(); await browser.close(); }
+});
+
+test("Keyboard Next hands focus to the first task selected during startup", {timeout: 30_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  const context = await browser.newContext({viewport: {width: 1440, height: 900}, reducedMotion: "reduce"});
+  try {
+    const page = await context.newPage();
+    const diagnostics = diagnosticsFor(page);
+    const [first, second] = catalog.tasks.slice(0, 2).map(task => ({
+      ...task, description: `Read ${task.title}.`,
+    }));
+    await page.route("**/task-catalog.v1.json", route => {
+      diagnostics.catalogRequests.push(`${route.request().method()} ${route.request().url()}`);
+      return route.fulfill({json: {version: 1, tasks: [first, second]}});
+    });
+    await page.addInitScript(({origin, key}) => {
+      if (location.origin !== origin || window.top !== window) return;
+      const read = {release: null, complete: false};
+      window.firstTaskRead = read;
+      const nativeGet = IDBObjectStore.prototype.get;
+      IDBObjectStore.prototype.get = function (requestedKey) {
+        const request = nativeGet.call(this, requestedKey);
+        if (this.name !== "documents" || this.transaction.db.name !== "cattasks.custom-tasks" || requestedKey !== key) return request;
+        IDBObjectStore.prototype.get = nativeGet;
+        request.addEventListener("success", event => {
+          event.stopImmediatePropagation();
+          let released = false;
+          read.release = () => { released = true; };
+          this.transaction.addEventListener("complete", () => { read.complete = true; }, {once: true});
+          // Deliver the original result from an active request callback so IndexedDB still permits follow-up work.
+          const keepReadActive = () => {
+            nativeGet.call(this, key).onsuccess = () => {
+              if (released) request.dispatchEvent(new Event("success"));
+              else keepReadActive();
+            };
+          };
+          keepReadActive();
+        }, {capture: true, once: true});
+        return request;
+      };
+    }, {origin: new URL(baseUrl).origin, key: `learning:task:${first.id}`});
+
+    const wait = {timeout: 10_000};
+    const response = await page.goto(baseUrl, {waitUntil: "domcontentloaded"});
+    assert.equal(response?.status(), 200);
+    const next = page.getByRole("button", {name: "Select next task", exact: true});
+    const description = page.getByLabel("Task description", {exact: true});
+    const firstDescription = description.and(page.getByText(first.description, {exact: true}));
+    await page.waitForFunction(() => Boolean(window.firstTaskRead?.release), undefined, wait);
+    try {
+      await next.waitFor({state: "visible", ...wait});
+      assert.equal(await next.isEnabled(), true, "Next is available with the catalogue loaded");
+      assert.equal(await firstDescription.isVisible(), false, "the first description has not committed");
+      await next.focus(wait);
+      assert.equal(await next.and(page.locator(":focus")).count(), 1, "Next has focus before Enter");
+      await next.evaluate(button => button.addEventListener("click", event => {
+        window.firstTaskRead.keyboardClick = event.isTrusted && event.detail === 0 && !button.disabled;
+      }, {once: true}));
+      await page.keyboard.press("Enter");
+      assert.equal(await page.evaluate(() => window.firstTaskRead.keyboardClick), true,
+        "Enter activated the enabled Next button while the read was held");
+      assert.equal(await page.evaluate(() => window.firstTaskRead.complete), false, "the initial storage transaction is still pending after Enter");
+    } finally {
+      await page.evaluate(() => window.firstTaskRead.release());
+    }
+
+    await page.waitForFunction(() => window.firstTaskRead.complete, undefined, wait);
+    await page.getByRole("heading", {name: first.title, exact: true}).waitFor({state: "visible", ...wait});
+    await firstDescription.waitFor({state: "visible", ...wait});
+    await nextPaint(page);
+    assertDiagnostics(diagnostics);
+    const active = await page.evaluate(() => ({
+      label: document.activeElement?.getAttribute("aria-label"),
+      tag: document.activeElement?.tagName,
+    }));
+    assert.equal(await firstDescription.and(page.locator(":focus")).count(), 1,
+      `keyboard navigation focuses the first description (active element: ${JSON.stringify(active)})`);
+  } finally {
+    await context.close();
+    await browser.close();
+  }
 });

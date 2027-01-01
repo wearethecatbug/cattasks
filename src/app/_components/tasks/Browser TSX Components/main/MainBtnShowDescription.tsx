@@ -7,14 +7,12 @@ export type MainBtnShowDescriptionProps = {
     readonly className?: string;
     readonly isActive: boolean;      // true, когда показано описание
     readonly onClick: () => void;
-    readonly ariaLabel?: string;
 };
 
 export default function MainBtnShowDescription({
                                                    className,
                                                    isActive,
                                                    onClick,
-                                                   ariaLabel,
                                                }: MainBtnShowDescriptionProps) {
 
     const getBtnClassName = combineClassNames(
@@ -29,7 +27,6 @@ export default function MainBtnShowDescription({
             className={getBtnClassName}
             onClick={onClick}
             aria-pressed={isActive}
-            aria-label={`Task: ${ariaLabel ?? (isActive ? 'Показано описание' : 'Показать описание')}`}
         >
             <span>Task</span>
         </button>

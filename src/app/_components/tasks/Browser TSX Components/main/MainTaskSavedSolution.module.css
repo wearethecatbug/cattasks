@@ -82,6 +82,7 @@
 
 .toolbarRestore { --action-texture-strength-default: .22; }
 .toolbarSave { --action-texture-strength-default: .22; }
+.toolbarActions .toolbarSave:enabled:is(:hover, :active) { transform: none; }
 .toolbarFeedback {
     min-height: 24px;
     margin-top: 6px;
@@ -223,4 +224,14 @@
 @container cattasks-workspace (min-width: 600px) {
     :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='armor'])) .toolbarRestore { flex: 0 0 92px; inline-size: 92px; min-inline-size: 0; padding-inline: 7px; }
     :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='armor'])) .toolbarSave { flex: 0 0 75px; inline-size: 75px; min-inline-size: 0; padding-inline: 8px; }
+}
+
+@media (any-pointer: coarse) {
+    .toolbarSave { min-inline-size: 44px; }
+    :global([data-cattasks-theme='tzeentch']:has([data-v146-header]:is([data-v146-construction='industrial'], [data-v146-construction='armor']))) .toolbarActions {
+        align-items: center;
+    }
+    :global([data-cattasks-theme='tzeentch']:has([data-v146-header]:is([data-v146-construction='industrial'], [data-v146-construction='armor']))) .toolbarSave {
+        min-height: 44px;
+    }
 }

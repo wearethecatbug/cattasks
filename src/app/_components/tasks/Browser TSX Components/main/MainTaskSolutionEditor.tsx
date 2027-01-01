@@ -217,6 +217,111 @@ async function checkJavaScriptWorker(monaco: Monaco, retry = false) {
     if (startup === attempt) publishStartup({...attempt, worker});
 }
 
+const TOUCH_SCROLL_THRESHOLD = 8;
+
+type EditorTouchGesture = {
+    identifier: number;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    axis: 'horizontal' | 'vertical' | null;
+    move: { x: number; y: number } | null;
+    forwarded: boolean;
+};
+
+function findOuterScroller(node: HTMLElement, deltaY: number): Element | null {
+    const root = node.ownerDocument.scrollingElement;
+    const canScroll = (element: Element) => deltaY < 0
+        ? element.scrollTop > 0
+        : element.scrollTop < element.scrollHeight - element.clientHeight;
+
+    for (let ancestor = node.parentElement; ancestor && ancestor !== root; ancestor = ancestor.parentElement) {
+        const {overflowY, overscrollBehaviorY} = getComputedStyle(ancestor);
+        if (overflowY !== 'auto' && overflowY !== 'scroll') continue;
+        if (canScroll(ancestor)) return ancestor;
+        if (overscrollBehaviorY === 'contain' || overscrollBehaviorY === 'none') return null;
+    }
+    return root && canScroll(root) ? root : null;
+}
+
+function enableTouchScrollHandoff(instance: editor.IStandaloneCodeEditor) {
+    // Monaco replaces the view DOM when a different task model is attached.
+    const node = instance.getContainerDomNode();
+    const listeners = new AbortController();
+    const observe = {capture: true, passive: true, signal: listeners.signal};
+    let gesture: EditorTouchGesture | null = null;
+
+    node.addEventListener('touchstart', event => {
+        const touch = event.touches.length === 1 ? event.touches.item(0) : null;
+        gesture = touch && {
+            identifier: touch.identifier,
+            startX: touch.clientX,
+            startY: touch.clientY,
+            lastX: touch.clientX,
+            lastY: touch.clientY,
+            axis: null,
+            move: null,
+            forwarded: false,
+        };
+    }, observe);
+    node.addEventListener('touchmove', event => {
+        if (event.touches.length !== 1) {
+            gesture = null;
+            return;
+        }
+        const touch = event.changedTouches.item(0);
+        if (!gesture || touch?.identifier !== gesture.identifier) return;
+        gesture.move = {x: gesture.lastX - touch.clientX, y: gesture.lastY - touch.clientY};
+        gesture.lastX = touch.clientX;
+        gesture.lastY = touch.clientY;
+        if (gesture.axis === null) {
+            const distanceX = Math.abs(gesture.startX - touch.clientX);
+            const distanceY = Math.abs(gesture.startY - touch.clientY);
+            if (Math.max(distanceX, distanceY) >= TOUCH_SCROLL_THRESHOLD) {
+                gesture.axis = distanceY > distanceX ? 'vertical' : 'horizontal';
+            }
+        }
+    }, observe);
+    node.addEventListener('touchend', () => {
+        if (gesture) gesture.move = null;
+    }, observe);
+    node.addEventListener('touchcancel', () => { gesture = null; }, observe);
+
+    const isCodeGesture = (event: Event) => event.target instanceof HTMLElement && event.target.classList.contains('lines-content');
+    node.addEventListener('-monaco-gesturechange', event => {
+        if (gesture?.axis !== 'vertical' || !isCodeGesture(event)) return;
+
+        const move = gesture.move;
+        gesture.move = null;
+        if (!move) {
+            if (gesture.forwarded) event.stopPropagation();
+            return;
+        }
+
+        const scrollTop = instance.getScrollTop();
+        const maxScrollTop = instance.getScrollHeight() - instance.getLayoutInfo().height;
+        const atEdge = (move.y < 0 && scrollTop <= 0) || (move.y > 0 && scrollTop >= maxScrollTop);
+        const outerScroller = atEdge ? findOuterScroller(node, move.y) : null;
+        if (outerScroller) {
+            event.stopPropagation();
+            gesture.forwarded = true;
+            outerScroller.scrollBy({top: move.y, behavior: 'instant'});
+        } else if (gesture.forwarded) {
+            // After handoff, Monaco's page-coordinate deltas include page movement.
+            event.stopPropagation();
+            instance.setScrollPosition({scrollTop: scrollTop + move.y, scrollLeft: instance.getScrollLeft() + move.x});
+        }
+    }, observe);
+    const suppressTapAfterScroll = (event: Event) => {
+        if (gesture?.forwarded && isCodeGesture(event)) event.stopPropagation();
+    };
+    node.addEventListener('-monaco-gesturetap', suppressTapAfterScroll, observe);
+    node.addEventListener('-monaco-gesturecontextmenu', suppressTapAfterScroll, observe);
+    instance.onDidChangeModel(() => { gesture = null; });
+    instance.onDidDispose(() => listeners.abort());
+}
+
 type RecoverableMonacoProps = {
     readonly editorProps: EditorProps;
     readonly value: string;
@@ -240,6 +345,7 @@ export function RecoverableMonaco({editorProps, value, label, onFallbackChange, 
         restoreFocus.current = fallback.current !== null && document.activeElement === fallback.current;
         activeEditor.current = instance;
         monacoRef.current = monaco;
+        enableTouchScrollHandoff(instance);
         setEditorMounted(true);
         editorProps.onMount?.(instance, monaco);
         void checkJavaScriptWorker(monaco);
@@ -407,6 +513,7 @@ export default function MainTaskSolutionEditor({
                             occurrencesHighlight: 'off',
                             scrollBeyondLastLine: false,
                             scrollbar: {
+                                alwaysConsumeMouseWheel: false,
                                 vertical: 'visible',
                                 horizontal: 'hidden',
                                 useShadows: false,

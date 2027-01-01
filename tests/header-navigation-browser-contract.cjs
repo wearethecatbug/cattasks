@@ -201,7 +201,7 @@ test("v146 enabled compact navigation keeps focus and reveal under reduced motio
     await openFromCatalogue(page, catalog.tasks[1].title);
     const allTasks = page.getByRole("button", {name: "All tasks", exact: true});
     const previous = page.getByRole("button", {name: "Select previous task", exact: true});
-    await page.locator("pre[aria-label='Описание задачи']:focus").waitFor();
+    await page.locator("pre[aria-label='Task description']:focus").waitFor();
     await allTasks.focus();
     assert.equal(await allTasks.evaluate(node => node === document.activeElement), true, "All tasks is the stable keyboard anchor after description focus settles");
     await page.keyboard.press("Tab");
@@ -262,7 +262,7 @@ async function expectHeaderSelection(header, task, ordinal) {
 async function expectArrowSelection(page, header, task, ordinal) {
   await expectHeaderSelection(header, task, ordinal);
   // Arrow navigation hands focus to the selected task's reader after the header updates.
-  await page.locator("pre[aria-label='Описание задачи'][tabindex='-1']:focus")
+  await page.locator("pre[aria-label='Task description'][tabindex='-1']:focus")
     .and(page.getByText(task.description, {exact: true})).waitFor({state: "visible"});
 }
 

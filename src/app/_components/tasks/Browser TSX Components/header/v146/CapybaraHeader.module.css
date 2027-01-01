@@ -5,6 +5,14 @@
 .bracketRight { right: 20px; background-position: 98.347107% 34.545455%; }
 .back,.nav button { position: absolute; z-index: 4; display: inline-flex; align-items: center; justify-content: center; gap: 6px; box-sizing: border-box; border: 1px solid var(--capy-button-edge); border-radius: 14px; background: linear-gradient(180deg,#ffffff40,transparent 42%),linear-gradient(180deg,var(--capy-button-top),var(--capy-button-bottom)); color: var(--capy-button-ink); font: 700 var(--capy-control-font-size)/1 system-ui,sans-serif; box-shadow: inset 0 1px #ffffff90,inset 0 -1px #88633920,0 1px 2px #77563030; }
 .back:focus-visible,.nav button:focus-visible { outline: 3px solid var(--cattasks-focus-ring,#356b48); outline-offset: 3px; }
+
+@media (hover: hover) and (pointer: fine) and (forced-colors: none) {
+    .back[aria-label='All tasks']:hover { filter: brightness(1.08); }
+}
+
+@media (forced-colors: none) {
+    .back[aria-label='All tasks']:active { filter: brightness(.89); }
+}
 .nav { position: absolute; z-index: 4; }
 .nav button { inset: 0; width: 100%; height: 100%; border-color:var(--capy-nav-edge); border-radius:18px 20px 17px 19px; background:linear-gradient(180deg,var(--capy-nav-top),var(--capy-nav-bottom)); color:var(--capy-nav-ink); font-size: var(--capy-nav-font-size); }
 .nav button:disabled { opacity:.45; }

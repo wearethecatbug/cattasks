@@ -248,7 +248,7 @@ test("CatTasks keeps drafts per catalog identity through catalogue and arrow nav
     await solutionInput.focus();
     await page.keyboard.type("// blocked");
     assert.equal(await page.evaluate(expected => (window.monaco?.editor.getModels() ?? []).some(model => model.getValue() === expected), solutionBeforeEdit), true, "typing cannot change the reference solution");
-    await page.getByRole("button", {name: "Task: Показать описание"}).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
 
     await page.getByRole("button", {name: "Select next task"}).click();
     await page.getByRole("heading", {name: /Other task/}).waitFor({state: "visible"});
@@ -340,7 +340,7 @@ test("Tzeentch Armor keeps the published Two Sum reader readable and starts codi
     assert.ok(firstInput >= 0 && firstOutput > firstInput && secondInput > firstOutput && secondOutput > secondInput, "the two complete Input/Output pairs stay in source order");
 
     const signature = readerPanel.getByText(/^function\s+twoSum\s*\(\s*numbers\s*,\s*target\s*\)$/);
-    const description = readerPanel.locator("pre[aria-label='Описание задачи']");
+    const description = readerPanel.locator("pre[aria-label='Task description']");
     assert.equal(await description.count(), 1, "the public reader exposes one owned description text surface");
     const editorInput = page.getByLabel("User JavaScript code");
     const [workspaceBox, readerBox, descriptionLayout, signatureLayout, editorBox, wideViewport] = await Promise.all([
@@ -674,9 +674,9 @@ test("Hint reveals only the next source-ordered fact and keeps its selected-task
     const analyses = page.locator("dl").filter({hasText: "Time complexity"});
     assert.equal(await analyses.count(), 2, "each ordered solution has its own visible analysis block");
     assert.deepEqual(await analyses.allInnerTexts(), ["Time complexity\nO(1)\nSpace complexity\nO(1)\nRationale\nIt returns one value.", "Time complexity\nO(n)\nSpace complexity\nO(n)\nRationale\nString conversion copies the input representation."], "each code block is followed by its own time, space, and rationale in source order");
-    await page.getByLabel(/Task: Показано описание|Task: Показать описание/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
 
-    const hintButton = page.getByLabel(/Hints \(\d+\): Показать подсказки|Hints \(\d+\): Показаны подсказки/);
+    const hintButton = page.getByRole("button", {name: "Hints (3): Task guidance", exact: true});
     await hintButton.click();
     const nextHint = page.getByRole("button", {name: /Reveal next hint/i});
     const firstHint = page.getByText("Identify the input first.", {exact: true});
@@ -693,7 +693,7 @@ test("Hint reveals only the next source-ordered fact and keeps its selected-task
     assert.equal(await secondHint.isVisible(), false, "the first activation reveals exactly one source-ordered hint");
     await assertHintProgress(page, 1, 3, "the reveal action advances truthful progress after keyboard activation");
 
-    await page.getByLabel(/Task: Показано описание|Task: Показать описание/).click();
+    await page.getByRole("button", {name: "Task", exact: true}).click();
     await hintButton.click();
     await firstHint.waitFor({state: "visible"});
     await assertHintProgress(page, 1, 3, "the same selected task retains revealed progress across a tab round trip");
@@ -730,13 +730,13 @@ test("Hint reveals only the next source-ordered fact and keeps its selected-task
     await page.setViewportSize({width: 1536, height: 1024});
 
     await selectTaskFromCatalogue(page, "Second hint task");
-    await hintButton.click();
+    await page.getByRole("button", {name: "Hints (2): Task guidance", exact: true}).click();
     const secondTaskAction = page.getByRole("button", {name: /Reveal next hint/i});
     await secondTaskAction.waitFor({state: "visible"});
     await assertHintProgress(page, 0, 2, "a new selected task resets its own in-memory reveal count");
     assert.equal(await page.getByText("Read the input shape.", {exact: true}).isVisible(), false, "a newly selected task starts with no disclosed hint content");
     await selectTaskFromCatalogue(page, "One hint task");
-    await hintButton.click();
+    await page.getByRole("button", {name: "Hints (1): Task guidance", exact: true}).click();
     const oneHintAction = page.getByRole("button", {name: /Reveal next hint/i});
     await oneHintAction.waitFor({state: "visible"});
     await assertHintProgress(page, 0, 1, "the dedicated one-hint task reports its exact source total");
@@ -747,7 +747,7 @@ test("Hint reveals only the next source-ordered fact and keeps its selected-task
     assert.equal(await oneHintComplete.isDisabled(), true, "the one-hint action becomes a truthful unavailable completion control");
     await assertHintProgress(page, 1, 1, "the one-hint task reaches its exact completed count");
     await selectTaskFromCatalogue(page, "Zero hint task");
-    await hintButton.click();
+    await page.getByRole("button", {name: "Hints (0): Task guidance", exact: true}).click();
     assert.equal(await page.getByRole("button", {name: /Reveal next hint/i}).count(), 0, "a zero-hint task has no inert reveal action");
     await page.getByText(/No hint available/i).waitFor({state: "visible"});
     await selectTaskFromCatalogue(page, "First hint task");
@@ -758,7 +758,7 @@ test("Hint reveals only the next source-ordered fact and keeps its selected-task
     assert.equal(await page.getByRole("tabpanel").locator("pre").innerText(), "Run code or tests to see output.", "Hint ownership never writes result output");
     await page.reload({waitUntil: "domcontentloaded"});
     await page.getByRole("heading", {name: "First hint task", exact: true}).waitFor({state: "visible"});
-    await page.getByLabel(/Hints \(3\): Показать подсказки|Hints \(3\): Показаны подсказки/).click();
+    await page.getByRole("button", {name: "Hints (3): Task guidance", exact: true}).click();
     await assertHintProgress(page, 0, 3, "reload resets the selected task's in-memory hint count");
     assert.equal(await firstHint.isVisible(), false, "reload does not persist disclosed hint bodies");
     assert.deepEqual(catalogRequests, ["GET", "GET"]);
@@ -1924,7 +1924,7 @@ test("CatTasks lets a revealed hint collapse without disclosing its successor", 
     assert.equal((await page.goto(baseUrl, {waitUntil: "domcontentloaded"}))?.status(), 200, "the isolated hint fixture route responds successfully");
     await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
     await page.waitForFunction(() => Boolean(window.monaco?.editor.getModels().length));
-    await page.getByLabel(/Hints \(2\): Показать подсказки|Hints \(2\): Показаны подсказки/).click();
+    await page.getByRole("button", {name: "Hints (2): Task guidance", exact: true}).click();
     const nextHint = page.getByRole("button", {name: /Reveal next hint/i});
     await nextHint.focus();
     await page.keyboard.press("Enter");
@@ -1981,7 +1981,7 @@ test("CatTasks toggles the stable Reveal solution action back to its originating
     assert.notEqual(await reference.getAttribute("hidden"), null, "the owned reference element remains in the collapsed DOM as hidden content");
     assert.equal(await reference.isVisible(), false, "the owned reference is hidden before Reveal solution is activated");
     assert.equal(await page.locator(".monaco-editor").count(), 1, "the collapsed reader retains only the live user-code Monaco editor");
-    await page.getByLabel(/Hints \(1\): Показать подсказки|Hints \(1\): Показаны подсказки/).click();
+    await page.getByRole("button", {name: "Hints (1): Task guidance", exact: true}).click();
     await page.getByRole("button", {name: /Reveal next hint/i}).click();
     await page.getByText("Retained hint.", {exact: true}).waitFor({state: "visible"});
     await reveal.focus();

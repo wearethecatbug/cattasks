@@ -351,6 +351,7 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
                                 fontSize: 14,
                                 tabSize: 2,
                                 scrollBeyondLastLine: false,
+                                scrollbar: {alwaysConsumeMouseWheel: false},
                                 padding: {top: 8, bottom: 8},
                             },
                         }}

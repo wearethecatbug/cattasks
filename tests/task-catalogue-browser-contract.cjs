@@ -68,7 +68,7 @@ test("CatTasks reaches session Test/Run/failure/edit/switch/stale paths through 
     const editor = page.getByLabel("User JavaScript code");
     const testButton = page.getByRole("button", {name: "Test solution"});
     const runButton = page.getByRole("button", {name: "Run Code"});
-    const hintButton = page.getByLabel(/Hints \(\d+\): Показать подсказки|Hints \(\d+\): Показаны подсказки/);
+    const hintButton = page.getByRole("button", {name: "Hints (0): Task guidance", exact: true});
     await editor.waitFor({state: "visible"});
     await page.waitForFunction(() => Boolean(window.monaco?.editor.getModels().length));
     await page.getByRole("heading", {name: /Race/}).waitFor({state: "visible"});
@@ -79,7 +79,7 @@ test("CatTasks reaches session Test/Run/failure/edit/switch/stale paths through 
     await assertVisibleDraft(page, "function echo(value) { return value; }", "the visible editor shows the exact successful Test draft");
     await testButton.click();
     assert.equal(await outputText(page, "All tests passed: 1/1"), "All tests passed: 1/1");
-    assert.match(await hintButton.getAttribute("aria-label"), /Показаны подсказки/, "Test preserves the active content tab");
+    assert.equal(await hintButton.getAttribute("aria-pressed"), "true", "Test preserves the active content tab");
     await page.waitForFunction(() => document.activeElement === document.querySelector('button[aria-label="Test solution"]'), undefined, {timeout: 1_000});
     assert.equal(await testButton.evaluate(node => node === document.activeElement), true, "Test leaves keyboard focus on its activating control");
 
@@ -87,7 +87,7 @@ test("CatTasks reaches session Test/Run/failure/edit/switch/stale paths through 
     const runResults = page.getByRole("tabpanel", {name: "Tests", exact: true});
     await runResults.getByText("Run completed", {exact: true}).waitFor({state: "visible"});
     assert.match(await runResults.innerText(), /\bActual\b[\s\S]*race/, "Run exposes the default fixture's actual entry-point result in Results");
-    assert.match(await hintButton.getAttribute("aria-label"), /Показаны подсказки/, "Run preserves the active tab");
+    assert.equal(await hintButton.getAttribute("aria-pressed"), "true", "Run preserves the active tab");
     assert.equal(await runButton.evaluate(node => node === document.activeElement), true, "Run leaves focus on its activating control");
 
     await setActiveDraft(page, "function echo(value) { return value; }", "function echo() { return 'wrong'; }");
@@ -97,10 +97,10 @@ test("CatTasks reaches session Test/Run/failure/edit/switch/stale paths through 
     assert.equal(await page.evaluate(expected => (window.monaco?.editor.getModels() ?? []).some(model => model.getValue() === expected), "function echo() { return 'wrong'; }"), true, "the failed Test reports the draft currently visible in Monaco");
 
     await selectTaskFromCatalogue(page, "Digitize");
-    const descriptionButton = page.getByLabel(/Task: Показано описание|Task: Показать описание/);
-    assert.match(await descriptionButton.getAttribute("aria-label"), /Показано описание/, "switch uses the Provider's selected-task tab reset");
-    const descriptionContent = page.locator("pre[aria-label='Описание задачи']");
-    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Описание задачи");
+    const descriptionButton = page.getByRole("button", {name: "Task", exact: true});
+    assert.equal(await descriptionButton.getAttribute("aria-pressed"), "true", "switch uses the Provider's selected-task tab reset");
+    const descriptionContent = page.locator("pre[aria-label='Task description']");
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Task description");
     assert.equal(await descriptionContent.evaluate(node => node === document.activeElement), true, "task switch moves keyboard focus to the reset active tab content");
     await page.waitForFunction(expected => (window.monaco?.editor.getModels() ?? []).some(model => model.getValue() === expected), catalog.tasks[1].starterCode);
     await assertVisibleDraft(page, catalog.tasks[1].starterCode, "the switched task renders its own starter draft");

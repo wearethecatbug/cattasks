@@ -1568,8 +1568,8 @@ test("learning navigation restores useful keyboard focus after Continue in both 
     await goto(page);
     await editorHas(page, first.starterCode);
     const showTask = button(page, "Show task");
-    const hideTask = page.getByRole("button", {name: /^Hide task\b/});
-    const description = page.getByLabel("Описание задачи", {exact: true});
+    const hideTask = page.getByRole("button", {name: "Hide task", exact: true});
+    const description = page.getByLabel("Task description", {exact: true});
     if (minimized) {
       await hideTask.press("Enter", wait);
       await showTask.waitFor({state: "visible", ...wait});
@@ -2148,9 +2148,9 @@ test("learning boundary expanded Continue preserves a deliberate keyboard focus 
   const page = await context.newPage();
   await goto(page);
   await editorHas(page, first.starterCode);
-  const description = page.getByLabel("Описание задачи", {exact: true});
+  const description = page.getByLabel("Task description", {exact: true});
   await description.filter({hasText: first.description}).waitFor({state: "visible", ...wait});
-  const hideTask = page.getByRole("button", {name: /^Hide task\b/});
+  const hideTask = page.getByRole("button", {name: "Hide task", exact: true});
   await hideTask.waitFor({state: "visible", ...wait});
   const continueTask = button(page, `Continue: ${second.title}`);
   await continueTask.focus(wait);

@@ -209,6 +209,305 @@ const monacoEditorStylesheetUrl = new URL("editor/editor.main.css", monacoLoader
 const userCodeLabel = "User JavaScript code";
 const retryEditorLabel = "Retry editor";
 
+const scrollPaneLabels = [userCodeLabel, "Reference JavaScript code"];
+
+async function observeEditorScroll(page) {
+  await page.evaluate(labels => {
+    const inputEvents = [];
+    for (const type of ["wheel", "touchstart", "touchmove", "touchend", "touchcancel"]) {
+      document.addEventListener(type, event => {
+        const pane = event.target instanceof Element
+          ? event.target.closest(".monaco-editor")?.querySelector("textarea")?.getAttribute("aria-label")
+          : null;
+        const receipt = {type, pane: labels.includes(pane) ? pane : null, trusted: event.isTrusted,
+          cancelable: event.cancelable, delta: type === "wheel" ? event.deltaY : null,
+          y: type.startsWith("touch") ? event.changedTouches[0]?.clientY ?? null : null, prevented: false};
+        inputEvents.push(receipt);
+        setTimeout(() => { receipt.prevented = event.defaultPrevented; }, 0);
+      }, {capture: true, passive: true});
+    }
+    window.__editorScrollEvents = inputEvents;
+  }, scrollPaneLabels);
+}
+
+async function editorScrollState(input) {
+  return input.evaluate(node => {
+    const editor = window.monaco.editor.getEditors().find(candidate => candidate.getDomNode()?.contains(node));
+    const text = editor?.getDomNode()?.querySelector(".view-lines");
+    const model = editor?.getModel();
+    const root = document.scrollingElement;
+    const output = document.getElementById("taskOutputHeading");
+    if (!text || !model || !root || !output) throw new Error("Live Monaco, document scroller and Output are required");
+    const box = editor.getDomNode().getBoundingClientRect();
+    const textBox = text.getBoundingClientRect();
+    const outputBox = output.getBoundingClientRect();
+    const active = document.activeElement;
+    const touchX = Math.round(Math.min(box.right - 16, textBox.left + 55));
+    const touchY = Math.round((Math.max(0, box.top + 8) + Math.min(innerHeight, box.bottom - 8)) / 2);
+    const hit = document.elementFromPoint(touchX, touchY);
+    return {
+      inner: editor.getScrollTop(),
+      innerMax: editor.getScrollHeight() - editor.getLayoutInfo().height,
+      lines: editor.getVisibleRanges().map(range => [range.startLineNumber, range.endLineNumber]),
+      outer: root.scrollTop,
+      outerMax: root.scrollHeight - root.clientHeight,
+      output: outputBox.top >= 0 && outputBox.bottom <= innerHeight,
+      outputTop: outputBox.top,
+      outputBottom: outputBox.bottom,
+      viewport: {width: innerWidth, height: innerHeight, dpr: devicePixelRatio},
+      focus: active === node ? "editor" : active?.getAttribute("aria-label") ?? active?.tagName,
+      point: {x: touchX, y: touchY},
+      hitsText: text.contains(hit),
+      events: window.__editorScrollEvents.length,
+    };
+  });
+}
+
+async function positionMonacoScroll(page, input, position, short, outer = null) {
+  await input.evaluate((node, fraction) => {
+    const editor = window.monaco.editor.getEditors().find(candidate => candidate.getDomNode()?.contains(node));
+    const max = editor.getScrollHeight() - editor.getLayoutInfo().height;
+    editor.setScrollTop(fraction * max, window.monaco.editor.ScrollType.Immediate);
+  }, position);
+  await settledEditorScroll(page, input);
+  await input.evaluate((node, {short, outer}) => {
+    const root = document.scrollingElement;
+    const outputBottom = document.getElementById("taskOutputHeading").getBoundingClientRect().bottom;
+    const editorTop = node.closest(".monaco-editor").getBoundingClientRect().top;
+    const top = short ? window.scrollY + outputBottom - (innerHeight + 12)
+      : Math.min(root.scrollHeight - root.clientHeight - 96, Math.max(96, window.scrollY + editorTop - 140));
+    window.scrollTo({top: outer ?? top, behavior: "instant"});
+  }, {short, outer});
+  return settledEditorScroll(page, input);
+}
+
+async function scrollEditorInput(page, cdp, kind, point, direction) {
+  if (kind === "touch") {
+    const send = (type, y) => cdp.send("Input.dispatchTouchEvent", {
+      type,
+      touchPoints: type === "touchEnd" ? [] : [{x: point.x, y}],
+    });
+    await send("touchStart", point.y);
+    for (const distance of [22, 40, 60, 80]) {
+      await page.waitForTimeout(35);
+      await send("touchMove", point.y - direction * distance);
+    }
+    // Finish after a pause so a single gesture is comparable without a fling.
+    await page.waitForTimeout(120);
+    await send("touchEnd");
+  } else {
+    await page.mouse.move(point.x, point.y);
+    const deltas = kind === "wheel" ? [64] : [4, 4, 4, 4, 4, 4];
+    for (const delta of deltas) {
+      await page.mouse.wheel(0, direction * delta);
+      await page.waitForTimeout(34);
+    }
+  }
+}
+
+async function settledEditorScroll(page, input) {
+  let previous = await editorScrollState(input);
+  let unchanged = 0;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await page.waitForTimeout(40);
+    const current = await editorScrollState(input);
+    unchanged = previous.inner === current.inner && previous.outer === current.outer ? unchanged + 1 : 0;
+    if (unchanged === 4) return current;
+    previous = current;
+  }
+  assert.fail("The editor and page scroll offsets did not settle");
+}
+
+async function sendOverEditor(page, cdp, input, kind, before, direction, scenario) {
+  assert.equal(before.hitsText, true, `${scenario} hits visible Monaco text (${JSON.stringify(before)})`);
+  await scrollEditorInput(page, cdp, kind, before.point, direction);
+  const after = await settledEditorScroll(page, input);
+  const label = await input.getAttribute("aria-label");
+  const events = await page.evaluate(start => window.__editorScrollEvents.slice(start), before.events);
+  const trustedInside = events.filter(event => event.trusted && event.pane === label);
+  if (kind === "touch") {
+    const [start] = trustedInside;
+    const move = trustedInside.find(event => event.type === "touchmove");
+    const end = trustedInside.at(-1);
+    // Native panning can cancel the DOM touch stream before the sent touchEnd.
+    assert.ok(start?.type === "touchstart" && move && (start.y - move.y) * direction > 0
+      && ["touchend", "touchcancel"].includes(end?.type),
+    `${scenario} receives trusted touch start, motion and termination (${JSON.stringify(events)})`);
+  } else {
+    const expected = kind === "wheel" ? [64] : [4, 4, 4, 4, 4, 4];
+    assert.deepEqual(trustedInside.filter(event => event.type === "wheel").map(event => event.delta),
+      expected.map(delta => delta * direction), `${scenario} receives each trusted wheel delta`);
+  }
+  return {after, events};
+}
+
+async function observeContinuousTouch(page, cdp, input, before, direction, output) {
+  const send = (type, distance) => cdp.send("Input.dispatchTouchEvent", {
+    type,
+    touchPoints: type === "touchEnd" ? [] : [{id: 0, x: before.point.x, y: before.point.y - direction * distance}],
+  });
+  const snapshot = async () => ({...await settledEditorScroll(page, input), feedback: await output.textContent()});
+  const steps = [];
+  await send("touchStart", 0);
+  try {
+    for (const distance of [28, 66, 88, 110, 76]) {
+      await send("touchMove", distance);
+      steps.push(await snapshot());
+    }
+  } finally {
+    await send("touchEnd");
+  }
+  return {steps, released: await snapshot(),
+    events: await page.evaluate(start => window.__editorScrollEvents.slice(start), before.events)};
+}
+
+test("CatTasks hands off wheel and touch scrolling at both real Monaco panes", {timeout: 120_000}, async t => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  try {
+    for (const kind of ["wheel", "small wheel deltas", "touch"]) {
+      await t.test(kind, async () => {
+        const context = await browser.newContext({viewport: {width: 390, height: 1060}, hasTouch: kind === "touch", reducedMotion: "reduce"});
+        try {
+          const page = await context.newPage();
+          const diagnostics = diagnosticsFor(page);
+          const cdp = kind === "touch" ? await context.newCDPSession(page) : null;
+          const short = "function echo(value) { return value; }";
+          const long = [short, ...Array.from({length: 199}, (_, index) => `// Inert line ${index + 2}`)].join("\n");
+          const tasks = [short, long].map((code, index) => ({
+            ...catalog.tasks[0], id: `editor-scroll-${index}`, title: `Scroll fixture ${index + 1}`,
+            starterCode: code, solution: code.replace("return value", "return (value)"),
+          }));
+          await page.route("**/task-catalog.v1.json", route => {
+            diagnostics.catalogRequests.push(`${route.request().method()} ${route.request().url()}`);
+            return route.fulfill({contentType: "application/json", json: {version: 1, tasks}});
+          });
+          assert.equal((await page.goto(baseUrl))?.status(), 200);
+          await observeEditorScroll(page);
+          const failures = [];
+          const check = (condition, description, label, name) => {
+            if (!condition) failures.push(`${label} ${name}: ${description}`);
+          };
+          for (const [index, task] of tasks.entries()) {
+            if (index === 1) await page.getByRole("button", {name: /next task/i}).click();
+            await page.getByRole("heading", {name: task.title, exact: true}).waitFor();
+            const reference = page.locator(`.monaco-editor textarea[aria-label="${scrollPaneLabels[1]}"]`);
+            if (!await reference.isVisible()) await page.getByRole("button", {name: "Reveal solution", exact: true}).click();
+            for (const [pane, label] of scrollPaneLabels.entries()) {
+              const input = page.locator(`.monaco-editor textarea[aria-label="${label}"]`);
+              await input.waitFor();
+              const inspect = () => input.evaluate(node => {
+                const editor = window.monaco.editor.getEditors().find(candidate => candidate.getDomNode()?.contains(node));
+                if (!editor?.getModel()) throw new Error("The matching real editor and model are required");
+                return {value: editor.getModel().getValue(), readOnly: node.readOnly, position: editor.getPosition()};
+              });
+              const original = pane === 0 ? task.starterCode : task.solution;
+              assert.equal((await inspect()).value, original);
+              assert.equal((await inspect()).readOnly, pane === 1);
+              await input.press("Control+Home");
+              await input.press("ArrowRight");
+              assert.deepEqual((await inspect()).position, {lineNumber: 1, column: 2}, "keyboard navigates the live editor");
+              await page.keyboard.type("x");
+              assert.equal((await inspect()).value, pane === 0 ? original.slice(0, 1) + "x" + original.slice(1) : original);
+              if (pane === 0) await page.keyboard.press("Backspace");
+              assert.equal((await inspect()).value, original, "the keyboard probe leaves the original fixture intact");
+              const cases = index === 0 ? [["short", 0, 1]] : [["middle", .4, 1], ["top", 0, -1], ["bottom", 1, 1]];
+              for (const [name, position, direction] of cases) {
+                const before = await positionMonacoScroll(page, input, position, name === "short");
+                assert.equal(before.focus, "editor", "keyboard focus starts in the intended Monaco pane");
+                const room = direction > 0 ? before.outerMax - before.outer : before.outer;
+                assert.ok(room >= 80, `${label} ${name} has outside scroll room (${JSON.stringify(before)})`);
+                if (name === "short") assert.equal(before.output, false, "Output starts just beyond the viewport");
+                if (name === "short" || name === "top") assert.equal(before.inner, 0);
+                if (name === "bottom") assert.ok(Math.abs(before.inner - before.innerMax) <= 1);
+                if (name === "middle") assert.ok(before.inner >= 100 && before.innerMax - before.inner >= 100);
+                const {after, events: insideEvents} = await sendOverEditor(page, cdp, input, kind, before, direction, `${label} ${name}`);
+                if (name === "top" || name === "bottom") {
+                  const reverse = await sendOverEditor(page, cdp, input, kind, after, -direction, `${label} ${name} reverse`);
+                  t.diagnostic(JSON.stringify({label, name: `${name} reverse`, kind, before: after, ...reverse}));
+                  check((reverse.after.inner - after.inner) * -direction > 0 && reverse.after.outer === after.outer
+                    && reverse.after.focus === after.focus, "reversing immediately returns scrolling to the focused editor", label, name);
+                }
+                const controlBefore = await positionMonacoScroll(page, input, position, name === "short", before.outer);
+                assert.equal(controlBefore.outer, before.outer, "outside control starts from the same page offset");
+                const controlPoint = {x: 2, y: controlBefore.point.y};
+                assert.ok(await page.evaluate(({x, y}) => {
+                  const hit = document.elementFromPoint(x, y);
+                  return hit != null && !hit.closest(".monaco-editor");
+                }, controlPoint), "the separate outside scroll control hits the page");
+                await scrollEditorInput(page, cdp, kind, controlPoint, direction);
+                const controlAfter = await settledEditorScroll(page, input);
+                const outer = (after.outer - before.outer) * direction;
+                const inner = (after.inner - before.inner) * direction;
+                const control = (controlAfter.outer - controlBefore.outer) * direction;
+                const detail = {label, name, kind, before, after, controlBefore, controlAfter, insideEvents};
+                t.diagnostic(JSON.stringify(detail));
+                assert.ok(control > 0, `${label} ${name} outside control moves the page in the required direction`);
+                assert.equal(controlAfter.inner, controlBefore.inner, "outside control leaves Monaco stationary");
+                check(after.focus === before.focus, "the gesture preserves editor focus", label, name);
+                if (name === "middle") {
+                  check(outer === 0 && inner > 0 && JSON.stringify(after.lines) !== JSON.stringify(before.lines),
+                    "mid-document input advances only Monaco", label, name);
+                } else {
+                  const travel = kind === "touch" ? 80 : control;
+                  check(inner === 0 && outer > 0 && outer <= travel + 2,
+                    "outward input moves only the page with no duplicate jump", label, name);
+                  if (name === "short") check(after.output, "short-document input over Monaco reaches Output", label, name);
+                }
+              }
+              if (index === 1 && kind === "touch") {
+                const output = page.getByRole("region", {name: "Output", exact: true});
+                const innerMax = (await editorScrollState(input)).innerMax;
+                for (const direction of [-1, 1]) {
+                  const name = `continuous touch across ${direction < 0 ? "top" : "bottom"}`;
+                  const edge = direction < 0 ? 0 : innerMax;
+                  const before = await positionMonacoScroll(page, input, (edge - direction * 50) / innerMax, false);
+                  assert.ok(before.hitsText && before.focus === "editor", `${label} ${name} starts on visible code with editor focus`);
+                  assert.ok(Math.abs(Math.abs(before.inner - edge) - 50) <= 1, `${label} ${name} starts 50 pixels inside the editor edge`);
+                  const room = direction < 0 ? before.outer : before.outerMax - before.outer;
+                  assert.ok(room >= 90 && before.point.y - direction * 110 > 0 && before.point.y - direction * 110 < before.viewport.height,
+                    `${label} ${name} has room for page motion and the full touch path`);
+                  const feedback = await output.textContent();
+                  assert.match(feedback, /Run code or tests to see output\./, "the idle Output feedback is present before touching");
+                  const {steps, released, events} = await observeContinuousTouch(page, cdp, input, before, direction, output);
+                  const [interior, boundary, outward, further, reverse] = steps;
+                  t.diagnostic(JSON.stringify({label, name, before, interior, boundary, outward, further, reverse, released, events}));
+                  const starts = events.filter(event => event.type === "touchstart");
+                  assert.equal(starts.length, 1, `${label} ${name} sends one contact`);
+                  assert.ok(starts[0].trusted && starts[0].pane === label
+                    && events.some(event => event.type === "touchmove" && event.trusted && event.pane === label),
+                  `${label} ${name} delivers trusted touch input to live Monaco`);
+                  check((interior.inner - before.inner) * direction > 0 && interior.inner !== edge && interior.outer === before.outer,
+                    "the first move scrolls only Monaco before the edge", label, name);
+                  check(Math.abs(boundary.inner - edge) <= 1 && (boundary.outer - interior.outer) * direction >= 0
+                    && (boundary.outer - interior.outer) * direction <= 40, "the next move reaches the editor edge without a page jump", label, name);
+                  for (const [previous, next] of [[boundary, outward], [outward, further]]) {
+                    const pageTravel = (next.outer - previous.outer) * direction;
+                    check(next.inner === previous.inner && pageTravel > 0 && pageTravel <= 24,
+                      "each further outward move scrolls only the page within the movement distance", label, name);
+                  }
+                  check((reverse.inner - further.inner) * -direction > 0 && reverse.outer === further.outer,
+                    "reversing in the same contact scrolls only Monaco", label, name);
+                  check(released.inner === reverse.inner && released.outer === reverse.outer,
+                    "lifting the finger leaves both offsets fixed", label, name);
+                  check([...steps, released].every(state => state.focus === before.focus && state.feedback === feedback),
+                    "the full contact preserves editor focus and idle Output feedback", label, name);
+                }
+              }
+            }
+          }
+          assert.deepEqual(diagnostics, {console: [], page: [], request: [], response: [],
+            catalogRequests: [`GET ${new URL("/task-catalog.v1.json", baseUrl).href}`]});
+          assert.deepEqual(failures, []);
+        } finally {
+          await context.close();
+        }
+      });
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 function userFallback(page) {
   return page.getByRole("textbox", {name: userCodeLabel, exact: true});
 }
@@ -1164,49 +1463,169 @@ test("CatTasks keeps pending state with the newest Test or Run action", {timeout
   }
 });
 
-test("CatTasks retains completed Test success and failure feedback while hovered", {timeout: 15_000}, async () => {
+async function captureTestFeedback(page, button, expected) {
+  const bounds = await button.boundingBox();
+  assert.ok(bounds?.width > 0 && bounds.height > 0, "Test is visible with a measurable hit area");
+  const capture = async state => {
+    assert.deepEqual(await button.boundingBox(), bounds, state + " preserves the Test hit area");
+    if (expected) {
+      const visibleCounts = page.getByText(/^Passed: [01]\/1$/).filter({visible: true});
+      assert.deepEqual(await visibleCounts.allTextContents(), [expected.label], state + " retains the single correct structured count");
+      if (expected.lightColors) {
+        const {borderColor, color} = await measuredTestFace(button);
+        assert.deepEqual([borderColor, color], expected.lightColors, state + " retains the completed Light border and ink");
+      }
+    }
+    // Capture the composed face, including painted pseudo-elements and icons.
+    return button.screenshot({animations: "disabled", scale: "css"});
+  };
+  const hovered = await measuredTestFace(button);
+  assert.equal(hovered.hovered, true, "the pointer is over Test at the start of the probe");
+  const paint = {hover: await capture("Hovered Test")};
+  await page.mouse.move(0, 0);
+  const resting = await measuredTestFace(button);
+  assert.equal(resting.hovered, false, "moving the pointer away removes hover state");
+  paint.rest = await capture("Resting Test");
+  try {
+    await button.hover();
+    await page.mouse.down();
+    assert.equal(await button.evaluate(node => node.matches(":active")), true, "Test receives a held pointer press");
+    paint.press = await capture("Pressed Test");
+  } finally {
+    // Avoid re-running Test during the presentation probe.
+    await page.mouse.move(0, 0);
+    await page.mouse.up();
+  }
+  await button.focus();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  assert.equal(await button.evaluate(node => document.activeElement === node && node.matches(":focus-visible")), true, "native traversal reaches keyboard-visible Test focus");
+  paint.focus = await capture("Keyboard-focused Test");
+  await button.blur();
+  return {bounds, paint, hovered, resting};
+}
+
+function assertDistinctTestFeedback(actual, reference, label) {
+  assert.deepEqual(actual.bounds, reference.bounds, label + " without moving or resizing Test");
+  for (const state of ["rest", "hover", "press", "focus"]) {
+    assert.ok(!actual.paint[state].equals(reference.paint[state]), label + " at " + state);
+  }
+}
+
+async function verifyCompletedTestFeedback(theme, construction) {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1440, height: 900}, reducedMotion: "reduce"});
   const page = await context.newPage();
   try {
+    await page.addInitScript(([theme, construction]) => {
+      if (window.top !== window) return;
+      localStorage.setItem("cattasks-theme", theme);
+      localStorage.setItem("cattasks-header-construction", construction);
+    }, [theme, construction]);
     const diagnostics = await prepare(page);
+    await page.locator('[data-cattasks-theme="' + theme + '"]').waitFor({state: "visible"});
+    if (theme === "tzeentch") await page.locator('[data-v146-header][data-v146-construction="' + construction + '"]').waitFor();
     const testButton = page.getByRole("button", {name: testLabel, exact: true});
-    await page.mouse.move(0, 0);
-    const idle = await measuredTestFace(testButton);
-
+    await page.waitForFunction(() => window.monaco?.editor.getModels().some(model => model.uri.path === "/solution-editor-fixture.js"));
     await testButton.hover();
+    const idle = await captureTestFeedback(page, testButton);
+    assert.ok(idle.paint.rest.equals(await testButton.screenshot({animations: "disabled", scale: "css"})), "unchanged resting Test has stable composed paint");
+
     await testButton.click();
     assert.match(await readTerminalOutput(page, /^All tests passed: 1\/1$/), /^All tests passed: 1\/1$/, "the inert default fixture completes Test successfully");
-    const successHovered = await measuredTestFace(testButton);
-    assert.equal(successHovered.hovered, true, "the pointer remains over Test after mouse activation");
-    assert.equal(successHovered.borderColor, "rgb(77, 139, 89)", "hover preserves the completed-success Test border rather than returning to idle border");
-    assert.equal(successHovered.color, "rgb(36, 75, 51)", "hover preserves completed-success Test ink");
-    assert.notEqual(successHovered.borderColor, idle.borderColor, "completed-success feedback stays visibly distinct from idle Test");
-
-    await page.mouse.move(0, 0);
-    const successUnhovered = await measuredTestFace(testButton);
-    assert.equal(successUnhovered.hovered, false, "moving the pointer away removes hover state");
-    assert.deepEqual([successUnhovered.borderColor, successUnhovered.color], [successHovered.borderColor, successHovered.color], "completed-success feedback persists after unhover");
-    assert.notEqual(successUnhovered.backgroundImage, successHovered.backgroundImage, "hover changes the Test face without masking completed-success feedback");
+    const success = await captureTestFeedback(page, testButton, {
+      label: "Passed: 1/1",
+      lightColors: theme === "light" ? ["rgb(77, 139, 89)", "rgb(36, 75, 51)"] : null,
+    });
 
     await replaceEditor(page, "function echo() { return 'wrong'; }");
-    await testButton.hover();
     await testButton.click();
     assert.match(await readTerminalOutput(page, /^Test 1 failed\.$/), /^Test 1 failed\.$/, "the trusted wrong-value fixture completes Test with failure feedback without duplicating the structured count");
-    const failureHovered = await measuredTestFace(testButton);
-    assert.equal(failureHovered.hovered, true, "the pointer remains over Test after a failed mouse activation");
-    assert.equal(failureHovered.borderColor, "rgb(173, 99, 78)", "hover preserves the completed-failure Test border rather than returning to idle border");
-    assert.equal(failureHovered.color, "rgb(105, 52, 38)", "hover preserves completed-failure Test ink");
-    assert.notEqual(failureHovered.borderColor, idle.borderColor, "completed-failure feedback stays visibly distinct from idle Test");
+    const failure = await captureTestFeedback(page, testButton, {
+      label: "Passed: 0/1",
+      lightColors: theme === "light" ? ["rgb(173, 99, 78)", "rgb(105, 52, 38)"] : null,
+    });
 
-    await page.mouse.move(0, 0);
-    const failureUnhovered = await measuredTestFace(testButton);
-    assert.equal(failureUnhovered.hovered, false, "moving the pointer away clears failed-Test hover state");
-    assert.deepEqual([failureUnhovered.borderColor, failureUnhovered.color], [failureHovered.borderColor, failureHovered.color], "completed-failure feedback persists after unhover");
-    assert.notEqual(failureUnhovered.backgroundImage, failureHovered.backgroundImage, "hover changes the Test face without masking completed-failure feedback");
-    assert.deepEqual(diagnostics, {console: [], page: [], request: [], response: [], catalogRequests: [`GET ${new URL("/task-catalog.v1.json", baseUrl).href}`]}, "terminal hover checks make one inert catalogue request without browser diagnostics");
+    if (theme === "light") {
+      for (const result of [success, failure]) {
+        assert.notEqual(result.hovered.borderColor, idle.resting.borderColor, "the completed Light border stays visibly distinct from idle Test");
+        assert.notEqual(result.resting.backgroundImage, result.hovered.backgroundImage, "hover changes the Test face without masking the result");
+      }
+      assert.notEqual(failure.hovered.borderColor, success.hovered.borderColor, "completed Light failure and success retain different border cues");
+    }
+    assertDistinctTestFeedback(success, idle, "completed success stays distinct from idle Test");
+    assertDistinctTestFeedback(failure, idle, "completed failure stays distinct from idle Test");
+    assertDistinctTestFeedback(failure, success, "completed failure and success have different cues");
+    assert.deepEqual(diagnostics, {console: [], page: [], request: [], response: [], catalogRequests: ["GET " + new URL("/task-catalog.v1.json", baseUrl).href]}, "terminal interaction checks make one inert catalogue request without browser diagnostics");
   } finally {
     await context.close();
+    await browser.close();
+  }
+}
+
+test("CatTasks retains completed Test success and failure feedback during interaction", {timeout: 120_000}, async t => {
+  for (const [theme, construction] of [
+    ["light", "industrial"], ["dark", "industrial"], ["khorne", "industrial"],
+    ["nurgle", "industrial"], ["slaanesh", "industrial"], ["tzeentch", "industrial"],
+    ["tzeentch", "gothic"], ["tzeentch", "armor"],
+  ]) {
+    await t.test(theme + " " + construction, () => verifyCompletedTestFeedback(theme, construction));
+  }
+});
+
+test("CatTasks enlarges compact Arguments and toolbar Save for coarse input while preserving their neighboring actions", {timeout: 60_000}, async t => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  try {
+    for (const theme of ["light", "tzeentch"]) {
+      await t.test(theme, async () => {
+        const sizes = [];
+        for (const hasTouch of [false, true]) {
+          const context = await browser.newContext({viewport: {width: 320, height: 844}, hasTouch, reducedMotion: "reduce"});
+          try {
+            const page = await context.newPage();
+            await page.addInitScript(theme => {
+              if (window.top !== window) return;
+              localStorage.setItem("cattasks-theme", theme);
+              localStorage.setItem("cattasks-header-construction", "industrial");
+            }, theme);
+            const diagnostics = await prepare(page);
+            await page.locator(`[data-cattasks-theme="${theme}"]`).waitFor({state: "visible"});
+            if (theme === "tzeentch") await page.locator('[data-v146-header][data-v146-construction="industrial"]').waitFor();
+            assert.equal(await page.evaluate(() => matchMedia("(pointer: coarse)").matches), hasTouch, "the context reaches the intended primary pointer media mode");
+            const saved = page.getByLabel("Saved solution controls", {exact: true});
+            const argumentsInput = page.getByLabel("Arguments JSON array", {exact: true});
+            const save = saved.getByRole("button", {name: "Save", exact: true});
+            const restore = saved.getByRole("button", {name: "Restore", exact: true});
+            const run = page.getByRole("button", {name: runLabel, exact: true});
+            const testSolution = page.getByRole("button", {name: testLabel, exact: true});
+
+            assert.equal(await restore.isDisabled(), true, "the untouched fixture retains disabled starter Restore");
+            const dimensions = {};
+            for (const [name, action] of Object.entries({Arguments: argumentsInput, Save: save, Restore: restore, Run: run, Test: testSolution})) {
+              assert.equal(await action.count(), 1, `one accessible ${name} target exists`);
+              await action.scrollIntoViewIfNeeded();
+              const {width, height, hit} = await action.evaluate(node => {
+                const {left, right, top, bottom, width, height} = node.getBoundingClientRect();
+                const x = (left + right) / 2, y = (top + bottom) / 2;
+                const points = [[x, y], [left + 1, y], [right - 1, y], [x, top + 1], [x, bottom - 1]];
+                return {width, height, hit: points.every(([x, y]) => node.contains(document.elementFromPoint(x, y)))};
+              });
+              assert.ok(width > 0 && height > 0 && hit, `${name} and its four inside edges belong to the correct target`);
+              dimensions[name] = {width, height};
+            }
+            assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320, "compact editor and expanded targets fit without horizontal overflow");
+            assert.deepEqual(diagnostics, {console: [], page: [], request: [], response: [], catalogRequests: [`GET ${new URL("/task-catalog.v1.json", baseUrl).href}`]});
+            sizes.push(dimensions);
+          } finally {
+            await context.close();
+          }
+        }
+        const [fine, coarse] = sizes;
+        for (const name of ["Restore", "Run", "Test"]) assert.deepEqual(coarse[name], fine[name], `${name} dimensions are unchanged on coarse input`);
+        for (const name of ["Arguments", "Save"]) assert.ok(coarse[name].width >= 44 && coarse[name].height >= 44, `${name} coarse target is at least 44 × 44 CSS px: ${JSON.stringify(coarse[name])}`);
+      });
+    }
+  } finally {
     await browser.close();
   }
 });
