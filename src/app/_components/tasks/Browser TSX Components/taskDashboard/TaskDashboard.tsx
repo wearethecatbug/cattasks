@@ -40,24 +40,35 @@ function readStoredHeaderConstruction(): V146Construction {
 export default function TaskDashboard() {
     const [isAllTasksOpen, setIsAllTasksOpen] = useState(false);
     const [hasVisitedAllTasks, setHasVisitedAllTasks] = useState(false);
+    const [focusModeEnabled, setFocusModeEnabled] = useState(false);
     const [theme, setTheme] = useState<CatTasksTheme>('light');
     const [headerConstruction, setHeaderConstruction] = useState<V146Construction>('industrial');
     const [motionEnabled, setMotionEnabled] = useState(true);
     const dashboardRef = useRef<HTMLDivElement>(null);
     const workspaceRef = useRef<HTMLDivElement>(null);
     const allTasksButtonRef = useRef<HTMLButtonElement>(null);
+    const restoreAllTasksFocus = useRef(false);
     const [appearanceHost, setAppearanceHost] = useState<HTMLDivElement | null>(null);
     const [workspaceLayout, setWorkspaceLayout] = useState({width: 0, baseline: 0, slot: 0});
     const appearanceHostRef = useCallback((node: HTMLDivElement | null) => setAppearanceHost(node), []);
     const usesIntegratedAppearance = theme === 'tzeentch' && headerConstruction === 'industrial';
+    // Opening the catalogue suspends Focus until the workspace is visible again.
+    const isFocusActive = focusModeEnabled && !isAllTasksOpen;
     const showAllTasks = useCallback(() => {
+        restoreAllTasksFocus.current = false;
         setHasVisitedAllTasks(true);
         setIsAllTasksOpen(true);
     }, []);
     const returnToTask = useCallback(() => {
+        restoreAllTasksFocus.current = true;
         setIsAllTasksOpen(false);
-        requestAnimationFrame(() => allTasksButtonRef.current?.focus());
     }, []);
+    useLayoutEffect(() => {
+        if (isAllTasksOpen || !restoreAllTasksFocus.current) return;
+        restoreAllTasksFocus.current = false;
+        // After closing, the ref points to the restored mode's All tasks button.
+        allTasksButtonRef.current?.focus();
+    }, [isAllTasksOpen]);
     useEffect(() => {
         setTheme(readStoredTheme());
         setHeaderConstruction(readStoredHeaderConstruction());
@@ -133,7 +144,7 @@ export default function TaskDashboard() {
                     data-cattasks-workspace={workspaceLayout.width || undefined}
                     data-header-baseline={workspaceLayout.baseline}
                 >
-                    {isWarhammerTheme(theme) ? (
+                    {!isFocusActive && (isWarhammerTheme(theme) ? (
                         <KhorneDashboardHeader
                             className={styles.headerContainer}
                             theme={theme}
@@ -154,13 +165,20 @@ export default function TaskDashboard() {
                             allTasksButtonRef={allTasksButtonRef}
                             workspaceWidth={workspaceLayout.width || 320}
                         />
-                    )}
-                    <ThemeToggle construction={headerConstruction} onConstructionChange={selectHeaderConstruction} motionEnabled={motionEnabled} onMotionEnabledChange={selectMotion} host={usesIntegratedAppearance ? appearanceHost : null}/>
+                    ))}
+                    {!isFocusActive && <ThemeToggle construction={headerConstruction} onConstructionChange={selectHeaderConstruction} motionEnabled={motionEnabled} onMotionEnabledChange={selectMotion} host={usesIntegratedAppearance ? appearanceHost : null}/>}
                     {/* Keep Monaco mounted while browsing so opening the catalogue cannot abort its worker. */}
-                    <Main className={`${styles.mainContainer} ${isAllTasksOpen ? styles.hiddenMain : ''}`}/>
+                    <Main
+                        className={`${styles.mainContainer} ${isAllTasksOpen ? styles.hiddenMain : ''}`}
+                        isFocusActive={isFocusActive}
+                        isAllTasksOpen={isAllTasksOpen}
+                        onFocusModeChange={setFocusModeEnabled}
+                        onAllTasks={showAllTasks}
+                        allTasksButtonRef={allTasksButtonRef}
+                    />
                     {hasVisitedAllTasks && <div className={styles.catalogueView} hidden={!isAllTasksOpen}><AllTasks onBack={returnToTask} isOpen={isAllTasksOpen}/></div>}
                 </div>
-                <AmbientCanvas theme={theme} motionEnabled={motionEnabled}/>
+                {!isFocusActive && <AmbientCanvas theme={theme} motionEnabled={motionEnabled}/>}
                 <Footer className={styles.footerContainer}></Footer>
             </div>
             </CatTasksThemeContext.Provider>

@@ -200,16 +200,88 @@
     background: var(--workspace-action-surface, var(--cattasks-panel-subtle));
 }
 .argumentsField { display: grid; flex: 1 1 220px; min-width: 0; gap: 3px; }
-.argumentsField label, .argumentsError { font: 600 12px/1.3 system-ui, sans-serif; }
-.argumentsField label { color: var(--cattasks-ink-strong); }
-.argumentsField label span { color: var(--cattasks-muted-ink); font-weight: 400; }
-.argumentsField input { width: 100%; min-height: 30px; box-sizing: border-box; border: 1px solid var(--workspace-panel-border, var(--cattasks-border)); border-radius: 5px; background: var(--workspace-editor-surface, var(--cattasks-panel)); color: var(--workspace-panel-ink, var(--cattasks-ink-strong)); font: 13px/1.35 ui-monospace, SFMono-Regular, Consolas, monospace; padding: 4px 8px; }
-.argumentsField input:focus-visible { outline: 3px solid var(--cattasks-accent); outline-offset: 1px; }
+.argumentsHeader { display: flex; align-items: center; justify-content: space-between; gap: 4px 8px; }
+.argumentsHeader label, .argumentsError { font: 600 12px/1.3 system-ui, sans-serif; }
+.argumentsHeader label { color: var(--cattasks-ink-strong); }
+.argumentsHeader label span { color: var(--cattasks-muted-ink); font-weight: 400; }
+.argumentsField > input, .savedSetForm input { width: 100%; min-height: 30px; box-sizing: border-box; border: 1px solid var(--workspace-panel-border, var(--cattasks-border)); border-radius: 5px; background: var(--workspace-editor-surface, var(--cattasks-panel)); color: var(--workspace-panel-ink, var(--cattasks-ink-strong)); font: 13px/1.35 ui-monospace, SFMono-Regular, Consolas, monospace; padding: 4px 8px; }
+.argumentsField > input:focus-visible { outline: 3px solid var(--cattasks-accent); outline-offset: 1px; }
 .argumentsField input[aria-invalid='true'] { border-color: var(--cattasks-danger, #b53935); }
 .argumentsError { margin: 0; color: var(--cattasks-danger, #b53935); }
 
+.savedSetsTrigger {
+    min-inline-size: 0;
+    padding: 0 2px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--workspace-panel-ink, var(--cattasks-ink-strong));
+    font: 600 12px/1.3 system-ui, sans-serif;
+    text-decoration: underline;
+    text-underline-offset: 0.16em;
+    cursor: pointer;
+}
+
+.savedSetsTrigger:disabled { color: var(--cattasks-muted-ink); cursor: default; }
+
+.savedSetsPanel {
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    box-sizing: border-box;
+    inline-size: min(28rem, calc(100% - 2rem));
+    max-block-size: calc(100dvh - 2rem);
+    block-size: fit-content;
+    overflow: auto;
+    padding: 16px;
+    border: 1px solid var(--workspace-panel-border, var(--cattasks-border));
+    border-radius: 12px;
+    background: var(--workspace-editor-panel-surface, var(--cattasks-panel));
+    color: var(--workspace-panel-ink, var(--cattasks-ink-strong));
+    box-shadow: var(--workspace-panel-shadow, 0 8px 22px rgba(37, 69, 50, .18));
+    font: 400 14px/1.4 system-ui, sans-serif;
+    overflow-wrap: anywhere;
+}
+
+.savedSetsPanel:popover-open, .savedSetForm { display: grid; gap: 8px; }
+.savedSetsPanel :is(h3, p, ul) { margin: 0; }
+.savedSetsPanel > button { justify-self: start; }
+.savedSetForm { grid-template-columns: minmax(0, 1fr) auto; }
+.savedSetForm label { grid-column: 1 / -1; font-weight: 600; }
+.savedSetForm input { min-inline-size: 0; font: inherit; }
+
+.savedSetsPanel button {
+    min-block-size: 30px;
+    padding: 4px 8px;
+    border: 1px solid var(--workspace-panel-border, var(--cattasks-border));
+    border-radius: 6px;
+    background: var(--workspace-editor-surface, var(--cattasks-panel));
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+}
+
+.savedSetsPanel button[aria-disabled='true'] { color: var(--cattasks-muted-ink); cursor: default; }
+.savedSetsTrigger:focus-visible, .savedSetsPanel :is(input, button):focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+}
+
+.savedSetsList { padding: 0; list-style: none; }
+.savedSetsList li {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    padding-block: 6px;
+    border-block-start: 1px solid var(--workspace-panel-border, var(--cattasks-border));
+}
+
+.savedSetsList li > span { flex: 1 1 9rem; min-inline-size: 0; }
+.savedSetActions { display: flex; flex-wrap: wrap; gap: 8px; }
+
 @media (any-pointer: coarse) {
-    .argumentsField input { min-block-size: 44px; min-inline-size: 44px; }
+    .argumentsField > input, .savedSetsTrigger, .savedSetsPanel :is(input, button) { min-block-size: 44px; min-inline-size: 44px; }
 }
 
 .codeEditorFrame {
@@ -482,7 +554,7 @@
     flex-basis: 260px;
 }
 
-:global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='industrial'])) .argumentsField input {
+:global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='industrial'])) .argumentsField > input {
     min-height: 44px;
     font: 400 14px/1.35 "Segoe UI", system-ui, sans-serif;
 }
@@ -629,7 +701,7 @@
     flex-basis: 260px;
 }
 
-:global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='armor'])) .argumentsField input {
+:global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='armor'])) .argumentsField > input {
     min-height: 44px;
     font: 400 14px/1.35 "Segoe UI", system-ui, sans-serif;
 }

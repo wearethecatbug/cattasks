@@ -1,10 +1,15 @@
 'use client';
 
-import React, {createContext, useContext, useEffect, useLayoutEffect, useRef, useState} from 'react';
+import React, {createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState} from 'react';
 import {useTaskContext} from '../../context/TaskProvider';
 import {savedSolutionStorageKey, withTaskDraftLocks} from '../../context/taskDraftStorage';
-import {readTaskLearningRecord} from '../../context/taskWorkspaceState';
+import {readTaskLearningRecord, taskCodeDigest} from '../../context/taskWorkspaceState';
 import {accessLearningData, learningTaskKey} from '../../customTasks/customTaskStorage';
+import {
+    archiveSolutionVersion, deleteSolutionVersion, readSavedSolutionOwner, readSolutionHistory, savedSolutionOwnerStorageKey,
+    solutionHistoryStorageKey, writeSavedSolutionOwner, type SolutionHistoryRead, type SolutionHistorySource, type SolutionVersion,
+} from '../../practice/solutionHistory';
+import SolutionHistoryCompare, {type HistoryRestoreResult} from './SolutionHistoryCompare';
 import actionStyles from './TextureActionButton.module.css';
 import styles from './MainTaskSavedSolution.module.css';
 
@@ -15,15 +20,45 @@ type ProviderProps = {
 type SavedSolutionState = {
     readonly isAvailable: boolean;
     readonly savedCode: string | null;
-    readonly readFailed: boolean;
-    readonly saveFailed: boolean;
+    readonly readFailure: ReadFailure | null;
+    readonly saveFailure: SaveFailure | null;
     readonly saveStatusVersion: number | null;
     readonly outcomeSource: SavedSolutionActionSource | null;
     readonly saveCurrentCode: (source: SavedSolutionActionSource) => void;
     readonly restoreCode: () => void;
+    readonly historyKey: string | null;
+    readonly history: SolutionHistoryRead | undefined;
+    readonly restoreHistoryVersion: (version: SolutionVersion) => HistoryRestoreResult;
+    readonly deleteHistoryVersion: (version: SolutionVersion) => Promise<string | null>;
+    readonly refreshHistory: () => void;
 };
 
 type SavedSolutionActionSource = 'toolbar' | 'panel';
+type ReadFailure = 'storage' | 'different-owner' | 'unverified-owner';
+type SaveFailure = 'copy' | 'history' | 'full' | 'oversized' | 'copy-after-archive';
+
+type SavedSolutionRead =
+    | {readonly kind: 'copy'; readonly code: string; readonly native: boolean; readonly ownerDigest?: string}
+    | {readonly kind: 'empty'}
+    | {readonly kind: 'failure'; readonly reason: ReadFailure};
+
+type SavedSolutionSnapshot = {
+    readonly key: string;
+    readonly result: SavedSolutionRead;
+};
+
+const READ_FAILURE_DETAILS: Record<ReadFailure, string> = {
+    storage: 'Saved solutions are unavailable in this browser.',
+    'different-owner': 'The saved copy belongs to a task from a different catalogue source. The existing copy is unchanged.',
+    'unverified-owner': 'The saved copy’s catalogue source could not be verified. The existing copy is unchanged.',
+};
+
+const SAVE_FAILURE_DETAILS: Record<Exclude<SaveFailure, 'copy'>, string> = {
+    history: 'The previous copy could not be added to version history. Your saved copy is unchanged.',
+    full: 'Version history is full. Delete a previous version in My solution before saving again.',
+    oversized: 'The previous copy is too large for version history. Your saved copy is unchanged.',
+    'copy-after-archive': 'The previous copy is in version history, but the saved copy could not be replaced. You can retry Save.',
+};
 
 type SavedSolutionFeedbackProps = {
     readonly source: SavedSolutionActionSource;
@@ -32,66 +67,86 @@ type SavedSolutionFeedbackProps = {
 
 const SavedSolutionContext = createContext<SavedSolutionState | null>(null);
 
-async function readSavedSolution(taskId: string): Promise<string | null> {
-    const native = window.localStorage.getItem(savedSolutionStorageKey(taskId));
-    // An empty native copy still takes precedence over the imported seed.
-    if (native !== null) return native;
-    const key = learningTaskKey(taskId);
-    return accessLearningData([key], values => readTaskLearningRecord(values.get(key))?.recovery?.savedSolution ?? null);
+async function readSavedSolution(taskId: string, source: SolutionHistorySource): Promise<SavedSolutionRead> {
+    try {
+        const native = window.localStorage.getItem(savedSolutionStorageKey(taskId));
+        const owner = readSavedSolutionOwner(taskId);
+        if (owner === undefined) return {kind: 'failure', reason: 'unverified-owner'};
+        const differentOwner = owner !== null && owner.source !== source;
+
+        // An empty native copy still takes precedence over the imported seed.
+        if (native !== null) {
+            if (differentOwner) return {kind: 'failure', reason: 'different-owner'};
+            if (!owner) return {kind: 'copy', code: native, native: true};
+            const digest = await taskCodeDigest(native);
+            return digest === owner.previousNativeDigest || digest === owner.nextNativeDigest
+                ? {kind: 'copy', code: native, native: true, ownerDigest: digest}
+                : {kind: 'failure', reason: 'unverified-owner'};
+        }
+        if (owner && owner.previousNativeDigest !== null) {
+            return {kind: 'failure', reason: differentOwner ? 'different-owner' : 'unverified-owner'};
+        }
+        const key = learningTaskKey(taskId);
+        const imported = await accessLearningData([key], values => readTaskLearningRecord(values.get(key))?.recovery?.savedSolution);
+        // A failed first save of an empty slot cannot claim a recovery copy imported later.
+        if (imported === undefined) return {kind: 'empty'};
+        if (differentOwner && owner.previousWasImported) return {kind: 'failure', reason: 'different-owner'};
+        return {kind: 'copy', code: imported, native: false};
+    } catch {
+        return {kind: 'failure', reason: 'storage'};
+    }
 }
 
 export function SavedSolutionProvider({children}: ProviderProps) {
-    const {activeContentTab, learningRevision, selectedTask, selectedWorkspace, setSelectedDraft} = useTaskContext();
+    const {activeContentTab, customTasks, learningRevision, selectedTask, selectedWorkspace, setSelectedDraft} = useTaskContext();
     const taskId = selectedTask?.id;
     const draft = selectedWorkspace?.draft ?? '';
-    const [savedCode, setSavedCode] = useState<string | null>(null);
-    const [loadedTaskId, setLoadedTaskId] = useState<string | null>(null);
-    // A background re-read can recover independently of the last explicit Save.
-    const [readFailed, setReadFailed] = useState(false);
-    const [saveFailed, setSaveFailed] = useState(false);
+    const customTask = selectedTask && customTasks.find(task => task.id === taskId);
+    // Custom entries retain their tests array when the provider adds the ordinal. Built-ins win ID collisions.
+    const taskSource: SolutionHistorySource = customTask && customTask.tests === selectedTask?.tests ? 'custom' : 'builtin';
+    const historyKey = taskId ? solutionHistoryStorageKey(taskSource, taskId) : null;
+    const [copySnapshot, setCopySnapshot] = useState<SavedSolutionSnapshot | null>(null);
+    const loadedCopy = copySnapshot?.key === historyKey ? copySnapshot.result : undefined;
+    const savedCode = loadedCopy?.kind === 'copy' ? loadedCopy.code : null;
+    const [saveFailure, setSaveFailure] = useState<SaveFailure | null>(null);
     const [saveStatusVersion, setSaveStatusVersion] = useState<number | null>(null);
     const [outcomeSource, setOutcomeSource] = useState<SavedSolutionActionSource | null>(null);
-    const lastLoadedTaskId = useRef<string | undefined>(undefined);
+    const [historySnapshot, setHistorySnapshot] = useState<{key: string; result: SolutionHistoryRead} | null>(null);
+    const lastHistoryKey = useRef<string | null>(null);
     const readVersion = useRef(0);
     const saveVersion = useRef(0);
-    const liveTaskId = useRef(taskId);
+    const liveHistoryKey = useRef(historyKey);
     const workspaceVersion = selectedWorkspace?.draftGeneration;
 
     useLayoutEffect(() => {
-        liveTaskId.current = taskId;
+        liveHistoryKey.current = historyKey;
         return () => {
-            liveTaskId.current = undefined;
+            liveHistoryKey.current = null;
             saveVersion.current += 1;
         };
-    }, [taskId, workspaceVersion, draft]);
+    }, [workspaceVersion, draft, historyKey]);
 
     useEffect(() => {
-        const taskChanged = lastLoadedTaskId.current !== taskId;
-        lastLoadedTaskId.current = taskId;
+        const taskChanged = lastHistoryKey.current !== historyKey;
+        lastHistoryKey.current = historyKey;
         if (taskChanged || activeContentTab === 'mySolution') {
-            setSavedCode(null);
-            setLoadedTaskId(null);
-            setReadFailed(false);
-            setSaveFailed(false);
+            setCopySnapshot(null);
+            setSaveFailure(null);
             setSaveStatusVersion(null);
             setOutcomeSource(null);
         }
-        if (!taskId) return;
+        if (!taskId || !historyKey) return;
+        const copyKey = savedSolutionStorageKey(taskId);
+        const ownerKey = savedSolutionOwnerStorageKey(taskId);
         const read = () => {
             const version = ++readVersion.current;
-            void readSavedSolution(taskId).then(code => {
-                if (version !== readVersion.current || liveTaskId.current !== taskId) return;
-                setSavedCode(code);
-                setLoadedTaskId(taskId);
-                setReadFailed(false);
-            }, () => {
-                if (version !== readVersion.current || liveTaskId.current !== taskId) return;
-                setLoadedTaskId(null);
-                setReadFailed(true);
+            void readSavedSolution(taskId, taskSource).then(result => {
+                if (version !== readVersion.current || liveHistoryKey.current !== historyKey) return;
+                setCopySnapshot({key: historyKey, result});
             });
         };
         const onStorage = (event: StorageEvent) => {
-            if (event.key === null || event.key === savedSolutionStorageKey(taskId)) read();
+            if (event.key === null || event.key === copyKey || event.key === ownerKey) read();
         };
         read();
         window.addEventListener('storage', onStorage);
@@ -101,21 +156,45 @@ export function SavedSolutionProvider({children}: ProviderProps) {
             window.removeEventListener('storage', onStorage);
             window.removeEventListener('focus', read);
         };
-    }, [activeContentTab, learningRevision, taskId]);
+    }, [activeContentTab, historyKey, learningRevision, taskId, taskSource]);
+
+    useEffect(() => {
+        if (!historyKey || activeContentTab !== 'mySolution') return;
+        const read = () => setHistorySnapshot({key: historyKey, result: readSolutionHistory(historyKey)});
+        const onStorage = (event: StorageEvent) => {
+            if (event.key === null || event.key === historyKey) read();
+        };
+        read();
+        window.addEventListener('storage', onStorage);
+        window.addEventListener('focus', read);
+        return () => {
+            window.removeEventListener('storage', onStorage);
+            window.removeEventListener('focus', read);
+        };
+    }, [activeContentTab, historyKey]);
 
     const saveCurrentCode = (source: SavedSolutionActionSource) => {
-        if (!taskId || loadedTaskId !== taskId) return;
+        if (!taskId || !historyKey || !loadedCopy || loadedCopy.kind === 'failure') return;
         const request = ++saveVersion.current;
         const stillCurrent = () => request === saveVersion.current;
-        const confirmReplacement = () => window.confirm('Replace the saved copy for this task?');
+        const confirmReplacement = (verifyOrigin: boolean) => window.confirm(verifyOrigin
+            ? `The catalogue source of this saved copy is unknown. Confirm it belongs to this ${taskSource === 'builtin' ? 'built-in' : 'custom'} task before replacing it. Replace the saved copy for this task?`
+            : 'Replace the saved copy for this task?');
         const reportOutcome = (didSave: boolean) => {
-            setSaveFailed(false);
+            setSaveFailure(null);
             setSaveStatusVersion(version => didSave ? (version ?? 0) + 1 : null);
             setOutcomeSource(source);
         };
+        const reportFailure = (failure: SaveFailure) => {
+            setSaveFailure(failure);
+            setSaveStatusVersion(null);
+            setOutcomeSource(source);
+        };
 
-        // Ask about the loaded copy during the click. Consent applies to that exact text.
-        if (savedCode !== null && savedCode !== draft && !confirmReplacement()) {
+        // Ask about the loaded copy during the click. Consent to replacing text and confirming legacy origin are distinct.
+        const replacingLoadedCopy = loadedCopy.kind === 'copy' && loadedCopy.code !== draft;
+        const confirmedLegacyOrigin = replacingLoadedCopy && loadedCopy.ownerDigest === undefined;
+        if (replacingLoadedCopy && !confirmReplacement(confirmedLegacyOrigin)) {
             if (stillCurrent()) reportOutcome(false);
             return;
         }
@@ -123,41 +202,120 @@ export function SavedSolutionProvider({children}: ProviderProps) {
         // Restore and peer saves use the same lock. Recheck the effective copy before writing.
         void withTaskDraftLocks([taskId], async () => {
             if (!stillCurrent()) return;
-            const currentSavedCode = await readSavedSolution(taskId);
-            if (!stillCurrent()) return;
-            const keepCopy = currentSavedCode !== null && currentSavedCode !== draft &&
-                currentSavedCode !== savedCode && !confirmReplacement();
+            const current = await readSavedSolution(taskId, taskSource);
             if (!stillCurrent()) return;
             readVersion.current += 1;
-            if (!keepCopy) window.localStorage.setItem(savedSolutionStorageKey(taskId), draft);
-            setSavedCode(keepCopy ? currentSavedCode : draft);
-            setLoadedTaskId(taskId);
-            setReadFailed(false);
-            reportOutcome(!keepCopy);
-        }).catch(() => {
+            setCopySnapshot({key: historyKey, result: current});
+            if (current.kind === 'failure') return reportOutcome(false);
+            if (current.kind === 'copy' && current.code === draft) return reportOutcome(true);
+
+            const verifyOrigin = current.kind === 'copy' && current.ownerDigest === undefined && !confirmedLegacyOrigin;
+            if (current.kind === 'copy' && (current.code !== savedCode || verifyOrigin) && !confirmReplacement(verifyOrigin)) {
+                reportOutcome(false);
+                return;
+            }
             if (!stillCurrent()) return;
-            setSaveFailed(true);
-            setSaveStatusVersion(null);
-            setOutcomeSource(source);
+
+            const [nextNativeDigest, previousNativeDigest] = await Promise.all([
+                taskCodeDigest(draft),
+                current.kind === 'copy' && current.native ? current.ownerDigest ?? taskCodeDigest(current.code) : null,
+            ]);
+            if (!stillCurrent()) return;
+
+            let archived = false;
+            if (current.kind === 'copy') {
+                try {
+                    const result = archiveSolutionVersion(historyKey, current.code);
+                    if (result.kind === 'unavailable') {
+                        setHistorySnapshot({key: historyKey, result: {kind: 'unavailable'}});
+                        return reportFailure('history');
+                    }
+                    if (result.kind !== 'ready') return reportFailure(result.kind);
+                    setHistorySnapshot({key: historyKey, result: {kind: 'ready', versions: result.versions}});
+                    archived = true;
+                } catch {
+                    return reportFailure('history');
+                }
+            }
+
+            // Archive first. If replacing v1 fails, the owner record still accepts the previous bytes
+            // and a retry finds the exact text already in history.
+            try {
+                writeSavedSolutionOwner(taskId, {
+                    source: taskSource,
+                    previousNativeDigest,
+                    previousWasImported: current.kind === 'copy' && !current.native,
+                    nextNativeDigest,
+                });
+                window.localStorage.setItem(savedSolutionStorageKey(taskId), draft);
+            } catch {
+                return reportFailure(archived ? 'copy-after-archive' : 'copy');
+            }
+            readVersion.current += 1;
+            setCopySnapshot({key: historyKey, result: {kind: 'copy', code: draft, native: true, ownerDigest: nextNativeDigest}});
+            reportOutcome(true);
+        }).catch(() => {
+            if (stillCurrent()) reportFailure('copy');
         });
     };
 
     const restoreCode = () => {
-        if (!taskId || loadedTaskId !== taskId) return;
+        if (!taskId || !historyKey) return;
         if (savedCode === null || savedCode === draft) return;
         if (!window.confirm('Replace the current code in the editor?')) return;
-        setSelectedDraft(savedCode);
+        const request = saveVersion.current;
+        void withTaskDraftLocks([taskId], async () => {
+            if (request !== saveVersion.current) return;
+            const current = await readSavedSolution(taskId, taskSource);
+            if (request !== saveVersion.current) return;
+            readVersion.current += 1;
+            setCopySnapshot({key: historyKey, result: current});
+            if (current.kind === 'copy' && current.code === savedCode) setSelectedDraft(current.code, taskId);
+        }).catch(() => {
+            if (request === saveVersion.current) setCopySnapshot({key: historyKey, result: {kind: 'failure', reason: 'storage'}});
+        });
+    };
+
+    const restoreHistoryVersion = (version: SolutionVersion): HistoryRestoreResult => {
+        if (!taskId || !historyKey || version.code === draft) return 'unavailable';
+        if (!window.confirm('Replace the current editor draft with this previous version?')) return 'canceled';
+        if (liveHistoryKey.current !== historyKey) return 'unavailable';
+        // Another tab may delete the chosen version while confirmation is open.
+        const current = readSolutionHistory(historyKey);
+        setHistorySnapshot({key: historyKey, result: current});
+        if (current.kind !== 'ready' || !current.versions.some(entry => entry.id === version.id && entry.code === version.code)) return 'unavailable';
+        return setSelectedDraft(version.code, taskId) ? 'restored' : 'unavailable';
+    };
+
+    const deleteHistoryVersion = async (version: SolutionVersion) => {
+        if (!taskId || !historyKey) return 'This previous version could not be deleted.';
+        try {
+            const result = await withTaskDraftLocks([taskId], async () => deleteSolutionVersion(historyKey, version.id));
+            if (liveHistoryKey.current === historyKey) setHistorySnapshot({key: historyKey, result});
+            if (result.kind === 'ready') return null;
+        } catch {
+            // Deletion is a single storage write, so the earlier list remains available to retry.
+        }
+        return 'This previous version could not be deleted.';
     };
 
     const value: SavedSolutionState = {
-        isAvailable: Boolean(taskId && loadedTaskId === taskId),
-        savedCode: loadedTaskId === taskId ? savedCode : null,
-        readFailed,
-        saveFailed,
+        isAvailable: loadedCopy?.kind === 'copy' || loadedCopy?.kind === 'empty',
+        savedCode,
+        readFailure: loadedCopy?.kind === 'failure' ? loadedCopy.reason : null,
+        saveFailure,
         saveStatusVersion,
         outcomeSource,
         saveCurrentCode,
         restoreCode,
+        historyKey,
+        history: historyKey && historySnapshot?.key === historyKey ? historySnapshot.result :
+            historyKey ? undefined : {kind: 'unavailable'},
+        restoreHistoryVersion,
+        deleteHistoryVersion,
+        refreshHistory: () => {
+            if (historyKey) setHistorySnapshot({key: historyKey, result: readSolutionHistory(historyKey)});
+        },
     };
 
     return <SavedSolutionContext.Provider value={value}>{children}</SavedSolutionContext.Provider>;
@@ -191,31 +349,39 @@ export function SavedSolutionToolbar() {
 }
 
 function SavedSolutionFeedback({source, className}: SavedSolutionFeedbackProps) {
-    const {readFailed, saveFailed, saveStatusVersion, outcomeSource} = useSavedSolution();
+    const {readFailure, saveFailure, saveStatusVersion, outcomeSource} = useSavedSolution();
     const {activeContentTab} = useTaskContext();
+    const saveFailureId = useId();
     const ownsOutcome = outcomeSource === source;
     const readErrorSource = activeContentTab === 'mySolution' ? 'panel' : 'toolbar';
-    const showsReadError = readFailed && source === readErrorSource;
-    const showsSaveError = saveFailed && ownsOutcome;
+    const showsReadError = readFailure !== null && source === readErrorSource;
+    const showsSaveError = readFailure === null && saveFailure !== null && ownsOutcome;
+    const failureDetail = showsSaveError && saveFailure !== 'copy' ? SAVE_FAILURE_DETAILS[saveFailure] : null;
+    const limitRefusal = saveFailure === 'full' || saveFailure === 'oversized';
 
     return <>
         <p className={`${styles.status} ${className ?? ''}`} role="status" aria-live="polite" aria-atomic="true">
-            {ownsOutcome && saveStatusVersion !== null && <span key={saveStatusVersion}>Solution saved.</span>}
+            {readFailure === null && ownsOutcome && saveStatusVersion !== null && <span key={saveStatusVersion}>Solution saved.</span>}
         </p>
-        {showsReadError && <p className={`${styles.error} ${className ?? ''}`} role="alert">Saved solutions are unavailable in this browser.</p>}
-        {showsSaveError && <p className={`${styles.error} ${className ?? ''}`} role="alert">This solution could not be saved.</p>}
+        {showsReadError && <p className={`${styles.error} ${className ?? ''}`} role="alert">{READ_FAILURE_DETAILS[readFailure]}</p>}
+        {showsSaveError && <p className={`${styles.error} ${className ?? ''}`} role="alert"
+                              aria-describedby={failureDetail && !limitRefusal ? saveFailureId : undefined}>
+            {limitRefusal ? failureDetail : 'This solution could not be saved.'}
+        </p>}
+        {failureDetail && !limitRefusal && <p id={saveFailureId} className={styles.saveFailureDetail}>{failureDetail}</p>}
     </>;
 }
 
 export default function MainTaskSavedSolution() {
-    const {isAvailable, savedCode, saveCurrentCode, restoreCode} = useSavedSolution();
+    const {isAvailable, savedCode, readFailure, saveCurrentCode, restoreCode, historyKey, history, restoreHistoryVersion, deleteHistoryVersion, refreshHistory} = useSavedSolution();
+    const {selectedWorkspace} = useTaskContext();
 
     return (
         <section className={styles.panel} aria-labelledby="savedSolutionHeading">
             <h2 id="savedSolutionHeading">Saved solution</h2>
             <p className={styles.explanation}>The draft updates as you type. Save keeps a separate copy for this task. Restore to editor uses that copy. Toolbar Restore uses the starter code.</p>
             {savedCode === null ? (
-                <p className={styles.empty}>Save your current code to keep a copy for this task.</p>
+                readFailure === null && <p className={styles.empty}>Save your current code to keep a copy for this task.</p>
             ) : (
                 <pre tabIndex={0} className={styles.code} aria-label="Saved solution code"><code>{savedCode}</code></pre>
             )}
@@ -228,6 +394,8 @@ export default function MainTaskSavedSolution() {
                     <span className={actionStyles.label}>Restore to editor</span>
                 </button>
             </div>
+            <SolutionHistoryCompare key={historyKey} history={history} draft={selectedWorkspace?.draft ?? ''}
+                                    onRestore={restoreHistoryVersion} onDelete={deleteHistoryVersion} onRetry={historyKey ? refreshHistory : undefined}/>
         </section>
     );
 }

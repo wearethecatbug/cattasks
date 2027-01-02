@@ -956,6 +956,13 @@
     height: calc(var(--capy-header-height) + 3px);
 }
 
+.workspaceFrame > .mainContainer[data-focus-active] {
+    height: auto;
+    min-height: 0;
+    margin-top: 0;
+    box-shadow: none;
+}
+
 .taskDashboardRoot[data-cattasks-theme='light'] {
     --cattasks-ink: #294a3b;
     --cattasks-muted-ink: #5e6f62;

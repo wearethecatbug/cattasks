@@ -1,5 +1,5 @@
 import type {IsolatedTaskResult} from '../lib/IsolatedTaskRunner';
-import type {CatalogTask} from '../catalog/taskCatalog';
+import type {CatalogTask, JsonValue, TaskTestCase} from '../catalog/taskCatalog';
 import {FIRST_RECOVERED_DRAFT_ID, MAX_DRAFT_LENGTH, MAX_DRAFT_VERSIONS, type TaskDraftVersion} from './taskDraftStorage';
 
 export type CompletionIdentity = {
@@ -92,7 +92,16 @@ export function isFullTestPass(result: IsolatedTaskResult): boolean {
 
 export type ContentTab = 'description' | 'solution' | 'hint' | 'mySolution';
 type TaskRunMode = 'run' | 'test';
-export type TaskRunRecord = { readonly mode: TaskRunMode; readonly result: IsolatedTaskResult };
+export type TaskTestReplay = {
+    readonly token: TaskRunToken;
+    readonly tests: readonly TaskTestCase[];
+    readonly args: readonly JsonValue[];
+};
+export type TaskRunRecord = {
+    readonly mode: TaskRunMode;
+    readonly result: IsolatedTaskResult;
+    readonly testReplay?: TaskTestReplay;
+};
 export type TaskWorkspace = {
     readonly draft: string;
     readonly draftGeneration: number;
@@ -181,14 +190,35 @@ export function beginTaskRun(
     };
 }
 
-export function completeTaskRun(state: TaskWorkspaceState, token: TaskRunToken, result: IsolatedTaskResult): TaskWorkspaceState {
-    if (state.selectedId !== token.taskId || state.selectionGeneration !== token.selectionGeneration) return state;
+function currentRunWorkspace(state: TaskWorkspaceState, token: TaskRunToken): TaskWorkspace | undefined {
+    if (state.selectedId !== token.taskId || state.selectionGeneration !== token.selectionGeneration) return undefined;
     const workspace = state.workspaces.get(token.taskId);
-    if (!workspace || workspace.draftGeneration !== token.draftGeneration || workspace.runGeneration !== token.runGeneration) return state;
+    return workspace?.draftGeneration === token.draftGeneration && workspace.runGeneration === token.runGeneration
+        ? workspace : undefined;
+}
+
+export function getCurrentTestReplay(state: TaskWorkspaceState, task: CatalogTask): TaskTestReplay | undefined {
+    const replay = state.workspaces.get(task.id)?.result?.testReplay;
+    if (replay?.tests === task.tests && currentRunWorkspace(state, replay.token)) return replay;
+}
+
+export function completeTaskRun(
+    state: TaskWorkspaceState, token: TaskRunToken, result: IsolatedTaskResult, tests?: readonly TaskTestCase[],
+): TaskWorkspaceState {
+    const workspace = currentRunWorkspace(state, token);
+    if (!workspace) return state;
     const completedTestGeneration = token.mode === 'test' && isFullTestPass(result)
         ? workspace.draftGeneration
         : token.mode === 'test' && result.status !== 'cancelled'
             ? undefined
             : workspace.completedTestGeneration;
-    return withWorkspace(state, token.taskId, {...workspace, completedTestGeneration, result: {mode: token.mode, result}});
+    const failure = token.mode === 'test' && result.status === 'test-failed' ? result.failure : undefined;
+    // The worker reports a one-based position and a display preview. Replay uses the original case at that position.
+    const args = failure && tests && result.totalTests === tests.length &&
+        typeof result.passedCount === 'number' && failure.testNumber === result.passedCount + 1
+        ? tests[failure.testNumber - 1]?.args : undefined;
+    const record: TaskRunRecord = args && tests
+        ? {mode: token.mode, result, testReplay: {token, tests, args}}
+        : {mode: token.mode, result};
+    return withWorkspace(state, token.taskId, {...workspace, completedTestGeneration, result: record});
 }
