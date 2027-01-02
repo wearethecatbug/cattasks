@@ -3,6 +3,7 @@
 import {useCallback, useEffect, useRef, useState, type ChangeEvent, type FocusEvent} from 'react';
 import {useLearningBackup} from '../context/TaskProvider';
 import {
+    LearningBackupOwnerConflictError,
     LearningBackupValidationError,
     LearningRestoreReadError,
     MAX_LEARNING_BACKUP_BYTES,
@@ -143,10 +144,11 @@ export function LearningDataControls({isOpen}: LearningDataControlsProps) {
             const backup = await buildLearningBackup(operation.signal);
             if (work.current !== operation) return;
             setExportPreview({...backup, excludedSessionWork: hasSessionOnlyLearning, preparation: operation});
-        } catch {
+        } catch (cause) {
             if (work.current === operation) {
                 preparationFocus.current = null;
-                setError('Learning data could not be read. Check browser storage and try exporting again.');
+                setError(cause instanceof LearningBackupOwnerConflictError ? cause.message :
+                    'Learning data could not be read. Check browser storage and try exporting again.');
             }
         } finally {
             finish(operation);

@@ -624,6 +624,235 @@ test("TaskOutput presents only the selected latest runner record through accessi
   }
 });
 
+const replayTitle = "Replay Original Input";
+const replayOtherTitle = "Replay Other Task";
+const replayOversizeTitle = "Replay Oversized Input";
+const replayTail = 'end: "quote"\\path\nnext\t🧪';
+const replayArgs = [
+  {text: `${"r".repeat(2_300)}${replayTail}`, state: {label: "original"}, signedZero: -0},
+  [true, {values: [null, "second position"]}],
+];
+const replayExpected = ["original", replayTail, true, "second position"];
+const replayOversizeArgs = ["x".repeat(12_001)];
+const replayMismatch = `function read(sample) {
+  if (sample === "first" || sample === "third") return sample;
+  return "wrong second case";
+}`;
+const replayMutation = `function read(sample, extra) {
+  if (typeof sample === "string") return sample;
+  const actual = [sample.state.label, sample.text.slice(-${replayTail.length}), Object.is(sample.signedZero, -0), extra[1].values[1]];
+  sample.state.label = "mutated";
+  return actual;
+}`;
+const replayOversizeCode = `function read(sample) {
+  return sample.length > 12_000 ? "wrong oversized case" : sample;
+}`;
+const replayCatalog = {version: 1, tasks: [
+  {id: "replay-original", title: replayTitle, description: "Three inert input cases.", entryPoint: "read",
+    starterCode: replayMismatch, solution: replayMutation.replace('  sample.state.label = "mutated";\n', ""), preserveInput: true,
+    tests: [{args: ["first"], expected: "first"}, {args: replayArgs, expected: replayExpected}, {args: ["third"], expected: "third"}]},
+  {id: "replay-other", title: replayOtherTitle, description: "Independent inert task.", entryPoint: "read",
+    starterCode: "function read(sample) { return sample; }", solution: "function read(sample) { return sample; }",
+    tests: [{args: ["other"], expected: "other"}]},
+  {id: "replay-oversize", title: replayOversizeTitle, description: "A Test input larger than the Run field accepts.", entryPoint: "read",
+    starterCode: replayOversizeCode, solution: replayOversizeCode.replace("wrong oversized case", "long input"),
+    tests: [{args: ["first"], expected: "first"}, {args: replayOversizeArgs, expected: "long input"}]},
+]};
+
+async function withReplayWorkspace(viewport, exercise) {
+  const local = new URL(baseUrl);
+  assert.ok(local.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(local.hostname), "replay exercises only a loopback app");
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  try {
+    const context = await browser.newContext({viewport, reducedMotion: "reduce"});
+    try {
+      const diagnostics = {blocked: [], console: [], page: [], request: [], response: [], catalogRequests: []};
+      // Keep the JSON number spelling in the fixture sent to the browser.
+      const catalogBody = JSON.stringify(replayCatalog).replace('"signedZero":0', '"signedZero":-0');
+      assert.deepEqual(JSON.parse(catalogBody).tasks[0].tests[1].args, replayArgs);
+      await context.route("**/*", route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (request.method() === "GET" && url.origin === local.origin && url.pathname === "/task-catalog.v1.json") {
+          diagnostics.catalogRequests.push(request.method());
+          return route.fulfill({contentType: "application/json", body: catalogBody});
+        }
+        const allowedOrigin = url.origin === local.origin ||
+            (url.origin === "https://cdn.jsdelivr.net" && url.pathname.startsWith("/npm/monaco-editor@0.52.2/")) ||
+            ["https://fonts.googleapis.com", "https://fonts.gstatic.com"].includes(url.origin);
+        if (allowedOrigin && ["GET", "HEAD"].includes(request.method())) {
+          return route.fallback();
+        }
+        diagnostics.blocked.push(`${request.method()} ${url.origin}`);
+        return route.abort();
+      });
+      const page = await context.newPage();
+      const workers = [];
+      page.on("worker", worker => { if (worker.url().startsWith("blob:null/")) workers.push(worker); });
+      page.on("console", message => { if (message.type() === "error") diagnostics.console.push(message.text()); });
+      page.on("pageerror", error => diagnostics.page.push(error.message));
+      page.on("requestfailed", request => diagnostics.request.push(`${request.method()} ${request.url()} ${request.failure()?.errorText}`));
+      page.on("response", response => {
+        if (response.status() >= 400) diagnostics.response.push(`${response.request().method()} ${response.status()} ${response.url()}`);
+      });
+      assert.equal((await page.goto(local.href, {waitUntil: "domcontentloaded"})).status(), 200);
+      await page.getByLabel("User JavaScript code").waitFor({state: "visible"});
+      await exercise(page, workers);
+      assert.deepEqual(diagnostics, {blocked: [], console: [], page: [], request: [], response: [], catalogRequests: ["GET"]});
+    } finally {
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+async function assertReplayUnavailable(action, message) {
+  if (await action.isVisible()) assert.equal(await action.isDisabled(), true, message);
+}
+
+async function assertReplayInProgress(page) {
+  await page.getByRole("button", {name: "All tasks", exact: true}).click();
+  await page.getByRole("searchbox", {name: "Search tasks"}).fill(replayTitle);
+  const row = page.locator("main ul > li").filter({has: page.getByRole("heading", {name: replayTitle, exact: true})});
+  await row.getByText("In progress", {exact: true}).waitFor({state: "visible"});
+  assert.equal(await row.getByText("Completed", {exact: true}).count(), 0);
+  await page.getByRole("button", {name: "Back to task", exact: true}).click();
+  await page.getByRole("heading", {level: 1, name: replayTitle, exact: true}).waitFor({state: "visible"});
+}
+
+test("CatTasks replays only the current failed Test's original arguments on request", {timeout: 75_000}, async () => {
+  const serialized = JSON.stringify(replayArgs);
+  assert.ok(serialized.length > 2_000 && serialized.length <= 12_000, "the complete source array exceeds the preview budget only");
+  await withReplayWorkspace({width: 320, height: 844}, async (page, workers) => {
+    const output = page.getByRole("region", {name: "Output"});
+    const panel = output.getByRole("tabpanel", {name: "Tests", exact: true});
+    const testButton = page.getByRole("button", {name: "Test solution", exact: true});
+    const runButton = page.getByRole("button", {name: "Run Code", exact: true});
+    const action = page.getByRole("button", {name: "Use test arguments", exact: true});
+    const argumentsField = page.getByLabel("Arguments JSON array", {exact: true});
+    const userCode = page.getByLabel("User JavaScript code", {exact: true});
+    const mismatch = panel.getByText("Test 2 failed.", {exact: true});
+    const mutation = panel.getByText("Test 2 failed: input was modified.", {exact: true});
+    const idle = panel.getByText("Run code or tests to see output.", {exact: true});
+
+    await page.getByRole("heading", {level: 1, name: replayTitle, exact: true}).waitFor();
+    await testButton.click();
+    await mismatch.waitFor();
+    assert.equal(await readRunDetail(panel, "Actual"), '"wrong second case"');
+    await panel.getByRole("button", {name: "Use test arguments", exact: true}).waitFor();
+    assert.equal(await action.isEnabled(), true, "an ordinary second-case mismatch offers replay");
+    await assertReplayInProgress(page);
+
+    await selectTaskFromCatalogue(page, replayOtherTitle);
+    await idle.waitFor();
+    assert.equal(await argumentsField.inputValue(), '["other"]');
+    await assertReplayUnavailable(action, "another task cannot offer the previous task's replay");
+    await selectTaskFromCatalogue(page, replayTitle);
+    assert.equal(await argumentsField.inputValue(), '["first"]');
+    await assertReplayUnavailable(action, "switching back does not revive replay from the earlier visit");
+
+    await replaceActiveDraft(page, replayMismatch, replayMutation);
+    await argumentsField.fill('["manual before replay"]');
+    await testButton.click();
+    await mutation.waitFor();
+    assert.equal(await textOccurrences(output, "Passed: 1/3"), 1);
+    const preview = await readRunDetail(panel, "Input");
+    assert.match(preview, /\[Truncated\]/, "the source differs from the visible failure preview");
+    assert.ok(preview.length <= 2_000 && !preview.includes("mutated"));
+    assert.equal(await argumentsField.inputValue(), '["manual before replay"]', "Test leaves the manually entered Run arguments in place");
+    assert.deepEqual(JSON.parse(await readRunDetail(panel, "Actual")), replayExpected, "mutation alone causes the second case to fail");
+    await action.waitFor();
+
+    const beforeActivation = {url: page.url(), workers: workers.length};
+    assert.equal(beforeActivation.workers, 2, "the observer detects both explicit Tests");
+    await output.getByRole("tab", {name: "Tests", exact: true}).focus();
+    for (let step = 0; step < 8 && !await action.evaluate(node => node === document.activeElement); step += 1) {
+      await page.keyboard.press("Tab");
+    }
+    await assertVisibleKeyboardFocus(action, "failed Test replay at 320px");
+    await page.keyboard.press("Enter");
+    assert.deepEqual(JSON.parse(await argumentsField.inputValue()), replayArgs,
+      "replay preserves every original positional value, the full tail, escapes and signed zero");
+    assert.equal(await argumentsField.evaluate(node => {
+      const field = node.getBoundingClientRect();
+      return node === document.activeElement && field.top >= 0 && field.bottom <= window.innerHeight;
+    }), true, "keyboard replay sends focus to editable Arguments in the viewport");
+    assert.equal(page.url(), beforeActivation.url, "replay stays on the same task and URL");
+    assert.equal(await userCode.evaluate(node => window.monaco.editor.getEditors()
+      .find(editor => editor.getDomNode()?.contains(node)).getModel().getValue()), replayMutation, "replay preserves the active learner draft");
+    await assertReplayInProgress(page);
+    assert.equal(await mutation.isVisible(), true, "replay preserves the failed Test output");
+    assert.equal(await readRunDetail(panel, "Input"), preview, "replay leaves the original failure preview untouched");
+    assert.equal(await page.locator("iframe[sandbox]").count(), 0);
+    assert.equal(workers.length, beforeActivation.workers, "replay starts no runner before explicit Run");
+
+    await runButton.click();
+    await panel.getByText("Run completed", {exact: true}).waitFor();
+    assert.deepEqual(JSON.parse(await readRunDetail(panel, "Actual")), replayExpected, "explicit Run receives the replayed nested values and tail");
+    assert.equal(await panel.getByText("Matches expected result", {exact: true}).count(), 1, "the Run recognizes the unchanged canonical fixture");
+    assert.equal(workers.length, beforeActivation.workers + 1);
+    await assertReplayUnavailable(action, "a completed Run does not offer Test replay");
+
+    await testButton.click();
+    await mutation.waitFor();
+    assert.equal(await readRunDetail(panel, "Input"), preview, "a new Test still sees the original fixture after replay and Run");
+    await action.waitFor();
+    const slowDraft = `const until = performance.now() + 1_050; while (performance.now() < until) {}\n${replayMismatch}`;
+    await replaceActiveDraft(page, replayMutation, slowDraft);
+    await idle.waitFor();
+    await assertReplayUnavailable(action, "editing clears the previous replay target");
+    await Promise.all([
+      page.waitForEvent("worker", {predicate: worker => worker.url().startsWith("blob:null/"), timeout: 5_000}),
+      testButton.click(),
+    ]);
+    await panel.getByText("Running code…", {exact: true}).waitFor();
+    await page.locator("iframe[sandbox]").waitFor({state: "attached"});
+    await assertReplayUnavailable(action, "a pending Test cannot offer stale replay");
+    await replaceActiveDraft(page, slowDraft, 'function read() { throw new Error("replay runtime control"); }');
+    await page.locator("iframe[sandbox]").waitFor({state: "detached"});
+    await idle.waitFor();
+    await assertReplayUnavailable(action, "cancelling a pending Test does not expose replay");
+    await testButton.click();
+    const runtime = panel.getByText("Runtime error: replay runtime control", {exact: true});
+    await runtime.waitFor();
+    await page.waitForTimeout(1_700); // The cancelled Test's existing runner watchdog window.
+    assert.equal(await runtime.isVisible(), true, "the cancelled Test cannot replace the newer runtime error");
+    await assertReplayUnavailable(action, "neither runtime errors nor late cancelled results can offer replay");
+  });
+});
+
+test("CatTasks explains when a failed Test's original arguments exceed the Run limit", {timeout: 45_000}, async () => {
+  const oversized = JSON.stringify(replayOversizeArgs);
+  assert.ok(oversized.length > 12_000);
+  await withReplayWorkspace({width: 768, height: 900}, async (page, workers) => {
+    await selectTaskFromCatalogue(page, replayOversizeTitle);
+    const panel = page.getByRole("tabpanel", {name: "Tests", exact: true});
+    const argumentsField = page.getByLabel("Arguments JSON array", {exact: true});
+    const runButton = page.getByRole("button", {name: "Run Code", exact: true});
+    const testButton = page.getByRole("button", {name: "Test solution", exact: true});
+    const action = page.getByRole("button", {name: "Use test arguments", exact: true});
+
+    await argumentsField.fill(oversized);
+    await runButton.click();
+    await page.getByText("Arguments must be a smaller JSON array.", {exact: true}).waitFor({state: "visible"});
+    assert.equal(workers.length, 0, "the existing Run field rejects the canonical oversized input before executing");
+    await argumentsField.fill('["manual control"]');
+    await testButton.click();
+    await panel.getByText("Test 2 failed.", {exact: true}).waitFor();
+    assert.equal(await readRunDetail(panel, "Actual"), '"wrong oversized case"', "Test really exercised the oversized second input");
+    await panel.getByText(/(?:test arguments|arguments for this test).*(?:exceed|too large|too long).*(?:Run limit|for Run)/i).waitFor({state: "visible"});
+    await assertReplayUnavailable(action, "oversized arguments are visibly unavailable for replay");
+    assert.equal(await argumentsField.inputValue(), '["manual control"]', "unavailable replay preserves the editable Run arguments");
+    assert.equal(workers.length, 1, "only the actual Test has executed so far");
+
+    await runButton.click();
+    await panel.getByText("Run completed", {exact: true}).waitFor();
+    assert.equal(await readRunDetail(panel, "Actual"), '"manual control"', "an explicit valid Run still executes the manually supplied arguments");
+    assert.equal(workers.length, 2);
+  });
+});
+
 test("Two Sum preserves the 1012px industrial workbench geometry and idle Output tabs", {timeout: 30_000}, async () => {
   const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
   const context = await browser.newContext({viewport: {width: 1488, height: 1000}});

@@ -2200,3 +2200,108 @@ test("CatTasks Tzeentch Industrial keeps the editor workbench truthful and respo
     await browser.close();
   }
 });
+
+test("CatTasks keeps Run set controls keyboard reachable with a long name at compact and wide widths", {timeout: 60_000}, async () => {
+  const browser = await playwright.chromium.launch({channel: "chrome", headless: true});
+  try {
+    const context = await browser.newContext({viewport: {width: 320, height: 860}, reducedMotion: "reduce"});
+    try {
+      const page = await context.newPage();
+      const diagnostics = await prepare(page);
+      const trigger = page.getByRole("button", {name: "Saved sets", exact: true});
+      const args = page.getByLabel("Arguments JSON array", {exact: true});
+      const name = page.getByLabel("Set name", {exact: true});
+      const save = page.getByRole("button", {name: "Save set", exact: true});
+      const longName = "W".repeat(40);
+      const use = page.getByRole("button", {name: "Use " + longName, exact: true});
+      const remove = page.getByRole("button", {name: "Delete " + longName, exact: true});
+      const isFocused = locator => locator.evaluate(node => document.activeElement === node);
+      const waitForNameFocus = () => name.and(page.locator(":focus")).waitFor({state: "visible", timeout: 5_000});
+      const openSets = async () => {
+        if (!await name.isVisible()) {
+          await trigger.press("Enter");
+          await waitForNameFocus();
+        }
+        await name.waitFor({state: "visible"});
+      };
+      const saveNameWithKeyboard = async setName => {
+        await name.fill(setName);
+        const enabledSave = page.getByRole("button", {name: "Save set", exact: true, disabled: false});
+        await enabledSave.waitFor({state: "visible", timeout: 5_000});
+        await enabledSave.press("Enter");
+      };
+      const assertExposedFocus = async (control, label) => {
+        assert.equal(await isFocused(control), true, label + " receives keyboard focus");
+        const centerIsExposed = await control.evaluate(node => {
+          const {left, top, width, height} = node.getBoundingClientRect();
+          return node.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+        });
+        assert.equal(centerIsExposed, true, label + " remains visible and unobscured at its center");
+      };
+
+      await args.fill('["compact"]');
+      await openSets();
+      await page.getByText("Stored in this browser for this task. Learning Backup excludes saved sets.", {exact: true}).waitFor({state: "visible"});
+      await saveNameWithKeyboard(longName);
+      await openSets();
+      await use.waitFor({state: "visible"});
+
+      for (const width of [320, 1440]) {
+        await page.setViewportSize({width, height: 860});
+        for (const [label, control] of [["Saved sets", trigger], ["Set name", name], ["Save set", save], ["Use", use], ["Delete", remove]]) {
+          await control.waitFor({state: "visible"});
+          const {left, right, height} = await control.boundingBox().then(box => {
+            assert.ok(box, label + " exposes a rendered control");
+            return {left: box.x, right: box.x + box.width, height: box.height};
+          });
+          assert.ok(left >= -1 && right <= width + 1 && height > 0, label + " fits inside the viewport at " + width + "px");
+        }
+        const spill = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+        assert.equal(spill, 0, "a 40-character run set does not cause page overflow at " + width + "px");
+      }
+
+      await name.focus();
+      await page.keyboard.press("Escape");
+      await name.waitFor({state: "hidden"});
+      assert.equal(await isFocused(trigger), true, "Escape closes the panel and returns focus to Saved sets");
+      await page.keyboard.press("Enter");
+      await waitForNameFocus();
+      await use.waitFor({state: "visible"});
+      await use.press("Enter");
+      await name.waitFor({state: "hidden"});
+      assert.equal(await isFocused(args), true, "keyboard Use closes the panel and focuses Arguments");
+      assert.equal(await args.inputValue(), '["compact"]');
+
+      await page.setViewportSize({width: 320, height: 568});
+      for (let number = 2; number <= 8; number += 1) {
+        const setName = "Set " + number;
+        await args.fill("[" + number + "]");
+        await openSets();
+        await saveNameWithKeyboard(setName);
+        await openSets();
+        await page.getByRole("button", {name: "Delete " + setName, exact: true}).waitFor({state: "visible"});
+      }
+      await remove.waitFor({state: "visible"});
+      const deletes = page.getByRole("button", {name: /^Delete (?:W{40}|Set [2-8])$/});
+      assert.equal(await deletes.count(), 8, "the short viewport has eight saved sets before tabbing out");
+      const lastDelete = deletes.last();
+      await lastDelete.focus();
+      assert.equal(await isFocused(lastDelete), true, "forward navigation starts at the last Delete button");
+      await page.keyboard.press("Tab");
+      await assertExposedFocus(args, "Arguments after Tab from the last Delete at 320 × 568");
+      await name.waitFor({state: "hidden"});
+
+      await openSets();
+      await name.focus();
+      assert.equal(await isFocused(name), true, "reverse navigation starts at Set name");
+      await page.keyboard.press("Shift+Tab");
+      await assertExposedFocus(trigger, "Saved sets after Shift+Tab from Set name at 320 × 568");
+      assert.deepEqual(diagnostics, {console: [], page: [], request: [], response: [],
+        catalogRequests: ["GET " + new URL("/task-catalog.v1.json", baseUrl).href]});
+    } finally {
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});

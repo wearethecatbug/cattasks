@@ -22,6 +22,9 @@ export type ContinueSelectionFocus = {
 
 type Props = React.HTMLAttributes<HTMLDivElement> & {
     readonly continueSelectionFocus: React.RefObject<ContinueSelectionFocus | null>;
+    readonly isFocusActive: boolean;
+    readonly allTasksButtonRef: React.RefObject<HTMLButtonElement | null>;
+    readonly focusToggle: React.ReactNode;
 };
 
 type RevealedHints = {taskId: string | undefined; count: number};
@@ -50,7 +53,7 @@ function getStarterSignature(starterCode: string | undefined): string | undefine
         : undefined;
 }
 
-export default function MainTaskContentPanel({className, continueSelectionFocus, ...rest}: Props) {
+export default function MainTaskContentPanel({className, continueSelectionFocus, isFocusActive, allTasksButtonRef, focusToggle, ...rest}: Props) {
     const [isMinimized, setIsMinimized] = useState(false);
     const [revealedHints, setRevealedHints] = useState<RevealedHints>({taskId: undefined, count: 0});
     const [hiddenHints, setHiddenHints] = useState<HiddenHints>({taskId: undefined, indexes: []});
@@ -59,6 +62,7 @@ export default function MainTaskContentPanel({className, continueSelectionFocus,
 
     const {
         selectedTask,
+        selectedFromFocusNavigation,
         catalogueRows,
         customTasks,
         activeContentTab,
@@ -115,24 +119,29 @@ export default function MainTaskContentPanel({className, continueSelectionFocus,
     useLayoutEffect(() => {
         const continueFocus = continueSelectionFocus.current;
         continueSelectionFocus.current = null;
-        if (!selectedTask?.id) return;
+        const panel = panelRef.current;
+        if (!selectedTask?.id || selectedFromFocusNavigation || !panel || panel.closest('[hidden], [inert]')) return;
 
         const fromContinue = continueFocus?.taskId === selectedTask.id ? continueFocus : null;
         const activeElement = document.activeElement;
+        if (!activeElement) return;
         if (fromContinue && (!fromContinue.mayMoveFocus || !fromContinue.isCurrent() ||
             (activeElement !== document.body && activeElement !== fromContinue.origin))) return;
 
-        // Announce the new reader after it renders. A Continue handoff expires on a focus move.
+        // The reader can take focus from the ordinary navigation controls or from an unfocused page.
+        if (!fromContinue && activeElement !== document.body && activeElement !== allTasksButtonRef.current) {
+            const dashboard = panel.closest('[data-cattasks-page="task"]');
+            const headerArrow = '[data-cattasks-header] button:is([aria-label="Select previous task"], [aria-label="Select next task"])';
+            if (!dashboard?.contains(activeElement) || !activeElement.matches(headerArrow)) return;
+        }
+
         const frame = requestAnimationFrame(() => {
             document.removeEventListener('focusin', cancelHandoff);
-            if (fromContinue && (!document.hasFocus() || document.activeElement !== activeElement ||
-                !fromContinue.isCurrent())) return;
-
-            // Appearance dismisses on outside focus, so leave its active keyboard interaction alone.
-            if (document.activeElement?.closest('#cattasks-theme-options, [aria-controls="cattasks-theme-options"]')) return;
+            if (!document.hasFocus() || document.activeElement !== activeElement ||
+                (fromContinue && !fromContinue.isCurrent())) return;
 
             const description = taskDescriptionPreElementRef.current;
-            if (description && !description.closest('[inert]') && description.getClientRects().length) {
+            if (description && !description.closest('[hidden], [inert]') && description.getClientRects().length) {
                 description.focus();
             } else if (fromContinue) {
                 const toggle = minimizeButtonRef.current;
@@ -147,9 +156,9 @@ export default function MainTaskContentPanel({className, continueSelectionFocus,
             document.removeEventListener('focusin', cancelHandoff);
         }
 
-        if (fromContinue) document.addEventListener('focusin', cancelHandoff);
+        document.addEventListener('focusin', cancelHandoff);
         return cancelHandoff;
-    }, [continueSelectionFocus, selectedTask?.id]);
+    }, [continueSelectionFocus, allTasksButtonRef, selectedTask?.id, selectedFromFocusNavigation]);
 
     useEffect(() => {
         setRevealedHints({taskId: selectedTask?.id, count: 0});
@@ -303,11 +312,12 @@ export default function MainTaskContentPanel({className, continueSelectionFocus,
         <div
             ref={panelRef}
             className={combineClassNames(styles.root, isMinimized && styles.min, className)}
-            data-task-collapsed={isMinimized || undefined}
+            data-task-collapsed={isMinimized && !isFocusActive || undefined}
+            hidden={isFocusActive}
             {...rest}
         >
             <div className={styles.taskDetailsContainer}>
-                {isMinimized ? (
+                {isMinimized && <div className={styles.collapsedActions}>
                     <CollapsedTaskSpine
                         ref={minimizeButtonRef}
                         controlsId="taskPanelContent"
@@ -317,7 +327,8 @@ export default function MainTaskContentPanel({className, continueSelectionFocus,
                         desktopImageName={theme === 'slaanesh' ? 'recessed-violet.png' : theme === 'tzeentch' ? 'recessed-blue.png' : undefined}
                         mobileImageName={theme === 'slaanesh' ? 'recessed-mobile-violet.png' : theme === 'tzeentch' ? 'recessed-mobile-blue.png' : undefined}
                     />
-                ) : null}
+                    {focusToggle}
+                </div>}
 
                 {!isMinimized && (
                     <div className={combineClassNames(styles.mainButtonsRow, styles.btnContainer, useKhorneTabs && styles.khorneTabBar)}
@@ -380,6 +391,7 @@ export default function MainTaskContentPanel({className, continueSelectionFocus,
                                 <path d="M10 3.5v9M7.5 5.5 5.25 8l2.25 2.5"/>
                             </svg>
                         </button>
+                        <div className={styles.readerFocusControl}>{focusToggle}</div>
                     </div>
                 )}
 

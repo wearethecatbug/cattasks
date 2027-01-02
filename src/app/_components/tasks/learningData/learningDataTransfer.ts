@@ -33,6 +33,7 @@ import {
     type LearningProgress,
     type TaskLearningRecord,
 } from '../context/taskWorkspaceState';
+import {readSavedSolutionOwner, type SavedSolutionOwner, type SolutionHistorySource} from '../practice/solutionHistory';
 
 export const MAX_LEARNING_BACKUP_BYTES = 16_777_216;
 const MAX_TASK_ENTRIES = 500;
@@ -275,10 +276,37 @@ function exportTaskIds(builtInIds: ReadonlySet<string>, custom: readonly CustomT
     return ids;
 }
 
+type ExportDestination = Destination & {readonly owner: SavedSolutionOwner | null | undefined};
+
+export class LearningBackupOwnerConflictError extends Error {
+    constructor() {
+        super('The saved copy belongs to a task from a different catalogue source. Restore access to the original task to export it.');
+        this.name = 'LearningBackupOwnerConflictError';
+    }
+}
+
+async function validateExportOwner(
+    {owner, nativeSnapshot, snapshot}: ExportDestination, source: SolutionHistorySource | undefined,
+): Promise<void> {
+    if (owner === null) return;
+    if (owner === undefined) throw new Error('Saved copy ownership could not be read.');
+
+    // A failed replacement can leave the previous native bytes. Null means there was no native copy.
+    const digest = nativeSnapshot === null ? null : await taskCodeDigest(nativeSnapshot);
+    if (digest !== owner.previousNativeDigest && digest !== owner.nextNativeDigest) {
+        throw new Error('Saved copy ownership could not be verified.');
+    }
+    // A failed first Save in an empty slot does not claim a recovery copy imported later.
+    if (digest === null && (snapshot === undefined || !owner.previousWasImported)) return;
+
+    if (source === undefined) throw new Error('The saved copy’s catalogue source is unavailable.');
+    if (source !== owner.source) throw new LearningBackupOwnerConflictError();
+}
+
 type ExportSnapshot = {
     readonly custom: readonly CustomTaskRecord[];
     readonly pointer: unknown;
-    readonly entries: readonly (readonly [string, Destination])[];
+    readonly entries: readonly (readonly [string, ExportDestination])[];
 };
 
 type ExportCapture = {readonly kind: 'captured'; readonly snapshot: ExportSnapshot} |
@@ -298,7 +326,10 @@ async function captureExport(builtInIds: ReadonlySet<string>, signal?: AbortSign
             const snapshot: ExportSnapshot = {
                 custom,
                 pointer: values.get(LAST_LEARNING_TASK_KEY),
-                entries: Array.from(required, id => [id, readDestination(id, readTaskLearningRecord(values.get(learningTaskKey(id))))] as const),
+                entries: Array.from(required, id => {
+                    const destination = readDestination(id, readTaskLearningRecord(values.get(learningTaskKey(id))));
+                    return [id, {...destination, owner: readSavedSolutionOwner(id)}] as const;
+                }),
             };
             return {kind: 'captured', snapshot};
         }, options), signal);
@@ -314,6 +345,11 @@ export async function exportLearningBackup(builtIns: readonly CatalogTask[], sig
     const captured = await captureExport(builtInIds, signal);
     signal?.throwIfAborted();
     const tasks = new Map([...captured.custom.map(task => ({...task, ordinal: 0})), ...builtIns].map(task => [task.id, task]));
+    await Promise.all(captured.entries.map(([id, dest]) => {
+        const source = builtInIds.has(id) ? 'builtin' : tasks.has(id) ? 'custom' : undefined;
+        return validateExportOwner(dest, source);
+    }));
+    signal?.throwIfAborted();
     const entries = (await Promise.all(captured.entries.map(([id, dest]) => exportEntry(id, tasks.get(id), dest))))
         .filter(entry => entry !== null);
     signal?.throwIfAborted();

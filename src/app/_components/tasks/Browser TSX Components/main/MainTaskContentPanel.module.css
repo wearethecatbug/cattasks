@@ -8,6 +8,8 @@
     color: var(--cattasks-ink);
 }
 
+.root[hidden] { display: none; }
+
 .taskDetailsContainer {
     position: relative;
     display: flex;
@@ -34,6 +36,31 @@
     background-size: var(--workspace-heading-size, auto);
     background-position: var(--workspace-heading-position, 0 0);
     background-repeat: var(--workspace-heading-repeat, repeat);
+}
+
+.readerFocusControl {
+    display: flex;
+}
+
+.khorneTabBar > .readerFocusControl {
+    border-inline-start: 1px solid var(--workspace-panel-border, var(--cattasks-border));
+}
+
+.readerFocusControl > button {
+    flex: 1 1 auto;
+    border: 0;
+    border-radius: 0;
+}
+
+.btnContainer:not(.khorneTabBar) > .readerFocusControl {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+    border-block-start: 1px solid var(--workspace-panel-border, var(--cattasks-border));
+}
+
+.btnContainer:not(.khorneTabBar) > .readerFocusControl > button {
+    flex: 0 0 auto;
+    border-inline-start: 1px solid var(--workspace-panel-border, var(--cattasks-border));
 }
 
 .btnContainer > button {
@@ -87,7 +114,8 @@
 }
 
 .khorneTabBar {
-    grid-template-columns: minmax(0, 1fr) 76px;
+    --reader-collapse-width: 76px;
+    grid-template-columns: minmax(0, 1fr) var(--reader-collapse-width) max-content;
     min-height: 48px;
     overflow: visible;
     border-color: var(--khorne-metal, #8c683a);
@@ -104,7 +132,7 @@
 }
 
 @container cattasks-workspace (max-width: 520px) {
-    .khorneTabBar { grid-template-columns: minmax(0, 1fr) 64px; }
+    .khorneTabBar { --reader-collapse-width: 64px; }
     .khorneTabBar > button { min-width: 64px; padding-inline: 3px; font-size: 12px; }
 }
 
@@ -422,6 +450,14 @@
 }
 .min .contentContainerBase { display: none; }
 
+.collapsedActions {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
 .collapsedTaskSpine {
     flex: 1 1 auto;
     height: 100%;
@@ -438,6 +474,22 @@
     }
 
     .min .taskDetailsContainer { flex: 1 1 auto; }
+
+    .collapsedActions { align-items: flex-start; }
+    .collapsedActions > .collapsedTaskSpine { flex: none; }
+
+    :global([data-khorne-workspace]) .min .taskDetailsContainer {
+        container: cattasks-collapsed-reader / inline-size;
+    }
+}
+
+/* Leave room for the authored 196px horizontal spine, Focus, and their gap. */
+@container cattasks-collapsed-reader (min-width: 248px) {
+    .collapsedActions {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: center;
+    }
 }
 
 @media (max-width: 600px) {
@@ -453,6 +505,18 @@
     .hint { padding: 14px; }
     .hintLabel { font-size: 16px; }
     .hint p { font-size: 15px; }
+}
+
+@media (max-width: 460px) {
+    .btnContainer:not(.khorneTabBar) > .buttonMinimizeBase { gap: 3px; padding-inline: 2px; }
+}
+
+/* Wide system fonts need closer spacing until the 16px labels have room. */
+@media (420px < width <= 460px) {
+    .btnContainer:not(.khorneTabBar) > button {
+        padding-inline: 2px;
+        letter-spacing: -.035em;
+    }
 }
 
 @media (max-width: 420px) {
@@ -564,7 +628,7 @@
  * the visible label yields to the existing aria-label, retaining a 44px
  * touch target and the same collapse/focus behaviour. */
 :global([data-cattasks-theme='tzeentch']) .khorneTabBar {
-    grid-template-columns: minmax(0, 1fr) 96px;
+    --reader-collapse-width: 96px;
 }
 
 :global([data-cattasks-theme='tzeentch']) .khorneTabBar > .buttonMinimizeBase {
@@ -573,7 +637,7 @@
 
 @container cattasks-workspace (max-width: 520px) {
     :global([data-cattasks-theme='tzeentch']) .khorneTabBar {
-        grid-template-columns: minmax(0, 1fr) 44px;
+        --reader-collapse-width: 44px;
     }
 
     :global([data-cattasks-theme='tzeentch']) .khorneTabBar > .buttonMinimizeBase {
@@ -614,7 +678,7 @@
 /* The compact reader treatment belongs only to the Tzeentch Industrial
  * composition. Gothic and Armor retain their existing reader geometry. */
 :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='industrial'])) .khorneTabBar {
-    grid-template-columns: minmax(0, 1fr) 44px;
+    --reader-collapse-width: 44px;
     min-height: 44px;
 }
 
@@ -710,7 +774,7 @@
 /* Armor uses the same tab semantics with a recessed metal rail rather than
  * the bright blue selected slab. */
 :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='armor'])) .khorneTabBar {
-    grid-template-columns: minmax(0, 1fr) 44px;
+    --reader-collapse-width: 44px;
     min-height: 44px;
     border-color: #65583b;
     background: linear-gradient(180deg, #252b2d, #171d1f);
@@ -884,5 +948,20 @@
 @container cattasks-workspace (max-width: 520px) {
     :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='armor'])) .khorneTabs {
         grid-template-columns: minmax(45px, .78fr) minmax(75px, 1.08fr) minmax(93px, 1.38fr);
+    }
+}
+
+@container cattasks-workspace (max-width: 340px) {
+    .readerFocusControl > button { padding-inline: 3px; }
+    .khorneTab { padding-inline: 3px; font-size: 12px; }
+    :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='industrial'])) .khorneTabs,
+    :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='armor'])) .khorneTabs {
+        grid-template-columns: minmax(44px, .78fr) minmax(64px, 1.1fr) minmax(76px, 1.36fr);
+    }
+
+    :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='industrial'])) .khorneTab,
+    :global([data-cattasks-theme='tzeentch']:has([data-v146-header][data-v146-construction='armor'])) .khorneTab {
+        padding-inline: 3px;
+        font-size: 12px;
     }
 }

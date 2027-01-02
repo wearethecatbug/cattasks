@@ -5,6 +5,7 @@ import type {TaskRunRecord} from '../../context/taskWorkspaceState';
 import styles from './TaskOutput.module.css';
 
 type OutputView = 'tests' | 'console';
+type TestArgumentAction = { readonly kind: 'available'; readonly onUse: () => void } | { readonly kind: 'over-limit' };
 
 type TaskOutputProps = {
     readonly taskId: string | undefined;
@@ -12,6 +13,7 @@ type TaskOutputProps = {
     readonly record: TaskRunRecord | undefined;
     readonly isRunning?: boolean;
     readonly launchId: string | null;
+    readonly testArgumentAction?: TestArgumentAction;
 };
 
 function hasValidCounts(record: TaskRunRecord) {
@@ -41,7 +43,7 @@ function statusText(record: TaskRunRecord | undefined, isRunning: boolean): stri
     return record.mode === 'test' ? 'Tests completed' : 'Run completed';
 }
 
-export default function TaskOutput({taskId, selectedTestCount, record, isRunning = false, launchId}: TaskOutputProps) {
+export default function TaskOutput({taskId, selectedTestCount, record, isRunning = false, launchId, testArgumentAction}: TaskOutputProps) {
     const [view, setView] = useState<OutputView>('tests');
     const [collapsed, setCollapsed] = useState(false);
     const testsRef = useRef<HTMLButtonElement>(null);
@@ -157,6 +159,14 @@ export default function TaskOutput({taskId, selectedTestCount, record, isRunning
                         <pre className={styles.message} aria-live="polite">{message}</pre>
                         {isIdle && <p className={styles.idleGuidance}>{selectedTestsGuidance}</p>}
                     </>}
+                    {failure && testArgumentAction?.kind === 'available' && (
+                        <button type="button" className={styles.replayButton} onClick={testArgumentAction.onUse}>
+                            Use test arguments
+                        </button>
+                    )}
+                    {failure && testArgumentAction?.kind === 'over-limit' && (
+                        <p className={styles.replayNote}>These test arguments exceed the Run limit.</p>
+                    )}
                     {comparison && (
                         <dl className={failure ? `${styles.runDetails} ${styles.failureDetails}` : styles.runDetails} aria-live={run ? 'polite' : undefined}>
                             <div><dt>Input</dt><dd>{comparison.inputText}</dd></div>

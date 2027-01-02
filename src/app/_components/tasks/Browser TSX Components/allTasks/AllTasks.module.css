@@ -389,7 +389,52 @@
 .filterOption:has(input:checked) { background: #e2ece1; color: #12442c; font-weight: 700; }
 .filterOption input { width: 18px; height: 18px; accent-color: #216b3b; }
 
+.practiceFilters { min-inline-size: 0; }
+.practiceFilter, .taskMark {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--cattasks-ink);
+    cursor: pointer;
+    overflow-wrap: anywhere;
+}
+.practiceFilter { min-block-size: 38px; padding-inline: 8px; border-radius: 6px; font-size: .875rem; }
+.practiceFilter:has(input:checked) { background: var(--cattasks-selected); }
+.practiceFilter input, .taskMark input {
+    flex: none;
+    inline-size: 16px;
+    block-size: 16px;
+    margin: 0;
+    accent-color: var(--cattasks-accent);
+}
+.practiceFilter:has(input:focus-visible), .taskMark:has(input:focus-visible), .practiceRetry:focus-visible {
+    outline: 2px solid var(--khorne-focus, var(--cattasks-ink));
+    outline-offset: 1px;
+}
+.practiceNote, .practiceNotice {
+    margin: 0;
+    color: var(--cattasks-ink);
+    font-size: .8125rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+.practiceNote { margin: 4px 8px 0; }
+.practiceNotice { margin: 4px 8px 8px; }
+.practiceRetry {
+    align-self: flex-start;
+    min-block-size: 44px;
+    margin: 0 8px 8px;
+    padding-inline: 10px;
+    border: 1px solid var(--cattasks-catalogue-border);
+    border-radius: 6px;
+    background: var(--cattasks-selected);
+    color: var(--cattasks-ink);
+    font: inherit;
+    cursor: pointer;
+}
+
 .taskList { display: flex; min-height: 0; flex-direction: column; overflow: hidden; padding: 16px; scroll-margin-top: 20px; }
+.taskList:focus { outline: 2px solid var(--khorne-focus, var(--cattasks-ink)); outline-offset: -2px; }
 .visuallyHidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; clip-path: inset(50%); }
 .columnHeadings, .row { display: grid; grid-template-columns: 42px minmax(0, 1fr) clamp(78px, 8.5vw, 128px) clamp(100px, 10.5vw, 156px) clamp(82px, 7.7vw, 112px); gap: 12px; align-items: center; }
 .columnHeadings { padding: 5px 14px 12px; border-bottom: 1px solid #dee6de; font-size: 1.05rem; font-weight: 800; }
@@ -407,6 +452,21 @@
 .taskDescription { min-width: 0; }
 .taskDescription h3 { margin: 0; overflow-wrap: anywhere; color: #12442c; font-size: 20px; font-weight: 800; line-height: 1.22; }
 .taskDescription p { display: -webkit-box; margin: 4px 0 0; overflow: hidden; color: #3d4540; font-size: 14px; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.reviewDifficulty { display: block; margin-block-start: 4px; color: var(--cattasks-ink); font-size: .8125rem; }
+.taskMarks { display: flex; flex-wrap: wrap; column-gap: 8px; }
+.taskMark {
+    /* Keep the full label hit area above the row-wide Open control. */
+    position: relative;
+    z-index: 4;
+    min-block-size: 28px;
+    max-inline-size: 100%;
+    padding-inline: 2px;
+    border-radius: 4px;
+    font-size: .8125rem;
+    line-height: 1.2;
+}
+.taskMark:has(input:disabled) { color: var(--cattasks-muted-ink); cursor: default; }
+.taskMark:has(input[aria-disabled='true']:enabled) { cursor: progress; }
 .topic { justify-self: start; padding: 4px 10px; border-radius: 999px; background: #e6eee4; color: #38552f; font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
 .status { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 14px; overflow-wrap: anywhere; }
 .currentMarker { justify-self: start; padding: 2px 8px; border-radius: 999px; background: #dae8d8; color: #375823; font-size: 12px; font-weight: 800; }
@@ -441,6 +501,7 @@
 .pageControls .currentPage { border-color: #f2cf9d; background: #ffdb9e; color: #6e411d; }
 
 @media (any-pointer: coarse) {
+    .practiceFilter, .taskMark { min-block-size: 44px; }
     .pageControls { flex-wrap: wrap; min-inline-size: 0; }
     .pageControls button {
         box-sizing: border-box;
@@ -1090,6 +1151,9 @@
     z-index: auto;
 }
 
+/* Let the mark labels share the row's stacking context with the Open overlay. */
+:global(.ct-controls[data-theme]) .currentRow > .taskDescription { z-index: auto; }
+
 :global(.ct-controls[data-theme]) .searchField input {
     border-color: transparent;
     background: transparent;
@@ -1408,6 +1472,30 @@
     margin: 16px 0 0;
     padding: 14px 0 0;
     background: transparent;
+}
+
+@container (min-width: 860px) {
+    :global(:is([data-cattasks-theme='khorne'], [data-cattasks-theme='nurgle'])) .filterGroup {
+        min-inline-size: 0;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1px 4px;
+        margin-block-start: 12px;
+    }
+    :global(:is([data-cattasks-theme='khorne'], [data-cattasks-theme='nurgle'])) .filterGroup legend {
+        margin-block-end: 6px;
+    }
+    :global(:is([data-cattasks-theme='khorne'], [data-cattasks-theme='nurgle'])) :is(.filterOption, .practiceFilter) {
+        gap: 6px;
+        padding-inline: 4px;
+        overflow-wrap: anywhere;
+    }
+    :global(:is([data-cattasks-theme='khorne'], [data-cattasks-theme='nurgle'])) .filterOption input {
+        flex: none;
+    }
+    :global(:is([data-cattasks-theme='khorne'], [data-cattasks-theme='nurgle'])) .practiceNote {
+        grid-column: 1 / -1;
+        margin-inline: 4px;
+    }
 }
 
 @container (max-width: 859px) {
@@ -1864,6 +1952,10 @@
     :global([data-khorne-workspace]) .taskList { padding: 8px; }
     :global([data-cattasks-theme]) .difficultyHeading,
     :global([data-khorne-workspace]) .difficultyHeading { margin: 4px 8px; }
+    :global([data-cattasks-theme]) .row {
+        padding-block: 5px;
+        row-gap: 3px;
+    }
 }
 
 /* The filter disclosure begins at the measured 840px container boundary, but
@@ -1913,6 +2005,7 @@
 
 @media (forced-colors: active) {
     :global([data-cattasks-theme]) .currentRow::after { background: Highlight; }
+    .taskList:focus, .practiceFilter:has(input:focus-visible), .taskMark:has(input:focus-visible), .practiceRetry:focus-visible { outline-color: Highlight; }
 }
 
 @container (max-width: 840px) {

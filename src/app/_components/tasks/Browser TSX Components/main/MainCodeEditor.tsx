@@ -3,12 +3,14 @@ import type {BeforeMount, Monaco, OnMount} from '@monaco-editor/react';
 import type {editor, IDisposable} from 'monaco-editor';
 import {useTaskContext} from '../../context/TaskProvider';
 import {isSameDraftVersion, type DraftStorageState} from '../../context/taskDraftStorage';
+import type {JsonValue} from '../../catalog/taskCatalog';
 import styles from './MainCodeEditor.module.css';
 import MainBtnRunCode from "@/app/_components/tasks/Browser TSX Components/main/MainBtnRunCode";
 import MainBtnTest from "@/app/_components/tasks/Browser TSX Components/main/MainBtnTest";
 import TaskOutput from "@/app/_components/tasks/Browser TSX Components/main/TaskOutput";
-import {parseTaskRunArguments, runIsolatedTask, type IsolatedTaskRequest} from "../../lib/IsolatedTaskRunner";
-import {useCallback, useEffect, useLayoutEffect, useRef, useState} from "react";
+import {isBoundedCompactJsonValue, parseTaskRunArguments, runIsolatedTask, type IsolatedTaskRequest} from "../../lib/IsolatedTaskRunner";
+import {normalizeRunArgumentSetName, readRunArgumentSets, runArgumentSetsKey, writeRunArgumentSets, type RunArgumentSet, type RunArgumentSetChange, type RunArgumentSets} from '../../practice/runArgumentSets';
+import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from "react";
 import {useCatTasksTheme} from '../taskDashboard/CatTasksTheme';
 import {defineCatTasksThemes, getMonacoThemeName} from './monacoTheme';
 import {SavedSolutionToolbar} from './MainTaskSavedSolution';
@@ -28,6 +30,24 @@ type PendingFocusRestore = {button: HTMLButtonElement; taskId: string};
 type PendingRunFocusRestore = PendingFocusRestore & {retryRequestId?: string};
 type MountedSolutionEditor = {instance: editor.IStandaloneCodeEditor; monaco: Monaco};
 
+function serializeReplayValue(value: JsonValue): string {
+    // JSON.stringify normalizes negative zero, but Run's JSON parser preserves it.
+    if (Object.is(value, -0)) return '-0';
+    if (Array.isArray(value)) return `[${value.map(serializeReplayValue).join(',')}]`;
+    if (value !== null && typeof value === 'object') {
+        const entries = Object.entries(value).map(([key, child]) => `${JSON.stringify(key)}:${serializeReplayValue(child)}`);
+        return `{${entries.join(',')}}`;
+    }
+    return JSON.stringify(value);
+}
+
+function serializeTestArguments(args: readonly JsonValue[]): string | null {
+    if (!isBoundedCompactJsonValue(args)) return null;
+    const text = serializeReplayValue(args);
+    // Check the final input length with any preserved negative-zero spelling.
+    return parseTaskRunArguments(text).ok ? text : null;
+}
+
 function getDraftStatus(storage: DraftStorageState, conflicts: boolean): string {
     switch (storage.kind) {
         case 'saving':
@@ -43,11 +63,206 @@ function getDraftStatus(storage: DraftStorageState, conflicts: boolean): string 
     }
 }
 
+type SavedRunSetsProps = {
+    readonly storageKey: string;
+    readonly argumentsText: string;
+    readonly onUse: (text: string) => void;
+    readonly onInvalidArguments: (message: string) => void;
+};
+
+type RunSetWrite = {
+    readonly revision: string | null;
+    readonly change: RunArgumentSetChange;
+};
+
+type RunSetFeedback =
+    | {readonly kind: 'name' | 'error' | 'status' | 'retry-read'; readonly message: string}
+    | {readonly kind: 'retry-write'; readonly message: string; readonly write: RunSetWrite};
+
+function SavedRunSets({storageKey, argumentsText, onUse, onInvalidArguments}: SavedRunSetsProps) {
+    const panelId = useId();
+    const trigger = useRef<HTMLButtonElement>(null);
+    const triggerPointerStartedOpen = useRef(false);
+    const panel = useRef<HTMLDivElement>(null);
+    const nameInput = useRef<HTMLInputElement>(null);
+    const retryButton = useRef<HTMLButtonElement>(null);
+    const pendingWrite = useRef<AbortController | null>(null);
+    const [snapshot, setSnapshot] = useState<RunArgumentSets | null>(null);
+    const [nameText, setNameText] = useState('');
+    const [feedback, setFeedback] = useState<RunSetFeedback | null>(null);
+    const [isWriting, setIsWriting] = useState(false);
+
+    const updateSnapshot = useCallback((next: RunArgumentSets) => {
+        const row = document.activeElement?.closest<HTMLElement>('[data-run-argument-set]');
+        // Move focus before the refresh removes the active row.
+        if (row && panel.current?.contains(row) && !next.sets.some(set => set.name === row.dataset.runArgumentSet)) {
+            nameInput.current?.focus();
+        }
+        setSnapshot(next);
+    }, []);
+
+    const refresh = useCallback(() => {
+        const latest = readRunArgumentSets(storageKey);
+        if (latest.kind === 'ready') {
+            updateSnapshot(latest.snapshot);
+            setFeedback(current => current?.kind === 'retry-read' ? null : current);
+            return latest.snapshot;
+        }
+        setFeedback({kind: 'retry-read', message: latest.message});
+        return null;
+    }, [storageKey, updateSnapshot]);
+
+    useLayoutEffect(() => () => pendingWrite.current?.abort(), []);
+    useEffect(() => {
+        const dismissOnOutsideFocus = (event: FocusEvent) => {
+            const popover = panel.current;
+            const target = event.target;
+            if (!popover?.matches(':popover-open') || !(target instanceof Element) ||
+                !target.isConnected || target === document.body || target === document.documentElement || popover.contains(target)) return;
+            popover.hidePopover();
+        };
+        document.addEventListener('focusin', dismissOnOutsideFocus, true);
+        return () => document.removeEventListener('focusin', dismissOnOutsideFocus, true);
+    }, []);
+    useEffect(() => {
+        const handleStorage = (event: StorageEvent) => {
+            if ((event.key === storageKey || event.key === null) && panel.current?.matches(':popover-open')) refresh();
+        };
+        window.addEventListener('storage', handleStorage);
+        return () => window.removeEventListener('storage', handleStorage);
+    }, [refresh, storageKey]);
+
+    const write = async (attempt: RunSetWrite) => {
+        if (pendingWrite.current) return;
+        const controller = new AbortController();
+        pendingWrite.current = controller;
+        setIsWriting(true);
+        const result = await writeRunArgumentSets(storageKey, attempt.revision, attempt.change, controller.signal);
+        if (controller.signal.aborted) return;
+        pendingWrite.current = null;
+        setIsWriting(false);
+
+        if ('message' in result) {
+            if (result.kind === 'unavailable') {
+                setFeedback({kind: 'retry-write', message: result.message, write: attempt});
+            } else {
+                if (document.activeElement === retryButton.current) nameInput.current?.focus();
+                setFeedback({kind: 'error', message: result.message});
+            }
+            return;
+        }
+        if (document.activeElement === retryButton.current) nameInput.current?.focus();
+        // A peer may have committed again after our lock was released.
+        updateSnapshot(result.snapshot);
+        if (result.kind === 'changed') {
+            setFeedback({kind: 'error', message: 'Saved sets changed in another tab. Review the list and try again.'});
+        } else {
+            const messages = {saved: 'Set saved.', deleted: 'Set deleted.', unchanged: 'Set already saved.'};
+            setFeedback({kind: 'status', message: messages[result.kind]});
+        }
+        refresh();
+    };
+
+    const save = () => {
+        if (!snapshot || pendingWrite.current) return;
+        const name = normalizeRunArgumentSetName(nameText);
+        if (!name) {
+            setFeedback({kind: 'name', message: 'Enter a set name of 1–40 characters on one line.'});
+            nameInput.current?.focus();
+            return;
+        }
+        const parsed = parseTaskRunArguments(argumentsText);
+        if (!parsed.ok) {
+            setFeedback(null);
+            panel.current?.hidePopover();
+            onInvalidArguments(parsed.message);
+            return;
+        }
+        const existing = snapshot.sets.find(set => set.name === name);
+        if (existing && existing.argumentsText !== argumentsText && !window.confirm(`Replace the saved set “${name}”?`)) return;
+        void write({revision: snapshot.revision, change: {kind: 'save', set: {name, argumentsText}}});
+    };
+
+    const handleUseSet = (set: RunArgumentSet) => {
+        const latest = refresh();
+        if (!latest) return;
+        if (!latest.sets.some(candidate => candidate.name === set.name && candidate.argumentsText === set.argumentsText)) {
+            setFeedback({kind: 'error', message: 'This saved set changed. Choose from the refreshed list.'});
+            return;
+        }
+        panel.current?.hidePopover();
+        onUse(set.argumentsText);
+    };
+
+    const remove = (name: string) => {
+        if (!snapshot || pendingWrite.current || !window.confirm(`Delete the saved set “${name}”?`)) return;
+        void write({revision: snapshot.revision, change: {kind: 'delete', name}});
+    };
+
+    // Retry uses the original payload and revision. Editing a save requires a fresh action.
+    const retryWrite = feedback?.kind === 'retry-write' ? feedback.write : null;
+    const canRetryWrite = retryWrite?.change.kind === 'delete' || (retryWrite?.change.kind === 'save' &&
+        retryWrite.change.set.name === normalizeRunArgumentSetName(nameText) && retryWrite.change.set.argumentsText === argumentsText);
+    const nameInvalid = feedback?.kind === 'name';
+
+    return <>
+        <button type="button" ref={trigger} className={styles.savedSetsTrigger} popoverTarget={panelId} aria-haspopup="dialog"
+                onPointerDown={() => { triggerPointerStartedOpen.current = panel.current?.matches(':popover-open') ?? false; }}
+                onClick={event => {
+                    // Pointer focus can dismiss the open panel before this button's native click would toggle it.
+                    if (event.detail > 0 && triggerPointerStartedOpen.current && !panel.current?.matches(':popover-open')) event.preventDefault();
+                    triggerPointerStartedOpen.current = false;
+                }}>Saved sets</button>
+        <div id={panelId} ref={panel} className={styles.savedSetsPanel} popover="auto" role="dialog" aria-labelledby={`${panelId}-title`}
+             onToggle={event => {
+                 if (event.newState !== 'open' || !event.currentTarget.matches(':popover-open')) return;
+                 refresh();
+                 nameInput.current?.focus({preventScroll: true});
+             }} onKeyDown={event => {
+                 if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
+                 event.preventDefault();
+                 event.currentTarget.hidePopover();
+                 trigger.current?.focus({preventScroll: true});
+             }}>
+            <h3 id={`${panelId}-title`}>Saved sets</h3>
+            <p>Stored in this browser for this task. Learning Backup excludes saved sets.</p>
+            <form className={styles.savedSetForm} aria-busy={isWriting} onSubmit={event => { event.preventDefault(); save(); }}>
+                <label htmlFor={`${panelId}-name`}>Set name</label>
+                <input id={`${panelId}-name`} ref={nameInput} type="text" value={nameText} spellCheck={false}
+                       aria-invalid={nameInvalid || undefined} aria-describedby={nameInvalid ? `${panelId}-feedback` : undefined}
+                       onChange={event => {
+                           setNameText(event.target.value);
+                           if (nameInvalid) setFeedback(null);
+                       }}/>
+                <button type="submit" aria-disabled={isWriting || !snapshot}>Save set</button>
+            </form>
+            {feedback && <p id={`${panelId}-feedback`} role={feedback.kind === 'status' ? 'status' : 'alert'}>{feedback.message}</p>}
+            {(feedback?.kind === 'retry-read' || canRetryWrite) &&
+                <button type="button" ref={retryButton} aria-disabled={isWriting} onClick={() => {
+                    if (pendingWrite.current) return;
+                    if (retryWrite) void write(retryWrite);
+                    else if (refresh()) nameInput.current?.focus();
+                }}>Retry</button>}
+            {snapshot && (snapshot.sets.length ? <ul className={styles.savedSetsList}>
+                {snapshot.sets.map(set => <li key={set.name} data-run-argument-set={set.name}>
+                    <span dir="auto">{set.name}</span>
+                    <div className={styles.savedSetActions}>
+                        <button type="button" aria-label={`Use ${set.name}`} onClick={() => handleUseSet(set)}>Use</button>
+                        <button type="button" aria-label={`Delete ${set.name}`} aria-disabled={isWriting} onClick={() => remove(set.name)}>Delete</button>
+                    </div>
+                </li>)}
+            </ul> : <p>No saved sets for this task.</p>)}
+        </div>
+    </>;
+}
+
 export default function MainCodeEditor({className}: MainCodeEditorProps) {
     const {theme} = useCatTasksTheme();
     const {
         selectedTask,
         selectedWorkspace,
+        selectedTestReplay,
+        isCurrentTestReplay,
         setSelectedDraft,
         beginSelectedRun,
         cancelRun,
@@ -62,6 +277,7 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
         progressIssue,
         retryProgress,
         tasks,
+        customTasks,
     } = useTaskContext();
     const activeAbortController = useRef<AbortController | null>(null);
     const activeTaskId = useRef<string | null>(null);
@@ -85,6 +301,11 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
     const [argumentsError, setArgumentsError] = useState<string | null>(null);
     const [cursorPosition, setCursorPosition] = useState<{lineNumber: number; column: number} | null>(null);
     const defaultArgumentsText = JSON.stringify(selectedTask?.tests[0]?.args ?? []);
+    const testArgumentsText = useMemo(() => selectedTestReplay ? serializeTestArguments(selectedTestReplay.args) : null, [selectedTestReplay]);
+    const customTask = selectedTask && customTasks.find(task => task.id === selectedTask.id);
+    // The provider adds the custom ordinal with a shallow copy, retaining the validated tests array.
+    const savedSetsKey = selectedTask && (!customTask || customTask.tests === selectedTask.tests)
+        ? runArgumentSetsKey(customTask ? 'custom' : 'builtin', selectedTask.id) : null;
 
     const abortActiveRun = useCallback((expectedTaskId?: string) => {
         if (expectedTaskId !== undefined && expectedTaskId !== activeTaskId.current) return;
@@ -174,7 +395,7 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
             setOutputLaunchId(request.requestId);
             setPendingAction({taskId: token.taskId, mode: request.mode, running: true});
             const result = await runIsolatedTask(request, controller.signal);
-            if (mounted.current && !controller.signal.aborted) completeRun(token, result);
+            if (mounted.current && !controller.signal.aborted) completeRun(token, result, request);
         } finally {
             if (focusRestore?.retryRequestId) document.removeEventListener('focusin', releaseRetryFocus, true);
             // A superseded request must not clear the newer action's pending state.
@@ -206,6 +427,16 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
         if (preparingDraftLineEnding.current) return;
         const safeEditorValue = editorValue ?? '';
         if (selectedTask && setSelectedDraft(safeEditorValue, selectedTask.id)) abortActiveRun(selectedTask.id);
+    };
+    const applyArgumentsText = (text: string) => {
+        setArgumentsText(text);
+        setArgumentsError(null);
+        argumentsInput.current?.focus();
+    };
+    const useTestArguments = () => {
+        if (testArgumentsText === null || !selectedTestReplay || activeAbortController.current ||
+            !isCurrentTestReplay(selectedTestReplay)) return;
+        applyArgumentsText(testArgumentsText);
     };
     const runWithArguments = useCallback(async (focusOrigin?: HTMLButtonElement): Promise<boolean> => {
         if (!selectedTask || !selectedWorkspace) return false;
@@ -410,7 +641,15 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
                 )}
                 <div className={styles.runBar}>
                     <div className={styles.argumentsField}>
-                        <label htmlFor="task-run-arguments">Arguments <span>JSON array</span></label>
+                        <div className={styles.argumentsHeader}>
+                            <label htmlFor="task-run-arguments">Arguments <span>JSON array</span></label>
+                            {savedSetsKey ? <SavedRunSets key={savedSetsKey} storageKey={savedSetsKey} argumentsText={argumentsText}
+                                                         onUse={applyArgumentsText} onInvalidArguments={message => {
+                                                             setArgumentsError(message);
+                                                             argumentsInput.current?.focus();
+                                                         }}/>
+                                : selectedTask && <button type="button" className={styles.savedSetsTrigger} disabled>Saved sets unavailable</button>}
+                        </div>
                         <input ref={argumentsInput} id="task-run-arguments" type="text" value={argumentsText} onChange={(event) => { setArgumentsText(event.target.value); if (argumentsError) setArgumentsError(null); }} aria-invalid={argumentsError ? true : undefined} aria-describedby={argumentsError ? 'task-run-arguments-error' : undefined} spellCheck={false}/>
                         {argumentsError && <p id="task-run-arguments-error" className={styles.argumentsError} role="alert">{argumentsError}</p>}
                     </div>
@@ -420,7 +659,16 @@ export default function MainCodeEditor({className}: MainCodeEditorProps) {
                     </div>
                 </div>
             </section>
-            <TaskOutput taskId={selectedTask?.id} selectedTestCount={selectedTask?.tests.length} record={selectedWorkspace?.result} isRunning={Boolean(pendingAction?.running && selectedTask && pendingAction.taskId === selectedTask.id)} launchId={outputLaunchId}/>
+            <TaskOutput
+                taskId={selectedTask?.id}
+                selectedTestCount={selectedTask?.tests.length}
+                record={selectedWorkspace?.result}
+                isRunning={Boolean(pendingAction?.running && selectedTask && pendingAction.taskId === selectedTask.id)}
+                launchId={outputLaunchId}
+                testArgumentAction={selectedTestReplay && !pendingAction ? (
+                    testArgumentsText === null ? {kind: 'over-limit'} : {kind: 'available', onUse: useTestArguments}
+                ) : undefined}
+            />
         </div>
     );
 }

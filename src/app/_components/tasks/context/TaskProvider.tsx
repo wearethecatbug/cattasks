@@ -12,6 +12,7 @@ import {
     clearTaskSelection,
     completeTaskRun,
     createTaskWorkspaceState,
+    getCurrentTestReplay,
     hasMeaningfulTaskDraft,
     hydrateTaskDraft,
     isFullTestPass,
@@ -25,12 +26,13 @@ import {
     type ContentTab,
     type TaskRunRecord,
     type TaskRunToken,
+    type TaskTestReplay,
     type TaskWorkspace,
     type TaskWorkspaceState,
     selectTask as selectTaskState,
     setTaskDraft as setTaskDraftState,
 } from './taskWorkspaceState';
-import type {IsolatedTaskResult} from '../lib/IsolatedTaskRunner';
+import type {IsolatedTaskRequest, IsolatedTaskResult} from '../lib/IsolatedTaskRunner';
 import {exportLearningBackup, previewLearningRestore, restoreLearningBackup, type LearningBackupExport, type LearningBackupPayload, type LearningRestorePreview} from '../learningData/learningDataTransfer';
 import {
     getTaskDraftOwner,
@@ -106,13 +108,22 @@ type CatalogueRows = {
 
 type LearningChange = {readonly kind: 'task'; readonly id: string} | {readonly kind: 'pointer' | 'restore'};
 type TaskSelectionCommit = (isCurrent: () => boolean) => void;
+type TaskSelectionOptions = {
+    readonly beforeCommit?: TaskSelectionCommit;
+    readonly fromFocusNavigation?: boolean;
+};
+
+export type TaskNavigationDirection = 'previous' | 'next';
 
 type TaskNavigation = {
     tasks: readonly CatalogTask[];
     catalogError: Error | null;
     selectedTask: CatalogTask | null;
+    selectedFromFocusNavigation: boolean;
+    hasPendingSelection: boolean;
     selectPreviousTask: () => void;
     selectNextTask: () => void;
+    selectFocusAdjacentTask: (direction: TaskNavigationDirection) => void;
     previousTaskDisabled: boolean;
     nextTaskDisabled: boolean;
 };
@@ -145,6 +156,8 @@ type CustomTaskManagement = {
 type TaskContextValue = TaskNavigation & TaskCatalogue & LearningBackup & CustomTaskManagement & {
     selectedId: string | null;
     selectedWorkspace: TaskWorkspace | null;
+    selectedTestReplay: TaskTestReplay | undefined;
+    isCurrentTestReplay: (replay: TaskTestReplay) => boolean;
     activeContentTab: ContentTab;
     selectContentTab: (tab: ContentTab) => void;
     setSelectedDraft: (draft: string, taskId?: string) => boolean;
@@ -155,7 +168,7 @@ type TaskContextValue = TaskNavigation & TaskCatalogue & LearningBackup & Custom
     selectDraftVersion: (version: TaskDraftVersion) => boolean;
     beginSelectedRun: (mode: TaskRunRecord['mode'], requestId: string, code: string, abort: () => void) => Promise<TaskRunToken | null>;
     cancelRun: (token?: TaskRunToken) => void;
-    completeRun: (token: TaskRunToken, result: IsolatedTaskResult) => void;
+    completeRun: (token: TaskRunToken, result: IsolatedTaskResult, request: IsolatedTaskRequest) => void;
     continueTask: CatalogTask | null;
     pointerSessionOnly: boolean;
     progressIssue: ProgressIssue | null;
@@ -255,6 +268,7 @@ function updateLearningProgress(
 export function TaskProvider({children}: { children: React.ReactNode }) {
     const {tasks, error: catalogError, retry: retryCatalog} = useTasksArr();
     const [workspaceState, setWorkspaceState] = useState<TaskWorkspaceState>(createTaskWorkspaceState);
+    const [focusSelectionGeneration, setFocusSelectionGeneration] = useState<number | null>(null);
     const [draftViews, setDraftViews] = useState<ReadonlyMap<string, TaskDraftView>>(new Map());
     const savedDraftProgress = useRef(new Set<string>());
     const durableViews = useRef(new Map<string, DurableTaskView>());
@@ -311,6 +325,14 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
     const selectedWorkspace = selectedTask
         ? workspaceState.workspaces.get(selectedTask.id) ?? {draft: selectedTask.starterCode, draftGeneration: 0, runGeneration: 0}
         : null;
+    const selectedTestReplay = selectedTask && pendingSelectionId === null
+        ? getCurrentTestReplay(workspaceState, selectedTask) : undefined;
+    // Recheck live state because a rendered action can outlive its result.
+    const isCurrentTestReplay = useCallback((replay: TaskTestReplay) => {
+        const state = workspaceStateRef.current;
+        const task = catalogueTask(catalogueRef.current, state.selectedId);
+        return Boolean(task && pendingSelectionIdRef.current === null && getCurrentTestReplay(state, task) === replay);
+    }, []);
     const selectedDraftView = (selectedTask && draftViews.get(selectedTask.id)) || EMPTY_DRAFT_VIEW;
     const continueTask = lastTaskId && lastTaskId !== workspaceState.selectedId &&
         (builtInIds.has(lastTaskId) || customStorageReady) ? catalogueTask(catalogue, lastTaskId) ?? null : null;
@@ -724,7 +746,7 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
             });
     }, [enqueueStorageOperation, publishLearningChange]);
 
-    const openTask = useCallback(async (id: string, explicit: boolean, beforeCommit?: TaskSelectionCommit) => {
+    const openTask = useCallback(async (id: string, explicit: boolean, options?: TaskSelectionOptions) => {
         const task = catalogueTask(catalogueRef.current, id);
         if (!task) return;
         const request = ++selectionRequest.current;
@@ -778,7 +800,9 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
             });
         }
         // A later foreign save is available through recovery after the first visit.
-        beforeCommit?.(() => request === selectionRequest.current);
+        options?.beforeCommit?.(() => request === selectionRequest.current);
+        // Only the committed selection carries its Focus origin through a mode change.
+        if (options?.fromFocusNavigation) setFocusSelectionGeneration(selection.selectionGeneration);
         commitState(!known && restored.kind === 'found'
             ? hydrateTaskDraft(selection, task.id, task.starterCode, restored.draft)
             : selection);
@@ -788,7 +812,7 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
     }, [commitState, publishCatalogueRows, refreshDraft, rememberLastTask, revokeTest, updatePendingSelection]);
 
     const selectTask = useCallback((id: string, beforeCommit?: TaskSelectionCommit) => {
-        void openTask(id, true, beforeCommit);
+        void openTask(id, true, {beforeCommit});
     }, [openTask]);
 
     useEffect(() => {
@@ -802,13 +826,15 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         if (pendingId !== null && !catalogue.positionById.has(pendingId)) cancelSelectionRequest();
     }, [catalogue, cancelSelectionRequest]);
 
-    const selectAdjacentTask = useCallback((direction: 'previous' | 'next') => {
+    const selectAdjacentTask = useCallback((direction: TaskNavigationDirection, options?: TaskSelectionOptions) => {
         // Another activation can arrive before React commits the pending button states.
         const adjacent = adjacentTasks(catalogueRef.current, workspaceStateRef.current.selectedId, pendingSelectionIdRef.current)[direction];
-        if (adjacent) selectTask(adjacent.id);
-    }, [selectTask]);
+        if (adjacent) void openTask(adjacent.id, true, options);
+    }, [openTask]);
     const selectPreviousTask = useCallback(() => selectAdjacentTask('previous'), [selectAdjacentTask]);
     const selectNextTask = useCallback(() => selectAdjacentTask('next'), [selectAdjacentTask]);
+    const selectFocusAdjacentTask = useCallback((direction: TaskNavigationDirection) =>
+        selectAdjacentTask(direction, {fromFocusNavigation: true}), [selectAdjacentTask]);
     const navigation = useMemo(() => adjacentTasks(catalogue, workspaceState.selectedId, pendingSelectionId),
         [catalogue, workspaceState.selectedId, pendingSelectionId]);
 
@@ -1157,11 +1183,15 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         return outcome;
     }, [publishLearningChange, readyBuiltIns]);
 
-    const completeRun = useCallback((token: TaskRunToken, result: IsolatedTaskResult) => {
+    const completeRun = useCallback((token: TaskRunToken, result: IsolatedTaskResult, request: IsolatedTaskRequest) => {
         const attempt = activeTest.current;
         if (token.mode === 'test' && (!attempt || attempt.token !== token || result.requestId !== attempt.id)) return;
         const current = workspaceStateRef.current;
-        const next = completeTaskRun(current, token, result);
+        // Only a request matching the active test's definitions and options can supply replay arguments.
+        const tests = token.mode === 'test' && attempt && request.mode === 'test' && request.requestId === attempt.id &&
+            request.tests === attempt.task.tests && request.entryPoint === attempt.task.entryPoint &&
+            request.preserveInput === attempt.task.preserveInput ? request.tests : undefined;
+        const next = completeTaskRun(current, token, result, tests);
         if (next === current) return;
         commitState(next);
         publishCatalogueRows([token.taskId]);
@@ -1193,15 +1223,20 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         void persistPractice(taskId);
     }, [persistDraft, persistPractice, progressIssue]);
 
+    const selectedFromFocusNavigation = workspaceState.selectionGeneration === focusSelectionGeneration;
+    const hasPendingSelection = pendingSelectionId !== null;
     const navigationValue = useMemo<TaskNavigation>(() => ({
         tasks: allTasks,
         catalogError,
         selectedTask,
+        selectedFromFocusNavigation,
+        hasPendingSelection,
         selectPreviousTask,
         selectNextTask,
+        selectFocusAdjacentTask,
         previousTaskDisabled: !navigation.previous,
         nextTaskDisabled: !navigation.next,
-    }), [allTasks, catalogError, navigation, selectNextTask, selectPreviousTask, selectedTask]);
+    }), [allTasks, catalogError, hasPendingSelection, navigation, selectedFromFocusNavigation, selectFocusAdjacentTask, selectNextTask, selectPreviousTask, selectedTask]);
     const catalogueValue = useMemo<TaskCatalogue>(() => ({
         catalogueRows, catalogError, retryCatalog, selectTask, customTasks,
     }), [catalogueRows, catalogError, customTasks, retryCatalog, selectTask]);
@@ -1223,6 +1258,8 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
         ...learningBackup,
         selectedId,
         selectedWorkspace,
+        selectedTestReplay,
+        isCurrentTestReplay,
         activeContentTab: workspaceState.activeContentTab,
         selectContentTab,
         setSelectedDraft,

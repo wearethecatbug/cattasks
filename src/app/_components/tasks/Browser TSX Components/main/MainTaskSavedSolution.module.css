@@ -26,6 +26,7 @@
 .explanation { margin-bottom: 12px; color: var(--cattasks-muted-ink); }
 .status { min-height: 24px; margin-top: 12px; color: var(--cattasks-accent); }
 .error { margin-top: 12px; color: #8a4938; }
+.saveFailureDetail { margin: 3px 0 0; font: 400 14px/1.45 system-ui, sans-serif; }
 
 .code {
     max-height: 260px;
@@ -53,6 +54,53 @@
     --action-hover-bottom: #edf4e9;
     --action-border: #b7c2af;
     --action-hover-border: #78946f;
+}
+
+.history {
+    display: grid;
+    flex: 0 0 auto;
+    gap: 12px;
+    min-width: 0;
+    margin-top: 22px;
+    padding-top: 18px;
+    border-top: 1px solid var(--cattasks-border);
+}
+.history h3, .history h4, .history p { margin: 0; }
+.history h3 { font: 700 18px/1.3 system-ui, sans-serif; }
+.history h4, .history label { font: 600 15px/1.35 system-ui, sans-serif; }
+.history p { font: 400 14px/1.45 system-ui, sans-serif; }
+.history .actions { margin-top: 0; }
+.panel .history .action { flex-basis: auto; white-space: normal; }
+.historyPicker, .historyPreview { display: grid; align-content: start; gap: 6px; min-width: 0; }
+.historyPicker select {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 340px;
+    min-height: 44px;
+    padding: 6px 8px;
+    border: 1px solid var(--cattasks-border);
+    border-radius: 8px;
+    background: var(--cattasks-editor, var(--cattasks-panel));
+    color: var(--cattasks-ink);
+    font: 400 14px/1.4 system-ui, sans-serif;
+}
+.historyPicker select:focus-visible, .history h3:focus-visible {
+    outline: 2px solid var(--cattasks-accent);
+    outline-offset: 2px;
+}
+.historyComparison {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+    gap: 12px;
+    min-width: 0;
+}
+.historyPreview .code { min-height: 52px; }
+.historyChange {
+    background: var(--cattasks-selected);
+    color: inherit;
+    text-decoration: underline;
+    text-decoration-color: var(--cattasks-accent);
+    text-underline-offset: 3px;
 }
 
 .toolbar {
@@ -92,9 +140,9 @@
     margin-top: 0;
 }
 
-:global([data-cattasks-theme='dark']) .toolbar .error,
-:global([data-cattasks-theme='slaanesh']) .toolbar .error,
-:global([data-cattasks-theme='tzeentch']) .toolbar .error {
+:global([data-cattasks-theme='dark']) :is(.toolbar, .panel) .error,
+:global([data-cattasks-theme='slaanesh']) :is(.toolbar, .panel) .error,
+:global([data-cattasks-theme='tzeentch']) :is(.toolbar, .panel) .error {
     color: var(--cattasks-ink);
 }
 @media (max-width: 600px) {
