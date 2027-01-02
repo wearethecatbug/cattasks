@@ -6,7 +6,7 @@ import {savedSolutionStorageKey, withTaskDraftLocks} from '../../context/taskDra
 import {readTaskLearningRecord, taskCodeDigest} from '../../context/taskWorkspaceState';
 import {accessLearningData, learningTaskKey} from '../../customTasks/customTaskStorage';
 import {
-    archiveSolutionVersion, deleteSolutionVersion, readSavedSolutionOwner, readSolutionHistory, savedSolutionOwnerStorageKey,
+    archiveSolutionVersion, deleteSolutionVersion, MAX_SOLUTION_CODE_LENGTH, readSavedSolutionOwner, readSolutionHistory, savedSolutionOwnerStorageKey,
     solutionHistoryStorageKey, writeSavedSolutionOwner, type SolutionHistoryRead, type SolutionHistorySource, type SolutionVersion,
 } from '../../practice/solutionHistory';
 import SolutionHistoryCompare, {type HistoryRestoreResult} from './SolutionHistoryCompare';
@@ -35,7 +35,7 @@ type SavedSolutionState = {
 
 type SavedSolutionActionSource = 'toolbar' | 'panel';
 type ReadFailure = 'storage' | 'different-owner' | 'unverified-owner';
-type SaveFailure = 'copy' | 'history' | 'full' | 'oversized' | 'copy-after-archive';
+type SaveFailure = 'copy' | 'history' | 'full' | 'oversized' | 'draft-too-long' | 'copy-after-archive';
 
 type SavedSolutionRead =
     | {readonly kind: 'copy'; readonly code: string; readonly native: boolean; readonly ownerDigest?: string}
@@ -57,6 +57,7 @@ const SAVE_FAILURE_DETAILS: Record<Exclude<SaveFailure, 'copy'>, string> = {
     history: 'The previous copy could not be added to version history. Your saved copy is unchanged.',
     full: 'Version history is full. Delete a previous version in My solution before saving again.',
     oversized: 'The previous copy is too large for version history. Your saved copy is unchanged.',
+    'draft-too-long': `Shorten your code to ${MAX_SOLUTION_CODE_LENGTH.toLocaleString('en-US')} UTF-16 code units or fewer to save it.`,
     'copy-after-archive': 'The previous copy is in version history, but the saved copy could not be replaced. You can retry Save.',
 };
 
@@ -193,6 +194,11 @@ export function SavedSolutionProvider({children}: ProviderProps) {
             setSaveStatusVersion(null);
             setOutcomeSource(source);
         };
+
+        if (draft.length > MAX_SOLUTION_CODE_LENGTH) {
+            reportFailure('draft-too-long');
+            return;
+        }
 
         // Ask about the loaded copy during the click, including origin confirmation for equal text.
         const replacingLoadedCopy = loadedCopy.kind === 'copy' && loadedCopy.code !== draft;
@@ -368,7 +374,7 @@ function SavedSolutionFeedback({source, className}: SavedSolutionFeedbackProps) 
     const showsReadError = readFailure !== null && source === readErrorSource;
     const showsSaveError = readFailure === null && saveFailure !== null && ownsOutcome;
     const failureDetail = showsSaveError && saveFailure !== 'copy' ? SAVE_FAILURE_DETAILS[saveFailure] : null;
-    const limitRefusal = saveFailure === 'full' || saveFailure === 'oversized';
+    const limitRefusal = saveFailure === 'full' || saveFailure === 'oversized' || saveFailure === 'draft-too-long';
 
     return <>
         <p className={`${styles.status} ${className ?? ''}`} role="status" aria-live="polite" aria-atomic="true">

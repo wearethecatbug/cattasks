@@ -788,6 +788,67 @@ test("CatTasks solution history enforces the inclusive UTF-16 limit without trun
   assertClean();
 });
 
+for (const [scenario, prior] of [["without a saved copy", null], ["with an existing saved copy", draft("prior manual copy")]]) {
+  test(`CatTasks solution history incoming Save refuses 200001 UTF-16 units ${scenario}`, {timeout: 65_000}, async t => {
+    const boundary = "//" + "🐈".repeat(99_999);
+    const beyond = boundary + "x";
+    assert.equal(boundary.length, 200_000);
+    assert.equal(beyond.length, 200_001);
+
+    const {context, assertClean} = await fixture(t);
+    if (prior !== null) await seedFromPeer(context, [[savedKey(first), prior]]);
+    const page = await openApp(context);
+    await edit(page, starter, beyond);
+    await page.getByRole("status", {name: "Draft autosave status", exact: true})
+      .filter({hasText: "Draft kept in this tab"}).waitFor(wait);
+    await openPanel(page);
+    assert.equal(await manualCopy(page, first), prior, "the saved-copy slot starts in the intended state");
+    await emptyHistory(page);
+
+    const saveCurrent = button(savedPanel(page), "Save current code");
+    const success = page.getByRole("status").filter({hasText: "Solution saved."});
+    const sizeRefusal = page.getByRole("alert")
+      .filter({hasText: /200[,.\s]?000|too (?:long|large)|(?:size|length|character).*(?:limit|maximum)|(?:limit|maximum).*(?:size|length|character)/i});
+    assert.equal(await sizeRefusal.isVisible(), false, "no size refusal predates the Save attempt");
+    assert.equal(await success.isVisible(), false, "no Save success predates the Save attempt");
+    const before = await localState(page);
+    const acknowledgeReplacement = async dialog => { await dialog.accept(); };
+    page.on("dialog", acknowledgeReplacement);
+    try {
+      await saveCurrent.click();
+      await sizeRefusal.or(success).first().waitFor(wait);
+    } finally {
+      page.off("dialog", acknowledgeReplacement);
+    }
+    assert.equal(await success.isVisible(), false, "over-limit Save must not report success");
+    assert.equal(await sizeRefusal.isVisible(), true, "over-limit Save gives a visible explanation of the size limit");
+    await editorHas(page, beyond);
+    await emptyHistory(page);
+    if (prior === null) {
+      assert.equal(await savedCode(page).isVisible(), false, "the refusal leaves the saved-copy slot empty");
+    } else {
+      await expectCode(savedCode(page), prior, "the refusal preserves the exact visible saved copy");
+    }
+    assert.deepEqual(await localState(page), before, "the refusal leaves durable browser storage unchanged");
+
+    await edit(page, beyond, boundary);
+    if (prior === null) {
+      await saveCurrent.click();
+      await saved(page, first, boundary);
+      await emptyHistory(page);
+    } else {
+      await save(page, first, boundary);
+      await versions(page, [prior]);
+    }
+    await expectCode(savedCode(page), boundary, "the inclusive limit saves the full text without truncation");
+
+    await edit(page, boundary, starter);
+    await save(page, first, starter);
+    await versions(page, prior === null ? [boundary] : [boundary, prior]);
+    assertClean();
+  });
+}
+
 test("CatTasks solution history returns keyboard focus after retrying empty and populated history", {timeout: 65_000}, async t => {
   const {context, assertClean} = await fixture(t);
 

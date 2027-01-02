@@ -1,9 +1,9 @@
 import {isLearningDigest} from '../context/taskWorkspaceState';
 
 const MAX_VERSIONS = 10;
-const MAX_CODE_LENGTH = 200_000;
+export const MAX_SOLUTION_CODE_LENGTH = 200_000;
 // A UTF-16 code unit can take six characters to represent in JSON.
-const MAX_RECORD_LENGTH = MAX_VERSIONS * (MAX_CODE_LENGTH * 6 + 128) + 2;
+const MAX_RECORD_LENGTH = MAX_VERSIONS * (MAX_SOLUTION_CODE_LENGTH * 6 + 128) + 2;
 const MAX_OWNER_LENGTH = 256;
 
 export type SolutionHistorySource = 'builtin' | 'custom';
@@ -66,7 +66,7 @@ export function writeSavedSolutionOwner(canonicalId: string, owner: SavedSolutio
 function isSolutionVersion(value: unknown): value is SolutionVersion {
     if (!value || typeof value !== 'object' || !('id' in value) || !('code' in value) || !('archivedAt' in value)) return false;
     return typeof value.id === 'string' && value.id.length === 36 &&
-        typeof value.code === 'string' && value.code.length <= MAX_CODE_LENGTH &&
+        typeof value.code === 'string' && value.code.length <= MAX_SOLUTION_CODE_LENGTH &&
         typeof value.archivedAt === 'number' && Number.isInteger(value.archivedAt) && value.archivedAt >= 0 &&
         value.archivedAt <= 8_640_000_000_000_000;
 }
@@ -95,7 +95,7 @@ export function archiveSolutionVersion(key: string, code: string): ArchiveResult
     if (current.kind === 'unavailable') return current;
     const {versions} = current;
     if (versions.some(version => version.code === code)) return current;
-    if (code.length > MAX_CODE_LENGTH) return {kind: 'oversized'};
+    if (code.length > MAX_SOLUTION_CODE_LENGTH) return {kind: 'oversized'};
     if (versions.length === MAX_VERSIONS) return {kind: 'full'};
     const next = [{id: window.crypto.randomUUID(), code, archivedAt: Date.now()}, ...versions];
     window.localStorage.setItem(key, JSON.stringify(next));
