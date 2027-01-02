@@ -263,6 +263,102 @@ async function expectListFocus(page) {
   }), true, "the replacement focus target is visibly in the viewport");
 }
 
+async function holdCatalogueFrame(opener) {
+  await opener.evaluate(node => {
+    const request = window.requestAnimationFrame.bind(window);
+    const cancel = window.cancelAnimationFrame.bind(window);
+    const originalRequest = window.requestAnimationFrame;
+    const originalCancel = window.cancelAnimationFrame;
+    const pending = new Map();
+    let holding = true;
+    const arm = () => {
+      window.requestAnimationFrame = callback => {
+        const frame = request(time => {
+          if (!holding) return callback(time);
+          // Only the callbacks queued for this first frame are held. Later paints run normally.
+          window.requestAnimationFrame = originalRequest;
+          pending.set(frame, callback);
+        });
+        return frame;
+      };
+      window.cancelAnimationFrame = frame => {
+        pending.delete(frame);
+        cancel(frame);
+      };
+    };
+    node.addEventListener("click", arm, {capture: true, once: true});
+    window.reviewQueueFixture.releaseCatalogueFrame = () => {
+      node.removeEventListener("click", arm, true);
+      holding = false;
+      window.requestAnimationFrame = originalRequest;
+      window.cancelAnimationFrame = originalCancel;
+      delete window.reviewQueueFixture.releaseCatalogueFrame;
+      for (const callback of pending.values()) request(callback);
+      pending.clear();
+      return new Promise(resolve => request(resolve));
+    };
+  });
+}
+
+test("CatTasks queue PR restores list focus after a peer removes the saved favorite", {timeout: 75_000}, async t => {
+  const local = await fixture(t);
+  const context = await local.context();
+  const page = await local.start(context);
+  await button(page, "Focus").press("Enter");
+  const exitFocus = button(page, "Exit focus");
+  await exitFocus.waitFor();
+  await readyCatalogue(page);
+  await mark(page, first, "Favorite");
+  await mark(page, second, "Favorite");
+  const favorites = filter(page, "Favorite");
+  const selectedAction = open(row(page, second), second);
+  await favorites.check();
+  await expectOrder(page, [first.title, second.title]);
+  await selectedAction.press("Enter");
+  await readyEditor(page, second);
+  await exitFocus.waitFor();
+  await list(page).waitFor({state: "hidden"});
+
+  const allTasks = button(page, "All tasks");
+  await allTasks.press("Enter");
+  await expectOrder(page, [first.title, second.title]);
+  assert.equal(await favorites.isChecked(), true, "reopening the catalogue retains Favorites only");
+  await selectedAction.and(page.locator(":focus")).waitFor();
+  await page.keyboard.press("Enter");
+  await readyEditor(page, second);
+  await exitFocus.waitFor();
+  await list(page).waitFor({state: "hidden"});
+
+  const peer = await local.start(context);
+  await peer.bringToFront();
+  await readyCatalogue(peer);
+  await marks(peer, second, true, false);
+  const peerEvents = await page.evaluate(() => window.reviewQueueFixture.peerEvents);
+  await mark(peer, second, "Favorite", false);
+  await page.waitForFunction(before => window.reviewQueueFixture.peerEvents > before, peerEvents, wait);
+  await page.bringToFront();
+  await exitFocus.waitFor();
+  await list(page).waitFor({state: "hidden"});
+
+  await holdCatalogueFrame(allTasks);
+  try {
+    await allTasks.press("Enter");
+    await list(page).waitFor();
+    await expectOrder(page, [first.title]);
+    assert.equal(await selectedAction.count(), 0, "the removed favorite's opener is gone before focus restoration");
+    assert.equal(await favorites.isChecked(), true, "the peer update leaves Favorites only checked");
+  } finally {
+    await page.evaluate(() => window.reviewQueueFixture.releaseCatalogueFrame());
+  }
+  await expectListFocus(page);
+  await button(page, "Back to task").press("Enter");
+  await readyEditor(page, second);
+  await exitFocus.waitFor();
+  assert.equal(await launchCount(page), 0);
+  assert.equal(await launchCount(peer), 0);
+  local.expectDiagnostics(2);
+});
+
 test("favorite and review marks survive reload for two disambiguated rows with the same title", {timeout: 70_000}, async t => {
   const local = await fixture(t);
   const context = await local.context();

@@ -19,7 +19,6 @@ interface MainProps {
 
 type FocusNavigation = {
     readonly direction: TaskNavigationDirection;
-    readonly fromTaskId: string | undefined;
     readonly origin: HTMLButtonElement;
 };
 
@@ -38,7 +37,7 @@ function focusVisibleControl(target: HTMLElement | null | undefined): boolean {
 export default function Main({className, isFocusActive, isAllTasksOpen, onFocusModeChange, onAllTasks, allTasksButtonRef}: MainProps) {
     const {theme} = useCatTasksTheme();
     const {continueTask, pointerSessionOnly, selectTask} = useTaskContext();
-    const {selectedTask, tasks, catalogError, previousTaskDisabled, nextTaskDisabled, selectFocusAdjacentTask} = useTaskNavigation();
+    const {selectedTask, tasks, catalogError, hasPendingSelection, previousTaskDisabled, nextTaskDisabled, selectFocusAdjacentTask} = useTaskNavigation();
     const selectedTaskId = selectedTask?.id;
     const [focusNavigation, setFocusNavigation] = useState<FocusNavigation | null>(null);
     const continueSelectionFocus = useRef<ContinueSelectionFocus | null>(null);
@@ -95,12 +94,12 @@ export default function Main({className, isFocusActive, isAllTasksOpen, onFocusM
     }, [isFocusActive]);
 
     useLayoutEffect(() => {
-        if (!isFocusActive || !focusNavigation || selectedTaskId === focusNavigation.fromTaskId) return;
+        if (!isFocusActive || !focusNavigation || hasPendingSelection) return;
         if (selectedTaskId && focusedArrowDisabled && document.hasFocus() && document.activeElement === focusNavigation.origin) {
             focusVisibleControl(focusHeadingRef.current);
         }
         setFocusNavigation(null);
-    }, [isFocusActive, focusNavigation, focusedArrowDisabled, selectedTaskId]);
+    }, [isFocusActive, focusNavigation, focusedArrowDisabled, hasPendingSelection, selectedTaskId]);
 
     useLayoutEffect(() => {
         const continuation = focusContinueSelection.current;
@@ -119,9 +118,9 @@ export default function Main({className, isFocusActive, isAllTasksOpen, onFocusM
         const control = event.currentTarget;
         focusContinueSelection.current = null;
         // Pending navigation can disable the arrow before the new task is rendered.
-        // Keep keyboard focus until selection commits and guard unavailable activations.
+        // Keep keyboard focus until selection settles and guard unavailable activations.
         if (document.activeElement === control) {
-            setFocusNavigation({direction, fromTaskId: selectedTaskId, origin: control});
+            setFocusNavigation({direction, origin: control});
         }
         selectFocusAdjacentTask(direction);
     }

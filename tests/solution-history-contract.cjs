@@ -456,6 +456,78 @@ test("CatTasks solution history preserves the confirmed copy when the catalogue 
   assertClean();
 });
 
+for (const origin of ["legacy native", "imported backup"]) {
+  test(`CatTasks solution history PR confirms the source of an equal ${origin} copy before saving`, {timeout: 90_000}, async t => {
+    const exact = `${starter}\n// Confirmed source 🐈  \n`;
+    const builtIn = {...first, starterCode: exact};
+    const custom = task(builtIn.id, "History fixture replacement source");
+    let published = {version: 1, tasks: [builtIn, second]};
+    const {context, assertClean} = await fixture(t, () => published);
+    const fromBackup = origin === "imported backup";
+    if (!fromBackup) await seedFromPeer(context, [[savedKey(builtIn), exact]]);
+    const page = await openApp(context);
+    if (fromBackup) await restoreBackup(page, [{taskId: builtIn.id, drafts: [], savedSolution: exact}]);
+    await selectTaskFromCatalogue(page, builtIn.title);
+    await editorHas(page, exact);
+    await openPanel(page);
+    await expectCode(savedCode(page), exact, "the visible ownerless copy exactly equals the current draft");
+    assert.equal(await manualCopy(page, builtIn), fromBackup ? null : exact, "the copy has the expected initial backing");
+    await emptyHistory(page);
+
+    const saveCurrent = button(savedPanel(page), "Save current code");
+    const success = page.getByRole("status").filter({hasText: "Solution saved."});
+    const sourceConfirmation = /\b(?:source|catalog(?:ue)?|owner(?:ship)?)\b|belongs to/i;
+    assert.equal(await success.isVisible(), false, "no Save success predates the first action");
+    const before = await localState(page);
+    const declined = await confirm(page, saveCurrent, false).catch(async error => {
+      if (await success.isVisible()) assert.fail("equal Save reported success without asking to confirm the copy's source");
+      throw error;
+    });
+    assert.match(declined, sourceConfirmation, "the first Save asks the person to confirm the copy's source");
+    assert.equal(await success.isVisible(), false, "declining source confirmation does not report success");
+    await editorHas(page, exact);
+    await expectCode(savedCode(page), exact, "declining keeps the exact ownerless copy visible");
+    await emptyHistory(page);
+    assert.deepEqual(await localState(page), before, "declining leaves the saved copy, draft and history unchanged");
+
+    const accepted = await confirm(page, saveCurrent, true);
+    assert.match(accepted, sourceConfirmation, "retry after declining still asks to confirm the copy's source");
+    await saved(page, builtIn, exact);
+    await expectCode(savedCode(page), exact, "confirming the source keeps the exact text as a native saved copy");
+    await emptyHistory(page);
+
+    await reloadApp(page, exact);
+    await selectTaskFromCatalogue(page, builtIn.title);
+    await editorHas(page, exact);
+    await openPanel(page);
+    await expectCode(savedCode(page), exact, "the confirmed copy is available to the same source after reload");
+    assert.equal(await success.isVisible(), false, "the next Save has no prior success after reload");
+    const dialogs = [];
+    const dismiss = async dialog => { dialogs.push(dialog.message()); await dialog.dismiss(); };
+    page.on("dialog", dismiss);
+    try {
+      await saveCurrent.click();
+      assert.deepEqual(dialogs, [], "an equal Save for the confirmed source does not ask again");
+      await saved(page, builtIn, exact);
+      assert.deepEqual(dialogs, [], "the repeated Save finishes without a confirmation");
+    } finally {
+      page.off("dialog", dismiss);
+    }
+    await emptyHistory(page);
+
+    published = {version: 1, tasks: [second]};
+    await reloadApp(page, exact);
+    await selectTaskFromCatalogue(page, second.title);
+    await importAndOpenTask(page, custom);
+    await editorHas(page, custom.starterCode);
+    await openPanel(page);
+    assert.equal(await manualCopy(page, custom), exact, "the original copy is still in storage after the source changes");
+    assert.equal(await savedCode(page).isVisible(), false, "the replacement source cannot display the confirmed copy of the built-in task");
+    await emptyHistory(page);
+    assertClean();
+  });
+}
+
 async function openCatalogueAfterDeniedFirstSave(t) {
   const denied = draft("unsaved code of the built-in task");
   const builtIn = {...first, starterCode: denied};

@@ -214,6 +214,22 @@ async function holdNextLearningRead(page, taskId) {
   }, taskId);
 }
 
+async function assertVisibleKeyboardFocus(target, scenario) {
+  const observed = await target.evaluate(async node => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const active = document.activeElement;
+    const rect = node.getBoundingClientRect();
+    return {
+      focused: node === active && node.matches(":focus-visible"),
+      visible: node.checkVisibility({opacityProperty: true, visibilityProperty: true}) &&
+        rect.width > 0 && rect.height > 0 && rect.top < innerHeight && rect.bottom > 0 &&
+        rect.left < innerWidth && rect.right > 0,
+      active: {tag: active?.tagName, name: active?.getAttribute("aria-label") ?? active?.textContent.trim().slice(0, 80)},
+    };
+  });
+  assert.ok(observed.focused && observed.visible, `${scenario}: ${JSON.stringify(observed)}`);
+}
+
 async function selectWithKeyboardFocus(page, control, title, scenario) {
   const active = page.locator(":focus:focus-visible").filter({visible: true});
   const destination = heading(page, title);
@@ -580,6 +596,110 @@ test("CatTasks Focus preserves navigation and restores each Tzeentch header cons
     assert.equal(diagnostics.runnerWorkers.length, 0);
     return 2;
   });
+});
+
+for (const theme of ["Light Capybara", "Tzeentch Industrial"]) {
+  test(`CatTasks Focus PR first 320px catalogue visit focuses Back to task (${theme})`, {timeout: 60_000}, async () => {
+    await withWorkspace({width: 320, height: 768}, async (page, diagnostics) => {
+      if (theme === "Light Capybara") {
+        await page.locator(classicHeader).waitFor();
+        await page.locator('[data-cattasks-theme="light"]').waitFor();
+      } else {
+        await chooseTzeentch(page);
+        await chooseConstruction(page, "Industrial");
+      }
+      await enterFocus(page);
+      const allTasks = button(page, "All tasks");
+      await allTasks.focus();
+      await assertVisibleKeyboardFocus(allTasks, "the keyboard starts on All tasks in Focus");
+
+      const inputFocus = await page.evaluateHandle(() => {
+        const events = [];
+        const record = ({target}) => {
+          if (target.matches('input, textarea, [contenteditable="true"]')) {
+            events.push({tag: target.tagName, name: target.getAttribute("aria-label"), type: target.getAttribute("type")});
+          }
+        };
+        document.addEventListener("focusin", record);
+        return {events, stop: () => document.removeEventListener("focusin", record)};
+      });
+      try {
+        await page.keyboard.press("Enter");
+        await page.getByRole("heading", {name: "All tasks", exact: true}).waitFor();
+        assert.equal(await button(page, "Exit focus").count(), 0, "the catalogue has replaced Focus");
+        const back = button(page, "Back to task");
+        await back.waitFor();
+        await assertVisibleKeyboardFocus(back, "the first catalogue visit transfers visible keyboard focus to Back to task");
+        assert.equal(await back.evaluate(node => node instanceof HTMLButtonElement), true, "the landing target is a button");
+        assert.deepEqual(await inputFocus.evaluate(({events}) => events), [], "the catalogue never auto-focuses a text input");
+
+        await page.keyboard.press("Enter");
+        await heading(page, firstTitle).waitFor();
+        await button(page, "Exit focus").waitFor();
+        await assertVisibleKeyboardFocus(allTasks, "keyboard Back restores visible focus to All tasks inside Focus");
+      } finally {
+        await inputFocus.evaluate(observer => observer.stop());
+        await inputFocus.dispose();
+      }
+      assert.equal(diagnostics.runnerWorkers.length, 0, "the catalogue round trip never executes the fixture");
+    });
+  });
+}
+
+test("CatTasks Focus PR Previous cancels pending Next and restores the first task heading", {timeout: 90_000}, async () => {
+  for (const moveFocus of [false, true]) {
+    await withWorkspace({width: 1366, height: 768}, async (page, diagnostics) => {
+      await readyEditor(page);
+      await enterFocus(page);
+      const first = heading(page, firstTitle);
+      const second = heading(page, secondTitle);
+      const previous = button(page, "Select previous task");
+      const next = button(page, "Select next task");
+      assert.equal(await previous.isDisabled(), true, "Previous starts unavailable on the first task");
+      assert.equal(await next.isEnabled(), true, "Next starts available on the first task");
+      await holdNextLearningRead(page, catalogue.tasks[1].id);
+      try {
+        await next.press("Enter");
+        await page.waitForFunction(() => window.focusLearningRead.state === "holding");
+        await previous.and(page.locator(":enabled")).waitFor();
+        assert.equal(await first.isVisible(), true, "the first title remains mounted while the second task read is held");
+        assert.equal(await second.isVisible(), false, "the second task has not rendered before cancellation");
+
+        await previous.focus();
+        await assertVisibleKeyboardFocus(previous, "the user reaches the available Previous before the second task read completes");
+        await page.keyboard.press("Enter");
+        await previous.and(page.locator(":disabled")).waitFor();
+        assert.equal(await page.evaluate(() => window.focusLearningRead.state), "holding", "Previous returns to the first boundary before the second task read is released");
+        await assertVisibleKeyboardFocus(first, "the newly disabled Previous transfers visible keyboard focus to the first Focus heading");
+
+        if (moveFocus) await page.keyboard.press("Tab");
+        const settledTarget = await page.evaluateHandle(() => document.activeElement);
+        try {
+          if (moveFocus) {
+            assert.equal(await settledTarget.evaluate(node => node !== document.body && node.tabIndex >= 0 && node.matches(":focus-visible")),
+              true, "native Tab deliberately moves from the heading to another keyboard control while the read is held");
+            assert.equal(await first.evaluate(node => node === document.activeElement), false, "the new focus differs from the heading");
+          }
+          await page.evaluate(() => window.focusLearningRead.release());
+          await page.waitForFunction(() => window.focusLearningRead.state === "completed");
+          await readyEditor(page);
+          await button(page, "Exit focus").waitFor();
+          assert.equal(await first.isVisible(), true, "completing the cancelled read keeps the first task in Focus");
+          assert.equal(await second.isVisible(), false, "the stale read cannot select the second task");
+          assert.equal(await previous.isDisabled(), true, "the first-task boundary survives the stale read");
+          await assertVisibleKeyboardFocus(moveFocus ? page.locator(":focus:focus-visible") : first,
+            "the keyboard destination stays visible after completion of the cancelled read");
+          assert.equal(await settledTarget.evaluate(node => node === document.activeElement), true,
+            moveFocus ? "the cancelled read cannot steal deliberate Tab focus" : "the cancelled read preserves focus on the first heading");
+        } finally {
+          await settledTarget.dispose();
+        }
+      } finally {
+        await page.evaluate(() => window.focusLearningRead.release());
+      }
+      assert.equal(diagnostics.runnerWorkers.length, 0, "cancelling task selection never executes the fixture");
+    });
+  }
 });
 
 async function withHeldFocusNext(page, ordinaryHeader, exercise) {

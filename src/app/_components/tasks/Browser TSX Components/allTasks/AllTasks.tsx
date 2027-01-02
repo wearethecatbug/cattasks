@@ -99,18 +99,25 @@ export default function AllTasks({className, onBack, isOpen = true}: AllTasksPro
         if (!isOpen) return;
         const returnSnapshot = returnSnapshotRef.current;
         returnSnapshotRef.current = null;
-        if (returnSnapshot?.action.isConnected && !returnSnapshot.action.disabled) {
+        if (returnSnapshot) {
+            const {action, x, y} = returnSnapshot;
+            const initialFocus = document.activeElement;
             const frame = requestAnimationFrame(() => {
-                returnSnapshot.action.focus({preventScroll: true});
+                if (document.activeElement !== initialFocus) return;
+                // Refreshing practice marks on reopen can remove the saved button before this frame.
+                if (!action.isConnected || action.disabled) {
+                    focusTaskList(taskListRef.current);
+                    return;
+                }
+                action.focus({preventScroll: true});
                 // The hidden catalogue remains mounted while navigation resets its document offset.
-                window.scrollTo(returnSnapshot.x, returnSnapshot.y);
-                const {top, bottom} = returnSnapshot.action.getBoundingClientRect();
-                if (top < 0 || bottom > window.innerHeight) returnSnapshot.action.scrollIntoView({block: 'nearest'});
+                window.scrollTo(x, y);
+                const {top, bottom} = action.getBoundingClientRect();
+                if (top < 0 || bottom > window.innerHeight) action.scrollIntoView({block: 'nearest'});
             });
             return () => cancelAnimationFrame(frame);
-        } else if (returnSnapshot) {
-            focusTaskList(taskListRef.current);
-        } else if (!window.matchMedia('(max-width: 639px)').matches) {
+        }
+        if (!window.matchMedia('(max-width: 639px)').matches) {
             searchRef.current?.focus();
         }
     }, [isOpen]);

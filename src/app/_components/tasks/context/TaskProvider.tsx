@@ -120,6 +120,7 @@ type TaskNavigation = {
     catalogError: Error | null;
     selectedTask: CatalogTask | null;
     selectedFromFocusNavigation: boolean;
+    hasPendingSelection: boolean;
     selectPreviousTask: () => void;
     selectNextTask: () => void;
     selectFocusAdjacentTask: (direction: TaskNavigationDirection) => void;
@@ -1223,17 +1224,19 @@ export function TaskProvider({children}: { children: React.ReactNode }) {
     }, [persistDraft, persistPractice, progressIssue]);
 
     const selectedFromFocusNavigation = workspaceState.selectionGeneration === focusSelectionGeneration;
+    const hasPendingSelection = pendingSelectionId !== null;
     const navigationValue = useMemo<TaskNavigation>(() => ({
         tasks: allTasks,
         catalogError,
         selectedTask,
         selectedFromFocusNavigation,
+        hasPendingSelection,
         selectPreviousTask,
         selectNextTask,
         selectFocusAdjacentTask,
         previousTaskDisabled: !navigation.previous,
         nextTaskDisabled: !navigation.next,
-    }), [allTasks, catalogError, navigation, selectedFromFocusNavigation, selectFocusAdjacentTask, selectNextTask, selectPreviousTask, selectedTask]);
+    }), [allTasks, catalogError, hasPendingSelection, navigation, selectedFromFocusNavigation, selectFocusAdjacentTask, selectNextTask, selectPreviousTask, selectedTask]);
     const catalogueValue = useMemo<TaskCatalogue>(() => ({
         catalogueRows, catalogError, retryCatalog, selectTask, customTasks,
     }), [catalogueRows, catalogError, customTasks, retryCatalog, selectTask]);

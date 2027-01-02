@@ -64,11 +64,18 @@ export default function TaskDashboard() {
         setIsAllTasksOpen(false);
     }, []);
     useLayoutEffect(() => {
-        if (isAllTasksOpen || !restoreAllTasksFocus.current) return;
+        if (isAllTasksOpen) {
+            if (focusModeEnabled && document.activeElement === document.body && window.matchMedia('(max-width: 639px)').matches) {
+                // The Focus header unmounted. Give narrow catalogue visits a keyboard landing point before row restoration.
+                workspaceRef.current?.querySelector<HTMLButtonElement>('header[data-cattasks-header] button[aria-label="Back to task"]')?.focus();
+            }
+            return;
+        }
+        if (!restoreAllTasksFocus.current) return;
         restoreAllTasksFocus.current = false;
         // After closing, the ref points to the restored mode's All tasks button.
         allTasksButtonRef.current?.focus();
-    }, [isAllTasksOpen]);
+    }, [focusModeEnabled, isAllTasksOpen]);
     useEffect(() => {
         setTheme(readStoredTheme());
         setHeaderConstruction(readStoredHeaderConstruction());

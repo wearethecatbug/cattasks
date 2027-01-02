@@ -26,7 +26,7 @@
 
 .btnContainer {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr)) max-content;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     flex: 0 0 auto;
     align-items: stretch;
     min-height: 56px;
@@ -40,6 +40,9 @@
 
 .readerFocusControl {
     display: flex;
+}
+
+.khorneTabBar > .readerFocusControl {
     border-inline-start: 1px solid var(--workspace-panel-border, var(--cattasks-border));
 }
 
@@ -47,6 +50,17 @@
     flex: 1 1 auto;
     border: 0;
     border-radius: 0;
+}
+
+.btnContainer:not(.khorneTabBar) > .readerFocusControl {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+    border-block-start: 1px solid var(--workspace-panel-border, var(--cattasks-border));
+}
+
+.btnContainer:not(.khorneTabBar) > .readerFocusControl > button {
+    flex: 0 0 auto;
+    border-inline-start: 1px solid var(--workspace-panel-border, var(--cattasks-border));
 }
 
 .btnContainer > button {
@@ -493,9 +507,20 @@
     .hint p { font-size: 15px; }
 }
 
+@media (max-width: 460px) {
+    .btnContainer:not(.khorneTabBar) > .buttonMinimizeBase { gap: 3px; padding-inline: 2px; }
+}
+
+/* Wide system fonts need closer spacing until the 16px labels have room. */
+@media (420px < width <= 460px) {
+    .btnContainer:not(.khorneTabBar) > button {
+        padding-inline: 2px;
+        letter-spacing: -.035em;
+    }
+}
+
 @media (max-width: 420px) {
     .btnContainer > button { font-size: 11px; }
-    .btnContainer:not(.khorneTabBar) > .buttonMinimizeBase { gap: 3px; padding-inline: 2px; }
 }
 
 /* The existing Chaos-family host is shared by current and future god palettes.

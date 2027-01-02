@@ -177,9 +177,12 @@ export function SavedSolutionProvider({children}: ProviderProps) {
         if (!taskId || !historyKey || !loadedCopy || loadedCopy.kind === 'failure') return;
         const request = ++saveVersion.current;
         const stillCurrent = () => request === saveVersion.current;
-        const confirmReplacement = (verifyOrigin: boolean) => window.confirm(verifyOrigin
-            ? `The catalogue source of this saved copy is unknown. Confirm it belongs to this ${taskSource === 'builtin' ? 'built-in' : 'custom'} task before replacing it. Replace the saved copy for this task?`
-            : 'Replace the saved copy for this task?');
+        const confirmSave = (replacingCopy: boolean, verifyOrigin: boolean) => {
+            if (!verifyOrigin) return window.confirm('Replace the saved copy for this task?');
+            const taskKind = taskSource === 'builtin' ? 'built-in' : 'custom';
+            const action = replacingCopy ? 'Replace the saved copy?' : 'Confirm the source and save the copy?';
+            return window.confirm(`The catalogue source of this saved copy is unknown. Only continue if it belongs to this ${taskKind} task. ${action}`);
+        };
         const reportOutcome = (didSave: boolean) => {
             setSaveFailure(null);
             setSaveStatusVersion(version => didSave ? (version ?? 0) + 1 : null);
@@ -191,10 +194,10 @@ export function SavedSolutionProvider({children}: ProviderProps) {
             setOutcomeSource(source);
         };
 
-        // Ask about the loaded copy during the click. Consent to replacing text and confirming legacy origin are distinct.
+        // Ask about the loaded copy during the click, including origin confirmation for equal text.
         const replacingLoadedCopy = loadedCopy.kind === 'copy' && loadedCopy.code !== draft;
-        const confirmedLegacyOrigin = replacingLoadedCopy && loadedCopy.ownerDigest === undefined;
-        if (replacingLoadedCopy && !confirmReplacement(confirmedLegacyOrigin)) {
+        const verifyingLoadedOrigin = loadedCopy.kind === 'copy' && loadedCopy.ownerDigest === undefined;
+        if ((replacingLoadedCopy || verifyingLoadedOrigin) && !confirmSave(replacingLoadedCopy, verifyingLoadedOrigin)) {
             if (stillCurrent()) reportOutcome(false);
             return;
         }
@@ -207,23 +210,31 @@ export function SavedSolutionProvider({children}: ProviderProps) {
             readVersion.current += 1;
             setCopySnapshot({key: historyKey, result: current});
             if (current.kind === 'failure') return reportOutcome(false);
-            if (current.kind === 'copy' && current.code === draft) return reportOutcome(true);
+            const equalCopy = current.kind === 'copy' && current.code === draft;
+            if (equalCopy && current.ownerDigest !== undefined) return reportOutcome(true);
 
-            const verifyOrigin = current.kind === 'copy' && current.ownerDigest === undefined && !confirmedLegacyOrigin;
-            if (current.kind === 'copy' && (current.code !== savedCode || verifyOrigin) && !confirmReplacement(verifyOrigin)) {
-                reportOutcome(false);
-                return;
+            if (current.kind === 'copy') {
+                const sameCopy = loadedCopy.kind === 'copy' && loadedCopy.code === current.code &&
+                    loadedCopy.native === current.native && loadedCopy.ownerDigest === current.ownerDigest;
+                // A changed legacy native copy needs fresh consent to replace its text.
+                const renewingNativeReplacement = replacingLoadedCopy && verifyingLoadedOrigin &&
+                    loadedCopy.native && current.native && !equalCopy;
+                const verifyOrigin = current.ownerDigest === undefined && !renewingNativeReplacement;
+                if (!sameCopy && !confirmSave(!equalCopy, verifyOrigin)) return reportOutcome(false);
             }
             if (!stillCurrent()) return;
 
+            const draftDigest = taskCodeDigest(draft);
             const [nextNativeDigest, previousNativeDigest] = await Promise.all([
-                taskCodeDigest(draft),
-                current.kind === 'copy' && current.native ? current.ownerDigest ?? taskCodeDigest(current.code) : null,
+                draftDigest,
+                current.kind === 'copy' && current.native
+                    ? current.ownerDigest ?? (equalCopy ? draftDigest : taskCodeDigest(current.code))
+                    : null,
             ]);
             if (!stillCurrent()) return;
 
             let archived = false;
-            if (current.kind === 'copy') {
+            if (current.kind === 'copy' && !equalCopy) {
                 try {
                     const result = archiveSolutionVersion(historyKey, current.code);
                     if (result.kind === 'unavailable') {
@@ -247,7 +258,7 @@ export function SavedSolutionProvider({children}: ProviderProps) {
                     previousWasImported: current.kind === 'copy' && !current.native,
                     nextNativeDigest,
                 });
-                window.localStorage.setItem(savedSolutionStorageKey(taskId), draft);
+                if (!equalCopy || !current.native) window.localStorage.setItem(savedSolutionStorageKey(taskId), draft);
             } catch {
                 return reportFailure(archived ? 'copy-after-archive' : 'copy');
             }
